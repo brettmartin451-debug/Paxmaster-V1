@@ -1,0 +1,2822 @@
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import {
+  BarChart3,
+  Box,
+  CheckCircle2,
+  Download,
+  HelpCircle,
+  LayoutGrid,
+  Palette,
+  PlusCircle,
+  Printer,
+  QrCode,
+  RotateCcw,
+  Shield,
+  Upload,
+  AlertCircle,
+  Wrench,
+  X,
+} from 'lucide-react';
+import BrandLogo from './components/BrandLogo';
+import { auth, signInWithGoogle, signOutFromCloud } from './firebase';
+import {
+  ensureUserWorkspaceAndMigrate,
+  leaveSharedWorkspace,
+  replaceCloudCatalog,
+  resetKnownCloudDocs,
+  subscribeToCloudWorkspace,
+  syncCustomPhoto,
+  syncSetMappings,
+  syncUpsertBulkBox,
+  syncUpsertCard,
+  syncUpsertCardsBatch,
+  syncUpsertVerifications,
+  syncWorkspaceMeta,
+  syncWorkspaceTheme,
+  verifyMembershipStatus,
+  wipeOwnerCloudWorkspace,
+} from './utils/cloudSync';
+import CloudAccountMenu from './components/CloudAccountMenu';
+import type { HelpCenterTab } from './components/HelpCenterModal';
+import { ForceLogoutModal, WhatsNewModal } from './components/ReleaseUpdateModals';
+import WipeDatabaseModal from './components/WipeDatabaseModal';
+import BetaNoticeModal from './components/BetaNoticeModal';
+import {
+  clearForcedLogoutNotice,
+  getEffectiveSessionEpoch,
+  getLastSeenReleaseId,
+  isAppAdminUser,
+  loadForcedLogoutNotice,
+  markReleaseSeen,
+  recordFreshSignInEpoch,
+  saveForcedLogoutNotice,
+  subscribeToLiveRelease,
+  type AppReleaseConfig,
+  type ForcedLogoutNotice,
+} from './utils/appReleases';
+import {
+  getPermissionsForRole,
+  loadOnboardingState,
+  loadSharedWorkspaceConnection,
+  saveOnboardingState,
+  saveSharedWorkspaceConnection,
+  type OnboardingState,
+  type SharedWorkspaceConnection,
+  type UserAccessRole,
+} from './utils/workspaceAccess';
+import type {
+  ActiveView,
+  BulkBoxRecord,
+  CardPaxCatalog,
+  CardRecord,
+  PaymentMethod,
+  SessionSale,
+  SessionSaleItem,
+} from './types/catalog';
+import {
+  LOCAL_STORAGE_KEY,
+  SAMPLE_CATALOG_URL,
+  formatCurrency,
+  isLocatedCard,
+  todayISO,
+  triggerCatalogDownload,
+  validateCatalogJson,
+} from './utils/catalogUtils';
+import {
+  type PricingRules,
+  computeCardRuleAsking,
+  computeRuleAskingPrice,
+  loadPricingRules,
+  savePricingRules,
+} from './utils/pricingRules';
+import CatalogView from './components/CatalogView';
+import NotificationsMenu from './components/NotificationsMenu';
+import type { BatchCardCreationItem } from './components/BulkIntakeWorkspace';
+import type { BundleSellItemInput } from './components/SellModeView';
+import type { DailyAuditUiState, WorkbenchTab } from './components/WorkbenchView';
+import type { ApproveReviewedCardPayload } from './components/WorkbenchCardReviewPanel';
+import {
+  applyThemeToDocument,
+  getWallpaperImageUrl,
+  loadThemePreferences,
+  saveThemePreferences,
+  type ThemePreferences,
+} from './utils/theme';
+import {
+  loadSetMappings,
+  saveSetMappings,
+  type SetMappingMap,
+} from './utils/tcgcsv';
+import {
+  type LabelPriceUpdateItem,
+  type PriceLabelNoticeMap,
+  computeWorkbenchAnalysis,
+  loadPriceLabelNotices,
+  savePriceLabelNotices,
+} from './utils/workbenchAnalytics';
+import {
+  type CardVerificationMap,
+  type CardVerificationRecord,
+  type CustomCardPhotoMap,
+  type ServerVerifyResult,
+  isDailyAuditDue,
+  loadCardVerifications,
+  loadCustomCardPhotos,
+  loadLastDailyAuditAt,
+  saveCardVerifications,
+  saveCustomCardPhotos,
+  saveLastDailyAuditAt,
+  verificationSourceToSrcTag,
+  verifyCardViaServer,
+} from './utils/cardVerification';
+import {
+  type AppNotification,
+  type NotificationKind,
+  createNotification,
+  loadNotifications,
+  saveNotifications,
+} from './utils/notifications';
+
+const CardDetailModal = lazy(() => import('./components/CardDetailModal'));
+const CardImagePreviewModal = lazy(() => import('./components/CardImagePreviewModal'));
+const IntakeView = lazy(() => import('./components/IntakeView'));
+const SellModeView = lazy(() => import('./components/SellModeView'));
+const LabelBatchView = lazy(() => import('./components/LabelBatchView'));
+const BulkBoxesView = lazy(() => import('./components/BulkBoxesView'));
+const ReportsView = lazy(() => import('./components/ReportsView'));
+const WorkbenchView = lazy(() => import('./components/WorkbenchView'));
+const PriceRefreshModal = lazy(() => import('./components/PriceRefreshModal'));
+const SetMappingModal = lazy(() => import('./components/SetMappingModal'));
+const ThemeCustomizerModal = lazy(() => import('./components/ThemeCustomizerModal'));
+const OnboardingWizardModal = lazy(() => import('./components/OnboardingWizardModal'));
+const HelpCenterModal = lazy(() => import('./components/HelpCenterModal'));
+const ReleasePublisherModal = lazy(() => import('./components/ReleasePublisherModal'));
+
+interface ToastState {
+  type: 'success' | 'error';
+  message: string;
+}
+
+export default function App() {
+  const [catalog, setCatalog] = useState<CardPaxCatalog | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [activeView, setActiveView] = useState<ActiveView>('catalog');
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  const [previewCard, setPreviewCard] = useState<CardRecord | null>(null);
+  const [sessionSales, setSessionSales] = useState<SessionSale[]>([]);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [sourceFilename, setSourceFilename] = useState<string>('Sample export');
+  const [setMappings, setSetMappings] = useState<SetMappingMap>(() => loadSetMappings());
+  const [pricingRules, setPricingRules] = useState<PricingRules>(() => loadPricingRules());
+  const [priceLabelNotices, setPriceLabelNotices] = useState<PriceLabelNoticeMap>(() =>
+    loadPriceLabelNotices()
+  );
+  const [refreshModalState, setRefreshModalState] = useState<{
+    title: string;
+    targetCards: CardRecord[];
+  } | null>(null);
+  const [setMappingModalOpen, setSetMappingModalOpen] = useState(false);
+
+  // Card verification / quarantine / custom photo / notifications / daily audit state
+  const [cardVerifications, setCardVerifications] = useState<CardVerificationMap>(() =>
+    loadCardVerifications()
+  );
+  const [customCardPhotos, setCustomCardPhotos] = useState<CustomCardPhotoMap>(() =>
+    loadCustomCardPhotos()
+  );
+  const [notifications, setNotifications] = useState<AppNotification[]>(() => loadNotifications());
+  const [dailyAudit, setDailyAudit] = useState<DailyAuditUiState>(() => ({
+    running: false,
+    current: 0,
+    total: 0,
+    lastRunAt: loadLastDailyAuditAt(),
+  }));
+  const [workbenchTabRequest, setWorkbenchTabRequest] = useState<WorkbenchTab | undefined>(
+    undefined
+  );
+  const [themePrefs, setThemePrefs] = useState<ThemePreferences>(() => {
+    const loaded = loadThemePreferences();
+    applyThemeToDocument(loaded);
+    return loaded;
+  });
+  const [themeModalOpen, setThemeModalOpen] = useState(false);
+
+  // Onboarding, Role Access & Help Center State
+  const [onboardingState, setOnboardingState] = useState<OnboardingState>(() =>
+    loadOnboardingState()
+  );
+
+  // Release Updates, What's New & Force Sign-Out State
+  const [liveRelease, setLiveRelease] = useState<AppReleaseConfig | null>(null);
+  const [forcedLogoutNotice, setForcedLogoutNotice] = useState<ForcedLogoutNotice | null>(() =>
+    loadForcedLogoutNotice()
+  );
+  const [whatsNewRelease, setWhatsNewRelease] = useState<AppReleaseConfig | null>(null);
+  const [releasePublisherOpen, setReleasePublisherOpen] = useState(false);
+  const [wipeModalOpen, setWipeModalOpen] = useState(false);
+  const [betaNoticeOpen, setBetaNoticeOpen] = useState(false);
+  const lastBetaNoticeUidRef = useRef<string | null>(null);
+  const [signingInFromUpdate, setSigningInFromUpdate] = useState(false);
+  const [sharedConnection, setSharedConnection] = useState<SharedWorkspaceConnection | null>(() =>
+    loadSharedWorkspaceConnection()
+  );
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [helpCenterState, setHelpCenterState] = useState<{
+    open: boolean;
+    tab: HelpCenterTab;
+  }>({ open: false, tab: 'manual' });
+
+  // Firebase Cloud Auth & Multi-Device Sync State
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const cloudUidRef = useRef<string | null>(null);
+  const cloudReadyRef = useRef(false);
+  const applyingRemoteThemeRef = useRef(false);
+  const themeSyncTimerRef = useRef<number | null>(null);
+
+  const activeRole: UserAccessRole = sharedConnection
+    ? sharedConnection.role
+    : onboardingState.selectedRole;
+  const permissions = useMemo(() => getPermissionsForRole(activeRole), [activeRole]);
+  const workspaceName = sharedConnection
+    ? sharedConnection.workspaceName
+    : onboardingState.workspaceName;
+  const isSelfOwner = Boolean(cloudUser && !sharedConnection);
+  const activeRoleRef = useRef<UserAccessRole>(activeRole);
+  const isSelfOwnerRef = useRef<boolean>(isSelfOwner);
+  const workspaceNameRef = useRef<string>(workspaceName);
+
+  useEffect(() => {
+    activeRoleRef.current = activeRole;
+    isSelfOwnerRef.current = isSelfOwner;
+    workspaceNameRef.current = workspaceName;
+  }, [activeRole, isSelfOwner, workspaceName]);
+
+  useEffect(() => {
+    if (!permissions.canViewReports && activeView === 'reports') {
+      setActiveView('catalog');
+    }
+  }, [permissions.canViewReports, activeView]);
+
+  // Latest local state refs used for first-time cloud migration seed without re-subscribing listeners
+  const catalogRef = useRef<CardPaxCatalog | null>(null);
+  const verificationsRef = useRef<CardVerificationMap>(cardVerifications);
+  const setMappingsRef = useRef<SetMappingMap>(setMappings);
+  const customPhotosRef = useRef<CustomCardPhotoMap>(customCardPhotos);
+  const themePrefsRef = useRef<ThemePreferences>(themePrefs);
+  const lastAuditAtRef = useRef<string | null>(dailyAudit.lastRunAt);
+  const pricingRulesRef = useRef<PricingRules>(pricingRules);
+
+  useEffect(() => {
+    catalogRef.current = catalog;
+  }, [catalog]);
+  useEffect(() => {
+    verificationsRef.current = cardVerifications;
+  }, [cardVerifications]);
+  useEffect(() => {
+    setMappingsRef.current = setMappings;
+  }, [setMappings]);
+  useEffect(() => {
+    customPhotosRef.current = customCardPhotos;
+  }, [customCardPhotos]);
+  useEffect(() => {
+    themePrefsRef.current = themePrefs;
+  }, [themePrefs]);
+  useEffect(() => {
+    lastAuditAtRef.current = dailyAudit.lastRunAt;
+  }, [dailyAudit.lastRunAt]);
+  useEffect(() => {
+    pricingRulesRef.current = pricingRules;
+  }, [pricingRules]);
+
+  useEffect(() => {
+    applyThemeToDocument(themePrefs);
+    saveThemePreferences(themePrefs);
+
+    if (applyingRemoteThemeRef.current) {
+      applyingRemoteThemeRef.current = false;
+      return;
+    }
+
+    const uid = cloudUidRef.current;
+    if (!uid || !cloudReadyRef.current || !isSelfOwnerRef.current) return;
+    if (themeSyncTimerRef.current) {
+      window.clearTimeout(themeSyncTimerRef.current);
+    }
+    themeSyncTimerRef.current = window.setTimeout(() => {
+      syncWorkspaceTheme(uid, themePrefs.scheme, themePrefs.wallpaper).catch(() => {
+        setCloudSyncError('Could not save theme to cloud.');
+      });
+    }, 1200);
+    return () => {
+      if (themeSyncTimerRef.current) {
+        window.clearTimeout(themeSyncTimerRef.current);
+      }
+    };
+  }, [themePrefs]);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const persistTimerRef = useRef<number | null>(null);
+  const pendingPersistRef = useRef<CardPaxCatalog | null>(null);
+  const auditRunningRef = useRef(false);
+  const autoAuditTriggeredRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      if (persistTimerRef.current) {
+        window.clearTimeout(persistTimerRef.current);
+        if (pendingPersistRef.current) {
+          try {
+            localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(pendingPersistRef.current));
+          } catch {
+            // ignore quota errors
+          }
+        }
+      }
+    };
+  }, []);
+
+  const showToast = useCallback((message: string, type: 'success' | 'error' = 'success') => {
+    setToast({ message, type });
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    const durationMs = message.length > 60 ? 6500 : 4000;
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+    }, durationMs);
+  }, []);
+
+  // Debounce localStorage serialization so burst Firestore snapshots / rapid edits write once cleanly
+  const persistCatalog = useCallback((next: CardPaxCatalog) => {
+    pendingPersistRef.current = next;
+    if (persistTimerRef.current) {
+      window.clearTimeout(persistTimerRef.current);
+    }
+    persistTimerRef.current = window.setTimeout(() => {
+      const payload = pendingPersistRef.current;
+      pendingPersistRef.current = null;
+      persistTimerRef.current = null;
+      if (!payload) return;
+      try {
+        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(payload));
+      } catch {
+        // Large catalogs may exceed localStorage quota; keep seamlessly in memory
+      }
+    }, 250);
+  }, []);
+
+  const loadSampleCatalog = useCallback(async (announce = false) => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const res = await fetch(SAMPLE_CATALOG_URL);
+      if (!res.ok) {
+        throw new Error(`Could not load sample catalog (${res.status}).`);
+      }
+      const raw = await res.json();
+      const validated = validateCatalogJson(raw);
+      if (!validated.valid) {
+        throw new Error(validated.error);
+      }
+      setCatalog(validated.catalog);
+      setSourceFilename('Sample export');
+      setSelectedCardId(null);
+      setSessionSales([]);
+      try {
+        localStorage.removeItem(LOCAL_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+      if (announce) {
+        showToast(`Loaded sample catalog (${validated.catalog.cards.length} cards)`);
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed to load catalog JSON.');
+    } finally {
+      setLoading(false);
+    }
+  }, [showToast]);
+
+  // Initial load: check localStorage first, otherwise load bundled sample file immediately
+  useEffect(() => {
+    let cancelled = false;
+    async function init() {
+      try {
+        const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          const validated = validateCatalogJson(parsed);
+          if (validated.valid && !cancelled) {
+            setCatalog(validated.catalog);
+            setSourceFilename('Browser session');
+            setLoading(false);
+            return;
+          }
+        }
+      } catch {
+        // Fall through to sample load
+      }
+      if (!cancelled) {
+        await loadSampleCatalog(false);
+      }
+    }
+    init();
+    return () => {
+      cancelled = true;
+    };
+  }, [loadSampleCatalog]);
+
+  // Helper to run background cloud mutations safely without interrupting local-first responsiveness
+  const runCloudWrite = useCallback(
+    (
+      task: (
+        workspaceOwnerId: string,
+        role: UserAccessRole,
+        selfOwner: boolean
+      ) => Promise<unknown>
+    ) => {
+      const uid = cloudUidRef.current;
+      if (!uid || !cloudReadyRef.current) return;
+      task(uid, activeRoleRef.current, isSelfOwnerRef.current)
+        .then(() => {
+          setCloudSyncError(null);
+        })
+        .catch((err) => {
+          console.error('Cloud sync write error:', err);
+          setCloudSyncError('A recent change could not sync to cloud.');
+        });
+    },
+    []
+  );
+
+  const updateOnboarding = useCallback((patch: Partial<OnboardingState>) => {
+    setOnboardingState((prev) => {
+      const next: OnboardingState = { ...prev, ...patch };
+      saveOnboardingState(next);
+      return next;
+    });
+  }, []);
+
+  const handleSaveWorkspaceName = useCallback(
+    (name: string) => {
+      const clean = name.trim().slice(0, 120) || 'My Card Shop';
+      updateOnboarding({ workspaceName: clean });
+      if (cloudUidRef.current && cloudReadyRef.current && isSelfOwnerRef.current) {
+        runCloudWrite((uid, role, selfOwner) =>
+          syncWorkspaceMeta(uid, { workspaceName: clean }, { isSelfOwner: selfOwner, role })
+        );
+      }
+    },
+    [updateOnboarding, runCloudWrite]
+  );
+
+  // Auth listener (must gate Firestore listeners on authReady + verified user)
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setCloudUser(user);
+      if (!user) {
+        cloudUidRef.current = null;
+        cloudReadyRef.current = false;
+        resetKnownCloudDocs(null);
+        setCloudSyncing(false);
+        setCloudSyncError(null);
+        setLiveRelease(null);
+        setWhatsNewRelease(null);
+        lastBetaNoticeUidRef.current = null;
+        setBetaNoticeOpen(false);
+      } else if (lastBetaNoticeUidRef.current !== user.uid) {
+        lastBetaNoticeUidRef.current = user.uid;
+        setBetaNoticeOpen(true);
+      }
+      setAuthReady(true);
+    });
+    return () => unsub();
+  }, []);
+
+  // Real-time Release Update & Force Sign-Out listener (active whenever signed in)
+  useEffect(() => {
+    if (!authReady || !cloudUser) return;
+    let signingOut = false;
+
+    const unsub = subscribeToLiveRelease((release) => {
+      setLiveRelease(release);
+      if (!release) return;
+
+      const isAdmin = isAppAdminUser(cloudUser);
+      const isPublisher = release.publishedBy === cloudUser.uid;
+
+      // Enforce admin-triggered force sign-out for non-admin sessions authenticated before forceLogoutEpoch
+      if (release.forceLogoutEpoch > 0 && !isAdmin && !isPublisher) {
+        const sessionEpoch = getEffectiveSessionEpoch(cloudUser);
+        if (sessionEpoch < release.forceLogoutEpoch) {
+          if (signingOut) return;
+          signingOut = true;
+          const notice: ForcedLogoutNotice = {
+            releaseId: release.releaseId,
+            version: release.version,
+            title: release.title,
+            summary: release.summary,
+            notes: release.notes,
+            forceLogoutMessage:
+              release.forceLogoutMessage ||
+              'A new PaxMaster update is live. Please reload and sign back in to continue with the latest changes.',
+            forceLogoutEpoch: release.forceLogoutEpoch,
+            reloaded: false,
+          };
+          saveForcedLogoutNotice(notice);
+          setForcedLogoutNotice(notice);
+          setWhatsNewRelease(null);
+          void signOutFromCloud().catch((err) => {
+            console.error('Forced sign-out error:', err);
+          });
+          return;
+        }
+      }
+
+      // Session is up-to-date: clear any lingering forced-logout prompt
+      clearForcedLogoutNotice();
+      setForcedLogoutNotice(null);
+
+      // Show "What's New" modal once when this user hasn't seen the latest release yet
+      const lastSeen = getLastSeenReleaseId(cloudUser.uid);
+      if (lastSeen !== release.releaseId) {
+        setWhatsNewRelease(release);
+      }
+    });
+
+    return () => unsub();
+  }, [authReady, cloudUser]);
+
+  // Cloud workspace bootstrap, first-time local migration, and real-time multi-device / shared listeners
+  useEffect(() => {
+    if (!authReady || !cloudUser || loading) return;
+
+    let cancelled = false;
+    let unsubscribeWorkspace: (() => void) | null = null;
+    const targetWorkspaceUid = sharedConnection?.workspaceOwnerId ?? cloudUser.uid;
+    const connectingAsSelfOwner = !sharedConnection;
+
+    async function connectCloudWorkspace() {
+      setCloudSyncing(true);
+      setCloudSyncError(null);
+      cloudReadyRef.current = false;
+      resetKnownCloudDocs(targetWorkspaceUid);
+
+      try {
+        if (sharedConnection) {
+          const membership = await verifyMembershipStatus(
+            sharedConnection.workspaceOwnerId,
+            cloudUser!.uid
+          );
+          if (cancelled) return;
+          if (!membership || !membership.active) {
+            saveSharedWorkspaceConnection(null);
+            setSharedConnection(null);
+            showToast(
+              'Shared database access is no longer active. Reconnecting to your own workspace.',
+              'error'
+            );
+            return;
+          }
+          if (membership.role !== sharedConnection.role) {
+            const updatedConn: SharedWorkspaceConnection = {
+              ...sharedConnection,
+              role: membership.role,
+            };
+            saveSharedWorkspaceConnection(updatedConn);
+            setSharedConnection(updatedConn);
+          }
+          cloudUidRef.current = targetWorkspaceUid;
+          cloudReadyRef.current = true;
+          setSourceFilename(`Live Shared DB (${sharedConnection.workspaceName})`);
+        } else {
+          const localSeed = catalogRef.current
+            ? {
+                catalog: catalogRef.current,
+                verifications: verificationsRef.current,
+                setMappings: setMappingsRef.current,
+                customPhotos: customPhotosRef.current,
+                themePrefs: themePrefsRef.current,
+                lastDailyAuditAt: lastAuditAtRef.current,
+                workspaceName: workspaceNameRef.current,
+              }
+            : null;
+
+          const { migrated, migratedCardsCount } = await ensureUserWorkspaceAndMigrate(
+            cloudUser!,
+            localSeed
+          );
+          if (cancelled) return;
+
+          cloudUidRef.current = targetWorkspaceUid;
+          cloudReadyRef.current = true;
+          setSourceFilename(`Cloud Sync (${cloudUser!.email || 'Google'})`);
+
+          if (migrated && migratedCardsCount > 0) {
+            showToast(
+              `Cloud sync enabled — backed up ${migratedCardsCount.toLocaleString()} cards to your account`
+            );
+          }
+        }
+
+        unsubscribeWorkspace = subscribeToCloudWorkspace(
+          targetWorkspaceUid,
+          {
+            onProfile: (profile) => {
+              setCatalog((prev) => {
+                const base: CardPaxCatalog = prev ?? {
+                  schema: profile.schema,
+                  counters: profile.counters,
+                  cards: [],
+                  bulk_boxes: [],
+                };
+                const next: CardPaxCatalog = {
+                  ...base,
+                  schema: profile.schema || base.schema,
+                  counters: profile.counters,
+                };
+                persistCatalog(next);
+                return next;
+              });
+
+              if (profile.workspaceName && connectingAsSelfOwner) {
+                setOnboardingState((prev) => {
+                  if (prev.workspaceName === profile.workspaceName) return prev;
+                  const next = { ...prev, workspaceName: profile.workspaceName! };
+                  saveOnboardingState(next);
+                  return next;
+                });
+              }
+
+              if (profile.lastDailyAuditAt) {
+                saveLastDailyAuditAt(profile.lastDailyAuditAt);
+                setDailyAudit((prev) =>
+                  prev.lastRunAt === profile.lastDailyAuditAt
+                    ? prev
+                    : { ...prev, lastRunAt: profile.lastDailyAuditAt ?? null }
+                );
+              }
+
+              if (connectingAsSelfOwner && (profile.themeScheme || profile.themeWallpaper)) {
+                setThemePrefs((prev) => {
+                  const nextScheme = profile.themeScheme ?? prev.scheme;
+                  const nextWallpaper =
+                    prev.wallpaper === 'custom'
+                      ? 'custom'
+                      : profile.themeWallpaper ?? prev.wallpaper;
+                  if (nextScheme === prev.scheme && nextWallpaper === prev.wallpaper) {
+                    return prev;
+                  }
+                  applyingRemoteThemeRef.current = true;
+                  return {
+                    ...prev,
+                    scheme: nextScheme,
+                    wallpaper: nextWallpaper,
+                  };
+                });
+              }
+            },
+            onCards: (remoteCards) => {
+              setCatalog((prev) => {
+                const base: CardPaxCatalog = prev ?? {
+                  schema: 'cardpax-inventory-v1',
+                  counters: { card_seq: 1, bin_seq: 1, slab_seq: 1 },
+                  cards: [],
+                  bulk_boxes: [],
+                };
+                const next: CardPaxCatalog = {
+                  ...base,
+                  cards: remoteCards,
+                };
+                persistCatalog(next);
+                return next;
+              });
+              setCloudSyncing(false);
+            },
+            onBulkBoxes: (remoteBoxes) => {
+              setCatalog((prev) => {
+                const base: CardPaxCatalog = prev ?? {
+                  schema: 'cardpax-inventory-v1',
+                  counters: { card_seq: 1, bin_seq: 1, slab_seq: 1 },
+                  cards: [],
+                  bulk_boxes: [],
+                };
+                const next: CardPaxCatalog = {
+                  ...base,
+                  bulk_boxes: remoteBoxes,
+                };
+                persistCatalog(next);
+                return next;
+              });
+            },
+            onVerifications: (remoteVerifications) => {
+              setCardVerifications(remoteVerifications);
+              saveCardVerifications(remoteVerifications);
+            },
+            onSetMappings: (remoteMappings) => {
+              setSetMappings(remoteMappings);
+              saveSetMappings(remoteMappings);
+            },
+            onCustomPhotos: (remotePhotos) => {
+              setCustomCardPhotos(remotePhotos);
+              saveCustomCardPhotos(remotePhotos);
+            },
+          },
+          (err) => {
+            console.error('Cloud listener error:', err);
+            setCloudSyncing(false);
+            setCloudSyncError('Cloud listener disconnected. Sign in again to reconnect.');
+          },
+          { isSelfOwner: connectingAsSelfOwner }
+        );
+      } catch (err) {
+        if (!cancelled) {
+          console.error('Cloud workspace init failed:', err);
+          setCloudSyncing(false);
+          setCloudSyncError('Could not connect to cloud database.');
+          showToast('Cloud sync could not connect. Working locally for now.', 'error');
+        }
+      }
+    }
+
+    void connectCloudWorkspace();
+
+    return () => {
+      cancelled = true;
+      if (unsubscribeWorkspace) {
+        unsubscribeWorkspace();
+      }
+    };
+  }, [authReady, cloudUser, loading, sharedConnection, persistCatalog, showToast]);
+
+  const handleCloudSignIn = useCallback(async () => {
+    try {
+      const user = await signInWithGoogle();
+      // Record fresh login timestamp above any prior force-logout epoch so the user is never bounced back out
+      const minEpoch = Math.max(
+        forcedLogoutNotice?.forceLogoutEpoch ?? 0,
+        liveRelease?.forceLogoutEpoch ?? 0
+      );
+      recordFreshSignInEpoch(user.uid, minEpoch);
+      clearForcedLogoutNotice();
+      setForcedLogoutNotice(null);
+      showToast(`Signed in as ${user.email || user.displayName || 'Google user'}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('popup-closed-by-user') || msg.includes('cancelled-popup-request')) {
+        return;
+      }
+      showToast('Google sign-in could not complete. Please allow popups and try again.', 'error');
+    }
+  }, [forcedLogoutNotice?.forceLogoutEpoch, liveRelease?.forceLogoutEpoch, showToast]);
+
+  const handleCloudSignOut = useCallback(async () => {
+    try {
+      await signOutFromCloud();
+      setSourceFilename('Browser session');
+      showToast('Signed out — your local catalog remains available on this device');
+    } catch {
+      showToast('Could not sign out cleanly. Please try again.', 'error');
+    }
+  }, [showToast]);
+
+  const handleConnectedSharedWorkspace = useCallback(
+    (conn: SharedWorkspaceConnection) => {
+      saveSharedWorkspaceConnection(conn);
+      setSharedConnection(conn);
+      updateOnboarding({
+        selectedRole: conn.role,
+        workspaceName: conn.workspaceName,
+      });
+      showToast(
+        `Connected live to ${conn.workspaceName} (${conn.role === 'co_owner' ? 'Co-Owner' : 'Assistant'})`
+      );
+    },
+    [updateOnboarding, showToast]
+  );
+
+  const handleLeaveSharedWorkspace = useCallback(async () => {
+    if (sharedConnection && cloudUser) {
+      try {
+        await leaveSharedWorkspace(sharedConnection.workspaceOwnerId, cloudUser.uid);
+      } catch {
+        // Proceed with local disconnect even if already removed by owner
+      }
+    }
+    saveSharedWorkspaceConnection(null);
+    setSharedConnection(null);
+    updateOnboarding({ selectedRole: 'owner' });
+    showToast('Left shared database — reconnected to your own workspace');
+  }, [sharedConnection, cloudUser, updateOnboarding, showToast]);
+
+  const handlePushLocalToCloud = useCallback(async () => {
+    const uid = cloudUidRef.current;
+    if (!uid || !catalog || !permissions.canImportReplaceDatabase) return;
+    setCloudSyncing(true);
+    setCloudSyncError(null);
+    try {
+      await replaceCloudCatalog(uid, catalog, {
+        isSelfOwner: isSelfOwnerRef.current,
+        role: activeRoleRef.current,
+      });
+      showToast(`Synced ${catalog.cards.length.toLocaleString()} cards to cloud`);
+    } catch (err) {
+      console.error('Manual cloud push error:', err);
+      setCloudSyncError('Manual cloud sync failed.');
+      showToast('Could not sync catalog to cloud. Please try again.', 'error');
+    } finally {
+      setCloudSyncing(false);
+    }
+  }, [catalog, permissions.canImportReplaceDatabase, showToast]);
+
+  const updateCatalog = useCallback(
+    (updater: (prev: CardPaxCatalog) => CardPaxCatalog) => {
+      setCatalog((prev) => {
+        if (!prev) return prev;
+        const next = updater(prev);
+        persistCatalog(next);
+        return next;
+      });
+    },
+    [persistCatalog]
+  );
+
+  const pushNotification = useCallback(
+    (input: {
+      type: NotificationKind;
+      title: string;
+      message: string;
+      actionView?: ActiveView;
+      actionLabel?: string;
+      cardId?: string;
+    }) => {
+      const nextItem = createNotification(input);
+      setNotifications((prev) => {
+        const updated = [nextItem, ...prev].slice(0, 60);
+        saveNotifications(updated);
+        return updated;
+      });
+    },
+    []
+  );
+
+  const updateVerifications = useCallback(
+    (updater: (prev: CardVerificationMap) => CardVerificationMap) => {
+      const prevSnapshot = verificationsRef.current;
+      const next = updater(prevSnapshot);
+      verificationsRef.current = next;
+      setCardVerifications(next);
+      saveCardVerifications(next);
+      const changed: CardVerificationRecord[] = [];
+      for (const [cardId, rec] of Object.entries(next)) {
+        if (prevSnapshot[cardId] !== rec) {
+          changed.push(rec);
+        }
+      }
+      if (changed.length > 0) {
+        runCloudWrite((uid) => syncUpsertVerifications(uid, changed));
+      }
+    },
+    [runCloudWrite]
+  );
+
+  // Shared lossless JSON import helper (used by header Import AND Onboarding Roll-In)
+  const importCatalogFromFile = useCallback(
+    async (file: File): Promise<{ ok: boolean; message: string; count?: number }> => {
+      if (!permissions.canImportReplaceDatabase) {
+        const msg = 'Database replacement is restricted to Business Owners and Co-Owners.';
+        showToast(msg, 'error');
+        return { ok: false, message: msg };
+      }
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        const validated = validateCatalogJson(parsed);
+        if (!validated.valid) {
+          showToast(validated.error, 'error');
+          return { ok: false, message: validated.error };
+        }
+        setCatalog(validated.catalog);
+        persistCatalog(validated.catalog);
+        setSourceFilename(cloudUidRef.current ? `Cloud Sync (${file.name})` : file.name);
+        setSelectedCardId(null);
+        setSessionSales([]);
+        if (cloudUidRef.current && cloudReadyRef.current) {
+          setCloudSyncing(true);
+          try {
+            await replaceCloudCatalog(cloudUidRef.current, validated.catalog, {
+              isSelfOwner: isSelfOwnerRef.current,
+              role: activeRoleRef.current,
+            });
+            setCloudSyncError(null);
+          } catch (err) {
+            console.error('Import cloud sync error:', err);
+            setCloudSyncError('Imported locally, but cloud sync failed.');
+          } finally {
+            setCloudSyncing(false);
+          }
+        }
+        const count = validated.catalog.cards.length;
+        const msg = `Rolled in ${count.toLocaleString()} cards from ${file.name}${
+          cloudUidRef.current ? ' & synced live to cloud' : ''
+        }.`;
+        showToast(msg);
+        pushNotification({
+          type: 'info',
+          title: 'Catalog Imported',
+          message: `Loaded ${count.toLocaleString()} cards from ${file.name}.`,
+          actionView: 'catalog',
+        });
+        return { ok: true, message: msg, count };
+      } catch {
+        const msg = 'Invalid JSON file. Please select a valid CardPax catalog export.';
+        showToast(msg, 'error');
+        return { ok: false, message: msg };
+      }
+    },
+    [permissions.canImportReplaceDatabase, persistCatalog, pushNotification, showToast]
+  );
+
+  const handleStartBlankDatabase = useCallback(async () => {
+    if (!permissions.canImportReplaceDatabase) return;
+    if (sharedConnection) {
+      showToast('Leave the shared database first before wiping your own personal database.', 'error');
+      throw new Error('Cannot wipe while connected to a shared workspace.');
+    }
+
+    const blank: CardPaxCatalog = {
+      schema: 'cardpax-inventory-v1',
+      counters: { card_seq: 1, bin_seq: 1, slab_seq: 1 },
+      cards: [],
+      bulk_boxes: [],
+    };
+
+    if (cloudUser && isSelfOwnerRef.current && cloudReadyRef.current) {
+      setCloudSyncing(true);
+      try {
+        await wipeOwnerCloudWorkspace(cloudUser.uid);
+        setCloudSyncError(null);
+      } catch (err) {
+        console.error('Blank database sync error:', err);
+        const msg = 'Could not wipe your cloud database. Please check your connection and try again.';
+        setCloudSyncError(msg);
+        showToast(msg, 'error');
+        throw err instanceof Error ? err : new Error(msg);
+      } finally {
+        setCloudSyncing(false);
+      }
+    }
+
+    setCatalog(blank);
+    persistCatalog(blank);
+    setCardVerifications({});
+    saveCardVerifications({});
+    setCustomCardPhotos({});
+    saveCustomCardPhotos({});
+    setSetMappings({});
+    saveSetMappings({});
+    setPriceLabelNotices({});
+    savePriceLabelNotices({});
+    setNotifications([]);
+    saveNotifications([]);
+    setDailyAudit((prev) => ({ ...prev, running: false, current: 0, total: 0, lastRunAt: null }));
+    saveLastDailyAuditAt(null);
+    setSelectedCardId(null);
+    setPreviewCard(null);
+    setSessionSales([]);
+    setSourceFilename(cloudUser ? 'Cloud Sync (Clean Database)' : 'New Database');
+    showToast('Your database is wiped clean and ready for upload (starting at CPX-0001).');
+  }, [cloudUser, permissions.canImportReplaceDatabase, persistCatalog, sharedConnection, showToast]);
+
+  // Import JSON handler — strictly lossless
+  const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await importCatalogFromFile(file);
+  };
+
+  const handleExport = () => {
+    if (!catalog) return;
+    triggerCatalogDownload(catalog);
+    showToast(`Exported ${catalog.cards.length.toLocaleString()} cards to JSON`);
+    pushNotification({
+      type: 'success',
+      title: 'Catalog Exported',
+      message: `Exported ${catalog.cards.length.toLocaleString()} cards in CardPax JSON schema.`,
+    });
+  };
+
+  const updatePriceNotices = useCallback(
+    (updater: (prev: PriceLabelNoticeMap) => PriceLabelNoticeMap) => {
+      setPriceLabelNotices((prev) => {
+        const next = updater(prev);
+        savePriceLabelNotices(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleUpdateCard = useCallback(
+    (updated: CardRecord, toastMessage?: string) => {
+      const existing = catalogRef.current?.cards.find((c) => c.id === updated.id);
+      updateCatalog((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) => (c.id === updated.id ? updated : c)),
+      }));
+      runCloudWrite((uid, role) => syncUpsertCard(uid, updated, role));
+      if (existing && Math.abs((existing.market ?? 0) - (updated.market ?? 0)) >= 0.01) {
+        const suggestedAsking = computeCardRuleAsking(updated, pricingRulesRef.current);
+        updatePriceNotices((prev) => ({
+          ...prev,
+          [updated.id]: {
+            cardId: updated.id,
+            oldMarket: existing.market ?? 0,
+            newMarket: updated.market ?? 0,
+            oldAsking: existing.asking_price ?? null,
+            suggestedAsking,
+            flaggedAt: todayISO(),
+            queuedForLabel: updated.label_status === 'pending',
+          },
+        }));
+      }
+      if (toastMessage) {
+        showToast(toastMessage);
+      }
+    },
+    [updateCatalog, updatePriceNotices, showToast, runCloudWrite]
+  );
+
+  const handleBatchUpdateCards = useCallback(
+    (updatedCards: CardRecord[], toastMessage?: string) => {
+      if (updatedCards.length === 0) return;
+      const prevById = new Map((catalogRef.current?.cards ?? []).map((c) => [c.id, c]));
+      const byId = new Map(updatedCards.map((c) => [c.id, c]));
+      updateCatalog((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) => byId.get(c.id) ?? c),
+      }));
+      runCloudWrite((uid, role) => syncUpsertCardsBatch(uid, updatedCards, role));
+
+      // Track market shifts so Workbench immediately flags stale stickers & label updates
+      const today = todayISO();
+      updatePriceNotices((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const u of updatedCards) {
+          const oldCard = prevById.get(u.id);
+          if (!oldCard) continue;
+          if (Math.abs((oldCard.market ?? 0) - (u.market ?? 0)) >= 0.01) {
+            next[u.id] = {
+              cardId: u.id,
+              oldMarket: oldCard.market ?? 0,
+              newMarket: u.market ?? 0,
+              oldAsking: oldCard.asking_price ?? null,
+              suggestedAsking: computeCardRuleAsking(u, pricingRulesRef.current),
+              flaggedAt: today,
+              queuedForLabel: u.label_status === 'pending',
+            };
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+
+      if (toastMessage) {
+        showToast(toastMessage);
+      }
+    },
+    [updateCatalog, updatePriceNotices, showToast, runCloudWrite]
+  );
+
+  const handleUpdatePricingRules = useCallback(
+    (next: PricingRules) => {
+      const saved = savePricingRules(next);
+      setPricingRules(saved);
+      showToast(
+        `Saved Pricing Rules (${saved.askingMultiplierPct}% of market · reprint alert ≥ $${saved.reprintMinDollar.toFixed(2)} / ${saved.reprintMinPct}%)`
+      );
+    },
+    [showToast]
+  );
+
+  const handleSaveSetMappings = useCallback(
+    (next: SetMappingMap) => {
+      setSetMappings(next);
+      saveSetMappings(next);
+      runCloudWrite((uid, role) => syncSetMappings(uid, next, role !== 'assistant'));
+      showToast('Saved TCG set mappings');
+    },
+    [showToast, runCloudWrite]
+  );
+
+  const handleRefreshAllPrices = useCallback(() => {
+    if (!catalog) return;
+    const activeLocated = catalog.cards.filter(
+      (c) => isLocatedCard(c) && (c.status === 'in_stock' || c.status === 'on_hold')
+    );
+    if (activeLocated.length === 0) {
+      showToast('No active located cards to refresh.', 'error');
+      return;
+    }
+    setRefreshModalState({
+      title: `Refresh All Prices (${activeLocated.length} active cards)`,
+      targetCards: activeLocated,
+    });
+  }, [catalog, showToast]);
+
+  const handleRefreshSingleCard = useCallback((card: CardRecord) => {
+    setRefreshModalState({
+      title: `Refresh Price — ${card.id} ${card.name}`,
+      targetCards: [card],
+    });
+  }, []);
+
+  const handleCreateCard = useCallback(
+    (newCard: CardRecord, counterKey: 'card_seq' | 'bin_seq' | 'slab_seq') => {
+      const current = catalogRef.current;
+      const nextCounters = current
+        ? {
+            ...current.counters,
+            [counterKey]: current.counters[counterKey] + 1,
+          }
+        : null;
+      updateCatalog((prev) => ({
+        ...prev,
+        counters: {
+          ...prev.counters,
+          [counterKey]: prev.counters[counterKey] + 1,
+        },
+        cards: [newCard, ...prev.cards],
+      }));
+      runCloudWrite(async (uid, role, selfOwner) => {
+        await syncUpsertCard(uid, newCard, role);
+        if (nextCounters) {
+          await syncWorkspaceMeta(uid, { counters: nextCounters }, { isSelfOwner: selfOwner, role });
+        }
+      });
+      showToast(`Created ${newCard.id} — ${newCard.name}`);
+    },
+    [updateCatalog, showToast, runCloudWrite]
+  );
+
+  const handleCreateCardsBatch = useCallback(
+    (items: BatchCardCreationItem[]) => {
+      if (items.length === 0) return;
+      const current = catalogRef.current;
+      const nextCounters = current ? { ...current.counters } : null;
+      if (nextCounters) {
+        for (const item of items) {
+          nextCounters[item.counterKey] += 1;
+        }
+      }
+      const createdCards = items.map((i) => i.card);
+      updateCatalog((prev) => {
+        const updatedCounters = { ...prev.counters };
+        for (const item of items) {
+          updatedCounters[item.counterKey] += 1;
+        }
+        return {
+          ...prev,
+          counters: updatedCounters,
+          cards: [...createdCards.slice().reverse(), ...prev.cards],
+        };
+      });
+      runCloudWrite(async (uid, role, selfOwner) => {
+        await syncUpsertCardsBatch(uid, createdCards, role);
+        if (nextCounters) {
+          await syncWorkspaceMeta(uid, { counters: nextCounters }, { isSelfOwner: selfOwner, role });
+        }
+      });
+      showToast(`Added ${items.length} ${items.length === 1 ? 'card' : 'cards'} to inventory`);
+    },
+    [updateCatalog, showToast, runCloudWrite]
+  );
+
+  const handleRepriceAndQueueLabel = useCallback(
+    (card: CardRecord, newAsking: number) => {
+      const updated: CardRecord = {
+        ...card,
+        asking_price: newAsking,
+        label_status: 'pending',
+        label_batch: null,
+      };
+      updateCatalog((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) => (c.id === card.id ? updated : c)),
+      }));
+      runCloudWrite((uid, role) => syncUpsertCard(uid, updated, role));
+      updatePriceNotices((prev) => ({
+        ...prev,
+        [card.id]: {
+          cardId: card.id,
+          oldMarket: prev[card.id]?.oldMarket ?? card.market ?? 0,
+          newMarket: card.market ?? 0,
+          oldAsking: card.asking_price ?? null,
+          suggestedAsking: newAsking,
+          flaggedAt: todayISO(),
+          queuedForLabel: true,
+        },
+      }));
+      showToast(`Updated ${card.id} sticker to ${formatCurrency(newAsking)} & queued label`);
+      pushNotification({
+        type: 'label',
+        title: `Label Queued (${card.id})`,
+        message: `${card.name} sticker updated to ${formatCurrency(newAsking)} and queued for printing.`,
+        actionView: 'labels',
+        actionLabel: 'Open Labels Queue',
+        cardId: card.id,
+      });
+    },
+    [updateCatalog, updatePriceNotices, showToast, pushNotification, runCloudWrite]
+  );
+
+  const handleSyncAllPriceLabels = useCallback(
+    (items: LabelPriceUpdateItem[]) => {
+      if (items.length === 0) return;
+      const byId = new Map(items.map((i) => [i.card.id, i]));
+      const updatedCards: CardRecord[] = (catalogRef.current?.cards ?? [])
+        .filter((c) => byId.has(c.id))
+        .map((c) => ({
+          ...c,
+          asking_price: byId.get(c.id)!.suggestedAsking,
+          label_status: 'pending',
+          label_batch: null,
+        }));
+      updateCatalog((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) => {
+          const item = byId.get(c.id);
+          if (!item) return c;
+          return {
+            ...c,
+            asking_price: item.suggestedAsking,
+            label_status: 'pending',
+            label_batch: null,
+          };
+        }),
+      }));
+      if (updatedCards.length > 0) {
+        runCloudWrite((uid, role) => syncUpsertCardsBatch(uid, updatedCards, role));
+      }
+      const today = todayISO();
+      updatePriceNotices((prev) => {
+        const next = { ...prev };
+        for (const item of items) {
+          next[item.card.id] = {
+            cardId: item.card.id,
+            oldMarket: prev[item.card.id]?.oldMarket ?? item.currentMarket,
+            newMarket: item.currentMarket,
+            oldAsking: item.currentAsking,
+            suggestedAsking: item.suggestedAsking,
+            flaggedAt: today,
+            queuedForLabel: true,
+          };
+        }
+        return next;
+      });
+      showToast(`Updated ${items.length} sticker prices & queued pending labels`);
+      pushNotification({
+        type: 'label',
+        title: `${items.length} Price-Update Labels Queued`,
+        message: `Synced asking prices to updated Market Prices and queued stickers for printing.`,
+        actionView: 'labels',
+        actionLabel: 'Print Pending Labels',
+      });
+    },
+    [updateCatalog, updatePriceNotices, showToast, pushNotification, runCloudWrite]
+  );
+
+  // Build CardVerificationRecord from server waterfall verification result
+  const toVerificationRecord = useCallback(
+    (
+      card: CardRecord,
+      result: ServerVerifyResult,
+      existing?: CardVerificationRecord
+    ): CardVerificationRecord => {
+      const nowIso = new Date().toISOString();
+      if (result.status === 'verified') {
+        return {
+          cardId: card.id,
+          status: 'verified',
+          issueType: null,
+          reason: null,
+          source: result.source,
+          pairedUrl: result.pairedUrl,
+          imageUrl: result.imageUrl,
+          fallbackImageUrl: result.fallbackImageUrl,
+          matchedTitle: result.matchedTitle,
+          matchedSet: result.matchedSet,
+          matchedNumber: result.matchedNumber,
+          matchedFinish: result.matchedFinish,
+          proposedMarket: result.marketPrice,
+          candidates: result.candidates,
+          waterfallLog: result.waterfallLog,
+          lastCheckedAt: nowIso,
+          manualOverride: existing?.manualOverride,
+        };
+      }
+      return {
+        cardId: card.id,
+        status: 'needs_review',
+        issueType: result.status,
+        reason:
+          result.reason ||
+          'Card link or image could not be verified — review and approve in Workbench.',
+        source: result.source,
+        pairedUrl: result.pairedUrl ?? existing?.pairedUrl ?? null,
+        imageUrl: result.imageUrl,
+        fallbackImageUrl: result.fallbackImageUrl,
+        matchedTitle: result.matchedTitle,
+        matchedSet: result.matchedSet,
+        matchedNumber: result.matchedNumber,
+        matchedFinish: result.matchedFinish,
+        proposedMarket: result.marketPrice,
+        candidates: result.candidates,
+        waterfallLog: result.waterfallLog,
+        lastCheckedAt: nowIso,
+        manualOverride: false,
+      };
+    },
+    []
+  );
+
+  // Handle single-card verification result (from CardImagePreviewModal or Workbench single re-run)
+  const handleSingleCardVerified = useCallback(
+    (card: CardRecord, result: ServerVerifyResult) => {
+      const existing = verificationsRef.current[card.id];
+      const hasCustomPhoto = Boolean(customPhotosRef.current[card.id]);
+
+      // Keep custom-photo manual overrides on catalog even if online lookup doesn't exist (e.g. Chinese cards)
+      if (existing?.manualOverride && hasCustomPhoto && result.status !== 'verified') {
+        updateVerifications((prev) => ({
+          ...prev,
+          [card.id]: {
+            ...existing,
+            lastCheckedAt: new Date().toISOString(),
+            waterfallLog: result.waterfallLog,
+          },
+        }));
+        return;
+      }
+
+      const nextRecord = toVerificationRecord(card, result, existing);
+      updateVerifications((prev) => ({
+        ...prev,
+        [card.id]: nextRecord,
+      }));
+
+      // Apply verified Market Price update automatically when a verified source returns a live Market Price
+      if (
+        result.status === 'verified' &&
+        result.marketPrice !== null &&
+        result.marketPrice > 0 &&
+        Math.abs(result.marketPrice - (card.market ?? 0)) >= 0.01
+      ) {
+        const today = todayISO();
+        const srcTag = verificationSourceToSrcTag(result.source, 'web_link');
+        const updatedCard: CardRecord = {
+          ...card,
+          market: result.marketPrice,
+          market_source: `${result.source} Market Price ${today}`,
+          price_history: [
+            ...(card.price_history ?? []),
+            { date: today, market: result.marketPrice, src: srcTag },
+          ],
+        };
+        handleUpdateCard(updatedCard);
+        pushNotification({
+          type: 'price',
+          title: `Market Price Updated (${card.id})`,
+          message: `${card.name}: ${formatCurrency(card.market)} → ${formatCurrency(
+            result.marketPrice
+          )} via ${result.source}.`,
+          actionView: 'workbench',
+          actionLabel: 'Check Price Labels',
+          cardId: card.id,
+        });
+      } else if (result.status !== 'verified') {
+        pushNotification({
+          type: 'warning',
+          title: `Moved to Workbench (${card.id})`,
+          message: `${card.name} was removed from Catalog: ${
+            result.reason || 'Broken link or missing card image.'
+          }`,
+          actionView: 'workbench',
+          actionLabel: 'Review in Workbench',
+          cardId: card.id,
+        });
+      }
+    },
+    [toVerificationRecord, updateVerifications, handleUpdateCard, pushNotification]
+  );
+
+  // Manually send any card from Card View to Workbench review
+  const handleSendToWorkbench = useCallback(
+    (card: CardRecord, reason: string) => {
+      const existing = verificationsRef.current[card.id];
+      updateVerifications((prev) => ({
+        ...prev,
+        [card.id]: {
+          cardId: card.id,
+          status: 'needs_review',
+          issueType: 'manual_flag',
+          reason,
+          source: existing?.source ?? 'None',
+          pairedUrl: existing?.pairedUrl ?? null,
+          imageUrl: existing?.imageUrl ?? null,
+          fallbackImageUrl: existing?.fallbackImageUrl ?? null,
+          matchedTitle: existing?.matchedTitle ?? null,
+          matchedSet: existing?.matchedSet ?? null,
+          matchedNumber: existing?.matchedNumber ?? null,
+          matchedFinish: existing?.matchedFinish ?? null,
+          proposedMarket: existing?.proposedMarket ?? card.market ?? null,
+          candidates: existing?.candidates ?? [],
+          waterfallLog: existing?.waterfallLog ?? [],
+          lastCheckedAt: new Date().toISOString(),
+          manualOverride: false,
+        },
+      }));
+      setWorkbenchTabRequest('review');
+      setActiveView('workbench');
+      showToast(`Sent ${card.id} to Workbench for pairing & review`);
+      pushNotification({
+        type: 'warning',
+        title: `Sent to Workbench (${card.id})`,
+        message: `${card.name} moved off Catalog for manual link/photo review.`,
+        actionView: 'workbench',
+        actionLabel: 'Open Review Queue',
+        cardId: card.id,
+      });
+    },
+    [updateVerifications, showToast, pushNotification]
+  );
+
+  // Approve reviewed/paired card in Workbench and return it to active Catalog
+  const handleApproveReviewedCard = useCallback(
+    (payload: ApproveReviewedCardPayload) => {
+      const existingCard = catalogRef.current?.cards.find((c) => c.id === payload.cardId);
+      if (!existingCard) return;
+
+      // 1. Persist custom uploaded photo if changed
+      const photoDraft = payload.customPhotoDataUrl;
+      if (photoDraft !== undefined) {
+        setCustomCardPhotos((prev) => {
+          const next = { ...prev };
+          if (photoDraft === null) {
+            delete next[payload.cardId];
+          } else {
+            next[payload.cardId] = photoDraft;
+          }
+          const savedOk = saveCustomCardPhotos(next);
+          if (!savedOk) {
+            showToast(
+              'Custom photo kept for this session, but browser storage is nearly full.',
+              'error'
+            );
+          }
+          return next;
+        });
+        runCloudWrite((uid, role) => syncCustomPhoto(uid, payload.cardId, photoDraft, role));
+      }
+
+      // 2. Persist verified / manually approved status (restores card to active Catalog!)
+      updateVerifications((prev) => ({
+        ...prev,
+        [payload.cardId]: payload.verification,
+      }));
+
+      // 3. Apply clean CardPax-schema edits + append-only price_history if market changed
+      const today = todayISO();
+      const marketChanged =
+        Math.abs((existingCard.market ?? 0) - payload.edits.market) >= 0.01;
+      const isBin =
+        existingCard.id.startsWith('BIN-') ||
+        (payload.edits.market > 0 && payload.edits.market < 1);
+      const nextAsking = payload.edits.repriceAndQueueLabel
+        ? computeRuleAskingPrice(
+            payload.edits.market,
+            isBin,
+            existingCard.cost_basis,
+            pricingRulesRef.current
+          )
+        : existingCard.asking_price;
+
+      const updatedCard: CardRecord = {
+        ...existingCard,
+        name: payload.edits.name,
+        set: payload.edits.set,
+        number: payload.edits.number || null,
+        variant: payload.edits.variant || null,
+        market: payload.edits.market,
+        ...(marketChanged
+          ? {
+              market_source: `${payload.edits.marketSourceLabel || 'Workbench Review'} ${today}`,
+              price_history: [
+                ...(existingCard.price_history ?? []),
+                {
+                  date: today,
+                  market: payload.edits.market,
+                  src: verificationSourceToSrcTag(
+                    payload.verification.source,
+                    'workbench_manual'
+                  ),
+                },
+              ],
+            }
+          : {}),
+        ...(payload.edits.repriceAndQueueLabel
+          ? {
+              asking_price: nextAsking,
+              label_status: 'pending',
+              label_batch: null,
+            }
+          : {}),
+      };
+
+      handleUpdateCard(
+        updatedCard,
+        `Approved ${updatedCard.id} — restored to Catalog`
+      );
+
+      pushNotification({
+        type: 'success',
+        title: `Approved & Returned to Catalog (${updatedCard.id})`,
+        message: `${updatedCard.name} paired via ${payload.verification.source} · Market ${formatCurrency(
+          updatedCard.market
+        )}.`,
+        actionView: 'catalog',
+        actionLabel: 'View in Catalog',
+        cardId: updatedCard.id,
+      });
+    },
+    [updateVerifications, handleUpdateCard, showToast, pushNotification, runCloudWrite]
+  );
+
+  // Automated Daily Link, Image & Market Price Sweep (7-source Pokémon waterfall)
+  const runDailyVerificationSweep = useCallback(
+    async (isManual = false) => {
+      const currentCatalog = catalogRef.current;
+      if (!currentCatalog || auditRunningRef.current) return;
+      const candidates = currentCatalog.cards.filter(
+        (c) => isLocatedCard(c) && (c.status === 'in_stock' || c.status === 'on_hold')
+      );
+      if (candidates.length === 0) return;
+
+      auditRunningRef.current = true;
+      setDailyAudit((prev) => ({
+        ...prev,
+        running: true,
+        current: 0,
+        total: candidates.length,
+      }));
+
+      if (isManual) {
+        showToast(
+          `Running live Pokémon multi-language check (TCGplayer → PriceCharting → Bulbapedia → Limitless → Pokémon TCG API → TCGdex) on ${candidates.length} cards...`
+        );
+      }
+
+      const today = todayISO();
+      const verificationUpdates: CardVerificationMap = {};
+      const cardUpdates: CardRecord[] = [];
+      let verifiedCount = 0;
+      let priceUpdatedCount = 0;
+      let quarantinedCount = 0;
+      let skippedManualCount = 0;
+      let completed = 0;
+
+      const currentVerifications = verificationsRef.current;
+      const currentPhotos = customPhotosRef.current;
+      const currentMappings = setMappingsRef.current;
+
+      const CONCURRENCY = 2;
+      for (let i = 0; i < candidates.length; i += CONCURRENCY) {
+        const batch = candidates.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          batch.map(async (card) => {
+            const existing = currentVerifications[card.id];
+            const hasCustomPhoto = Boolean(currentPhotos[card.id]);
+
+            // Respect manually approved Chinese/foreign cards with uploaded photos so they aren't repeatedly removed
+            if (existing?.manualOverride && hasCustomPhoto && !existing.pairedUrl) {
+              skippedManualCount += 1;
+              completed += 1;
+              return;
+            }
+
+            try {
+              const res = await verifyCardViaServer(card, {
+                pairedUrl: existing?.pairedUrl,
+                setMappings: currentMappings,
+              });
+
+              if (existing?.manualOverride && hasCustomPhoto && res.status !== 'verified') {
+                verificationUpdates[card.id] = {
+                  ...existing,
+                  lastCheckedAt: new Date().toISOString(),
+                  waterfallLog: res.waterfallLog,
+                };
+                skippedManualCount += 1;
+              } else {
+                const nextRec = toVerificationRecord(card, res, existing);
+                verificationUpdates[card.id] = nextRec;
+
+                if (res.status === 'verified') {
+                  verifiedCount += 1;
+                  if (
+                    res.marketPrice !== null &&
+                    res.marketPrice > 0 &&
+                    Math.abs(res.marketPrice - (card.market ?? 0)) >= 0.01
+                  ) {
+                    const srcTag = verificationSourceToSrcTag(res.source, 'web_link');
+                    cardUpdates.push({
+                      ...card,
+                      market: res.marketPrice,
+                      market_source: `${res.source} Market Price ${today}`,
+                      price_history: [
+                        ...(card.price_history ?? []),
+                        { date: today, market: res.marketPrice, src: srcTag },
+                      ],
+                    });
+                    priceUpdatedCount += 1;
+                  }
+                } else {
+                  quarantinedCount += 1;
+                }
+              }
+            } catch {
+              // Network hiccup on a single card — do not falsely wipe existing good verification
+            } finally {
+              completed += 1;
+              setDailyAudit((prev) => ({ ...prev, current: completed }));
+            }
+          })
+        );
+      }
+
+      if (Object.keys(verificationUpdates).length > 0) {
+        updateVerifications((prev) => ({
+          ...prev,
+          ...verificationUpdates,
+        }));
+      }
+
+      if (cardUpdates.length > 0) {
+        handleBatchUpdateCards(cardUpdates);
+      }
+
+      const finishedAt = new Date().toISOString();
+      saveLastDailyAuditAt(finishedAt);
+      runCloudWrite((uid, role, selfOwner) =>
+        syncWorkspaceMeta(uid, { lastDailyAuditAt: finishedAt }, { isSelfOwner: selfOwner, role })
+      );
+      auditRunningRef.current = false;
+      setDailyAudit({
+        running: false,
+        current: candidates.length,
+        total: candidates.length,
+        lastRunAt: finishedAt,
+      });
+
+      const summaryParts = [
+        `${verifiedCount} verified`,
+        `${priceUpdatedCount} Market ${priceUpdatedCount === 1 ? 'price' : 'prices'} updated`,
+      ];
+      if (quarantinedCount > 0) {
+        summaryParts.push(`${quarantinedCount} sent to Workbench for review`);
+      }
+      if (skippedManualCount > 0) {
+        summaryParts.push(`${skippedManualCount} manual photo cards kept`);
+      }
+
+      pushNotification({
+        type: quarantinedCount > 0 ? 'warning' : priceUpdatedCount > 0 ? 'price' : 'success',
+        title: isManual ? 'Link & Market Check Complete' : 'Daily Automatic Check Complete',
+        message: summaryParts.join(' · ') + '.',
+        actionView: quarantinedCount > 0 ? 'workbench' : 'catalog',
+        actionLabel:
+          quarantinedCount > 0 ? `Review ${quarantinedCount} Flagged Cards` : undefined,
+      });
+
+      if (isManual) {
+        showToast(`Check complete: ${summaryParts.join(', ')}`);
+      }
+    },
+    [
+      toVerificationRecord,
+      updateVerifications,
+      handleBatchUpdateCards,
+      pushNotification,
+      showToast,
+      runCloudWrite,
+    ]
+  );
+
+  // Trigger daily automated verification once per 24h when catalog loads
+  useEffect(() => {
+    if (!catalog || loading || autoAuditTriggeredRef.current) return;
+    if (isDailyAuditDue(dailyAudit.lastRunAt)) {
+      autoAuditTriggeredRef.current = true;
+      const timer = window.setTimeout(() => {
+        runDailyVerificationSweep(false);
+      }, 1500);
+      return () => window.clearTimeout(timer);
+    }
+  }, [catalog, loading, dailyAudit.lastRunAt, runDailyVerificationSweep]);
+
+  const generateNextTxnId = useCallback((): string => {
+    const todayCompact = todayISO().replace(/-/g, '');
+    const prefix = `TXN-${todayCompact}-`;
+    let maxSeq = 0;
+    const inspect = (txn: string | null | undefined) => {
+      if (!txn || !txn.startsWith(prefix)) return;
+      const num = parseInt(txn.slice(prefix.length), 10);
+      if (Number.isFinite(num) && num > maxSeq) maxSeq = num;
+    };
+    for (const c of catalogRef.current?.cards ?? []) inspect(c.sold_txn);
+    return `${prefix}${String(maxSeq + 1).padStart(3, '0')}`;
+  }, []);
+
+  const handleQuickSell = useCallback(
+    (card: CardRecord, price: number, note?: string, paymentMethod?: PaymentMethod) => {
+      const snapshot: CardRecord = { ...card };
+      const txnId = generateNextTxnId();
+      const noteParts = [paymentMethod ? `[${paymentMethod}]` : null, note?.trim() || null].filter(
+        Boolean
+      );
+      const updated: CardRecord = {
+        ...card,
+        status: 'sold',
+        sold_price: price,
+        sold_date: todayISO(),
+        sold_txn: txnId,
+        market_at_sale: card.market,
+        label_status: 'sold',
+      };
+      if (noteParts.length > 0) {
+        updated.sold_note = noteParts.join(' ');
+      }
+
+      updateCatalog((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) => (c.id === card.id ? updated : c)),
+      }));
+      runCloudWrite((uid, role) => syncUpsertCard(uid, updated, role));
+
+      setSessionSales((prev) => [
+        {
+          cardId: card.id,
+          cardName: card.name,
+          soldPrice: price,
+          timestamp: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+          previousCardSnapshot: snapshot,
+          txnId,
+          paymentMethod,
+        },
+        ...prev,
+      ]);
+
+      showToast(
+        `Sold ${card.id} for ${formatCurrency(price)}${paymentMethod ? ` (${paymentMethod})` : ''}`
+      );
+      pushNotification({
+        type: 'success',
+        title: `Sold ${card.id}`,
+        message: `${card.name} sold for ${formatCurrency(price)}${paymentMethod ? ` via ${paymentMethod}` : ''}.`,
+        actionView: 'sell',
+        cardId: card.id,
+      });
+    },
+    [generateNextTxnId, updateCatalog, showToast, pushNotification, runCloudWrite]
+  );
+
+  const handleSellBundle = useCallback(
+    (
+      items: BundleSellItemInput[],
+      paymentMethod: PaymentMethod,
+      note?: string
+    ): SessionSale | null => {
+      if (items.length === 0) return null;
+      const today = todayISO();
+      const txnId = generateNextTxnId();
+      const noteParts = [
+        `[${paymentMethod}]`,
+        items.length > 1 ? `Bundle (${items.length} cards)` : null,
+        note?.trim() || null,
+      ].filter(Boolean);
+      const combinedNote = noteParts.join(' · ');
+
+      const bundleItems: SessionSaleItem[] = [];
+      const updatedById = new Map<string, CardRecord>();
+      let totalPrice = 0;
+
+      for (const item of items) {
+        const snapshot: CardRecord = { ...item.card };
+        const roundedPrice = Math.round(item.soldPrice * 100) / 100;
+        totalPrice += roundedPrice;
+        const updatedCard: CardRecord = {
+          ...item.card,
+          status: 'sold',
+          sold_price: roundedPrice,
+          sold_date: today,
+          sold_txn: txnId,
+          sold_note: combinedNote,
+          market_at_sale: item.card.market,
+          label_status: 'sold',
+        };
+        updatedById.set(item.card.id, updatedCard);
+        bundleItems.push({
+          cardId: item.card.id,
+          cardName: item.card.name,
+          soldPrice: roundedPrice,
+          previousCardSnapshot: snapshot,
+        });
+      }
+
+      totalPrice = Math.round(totalPrice * 100) / 100;
+      const updatedList = Array.from(updatedById.values());
+
+      updateCatalog((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) => updatedById.get(c.id) ?? c),
+      }));
+      runCloudWrite((uid, role) => syncUpsertCardsBatch(uid, updatedList, role));
+
+      const first = bundleItems[0];
+      const summaryName =
+        bundleItems.length === 1
+          ? first.cardName
+          : `${bundleItems.length}-Card Bundle (${first.cardName} + ${bundleItems.length - 1} more)`;
+
+      const saleRecord: SessionSale = {
+        cardId: bundleItems.length === 1 ? first.cardId : txnId,
+        cardName: summaryName,
+        soldPrice: totalPrice,
+        timestamp: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+        previousCardSnapshot: first.previousCardSnapshot,
+        txnId,
+        paymentMethod,
+        bundleItems,
+      };
+
+      setSessionSales((prev) => [saleRecord, ...prev]);
+      showToast(
+        `Sold ${bundleItems.length} ${bundleItems.length === 1 ? 'card' : 'cards'} (${txnId}) for ${formatCurrency(totalPrice)} via ${paymentMethod}`
+      );
+      pushNotification({
+        type: 'success',
+        title: `Sale Recorded (${txnId})`,
+        message: `${summaryName} sold for ${formatCurrency(totalPrice)} (${paymentMethod}).`,
+        actionView: 'sell',
+      });
+      return saleRecord;
+    },
+    [generateNextTxnId, updateCatalog, showToast, pushNotification, runCloudWrite]
+  );
+
+  const handleUndoSale = useCallback(
+    (sale: SessionSale) => {
+      const itemsToRestore: SessionSaleItem[] =
+        sale.bundleItems && sale.bundleItems.length > 0
+          ? sale.bundleItems
+          : [
+              {
+                cardId: sale.cardId,
+                cardName: sale.cardName,
+                soldPrice: sale.soldPrice,
+                previousCardSnapshot: sale.previousCardSnapshot,
+              },
+            ];
+      const restoreMap = new Map(
+        itemsToRestore.map((item) => [item.cardId, item.previousCardSnapshot])
+      );
+      const restoreList = itemsToRestore.map((item) => item.previousCardSnapshot);
+
+      updateCatalog((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) => restoreMap.get(c.id) ?? c),
+      }));
+      runCloudWrite((uid, role) =>
+        restoreList.length === 1
+          ? syncUpsertCard(uid, restoreList[0], role)
+          : syncUpsertCardsBatch(uid, restoreList, role)
+      );
+      setSessionSales((prev) =>
+        prev.filter((s) =>
+          sale.txnId ? s.txnId !== sale.txnId : s.cardId !== sale.cardId
+        )
+      );
+      showToast(
+        restoreList.length === 1
+          ? `Restored ${restoreList[0].id} to in stock`
+          : `Restored ${restoreList.length} cards from ${sale.txnId || 'bundle'} to in stock`
+      );
+    },
+    [updateCatalog, showToast, runCloudWrite]
+  );
+
+  const handleReleaseHold = useCallback(
+    (card: CardRecord) => {
+      const updated: CardRecord = { ...card, status: 'in_stock' };
+      delete updated.hold_for;
+      delete updated.hold_until;
+      delete updated.hold_note;
+      handleUpdateCard(updated, `Released hold on ${card.id}`);
+    },
+    [handleUpdateCard]
+  );
+
+  const handleUpdateLabelBatch = useCallback(
+    (
+      cardIds: string[],
+      labelStatus: 'pending' | 'batched' | 'printed',
+      batchName: string | null
+    ) => {
+      const idSet = new Set(cardIds);
+      const updatedCards: CardRecord[] = (catalogRef.current?.cards ?? [])
+        .filter((c) => idSet.has(c.id))
+        .map((c) => ({
+          ...c,
+          label_status: labelStatus,
+          label_batch: batchName ?? c.label_batch ?? null,
+        }));
+      updateCatalog((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) =>
+          idSet.has(c.id)
+            ? {
+                ...c,
+                label_status: labelStatus,
+                label_batch: batchName ?? c.label_batch ?? null,
+              }
+            : c
+        ),
+      }));
+      if (updatedCards.length > 0) {
+        runCloudWrite((uid, role) => syncUpsertCardsBatch(uid, updatedCards, role));
+      }
+      if (labelStatus === 'batched' || labelStatus === 'printed') {
+        updatePriceNotices((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const id of cardIds) {
+            if (next[id]) {
+              delete next[id];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+      showToast(
+        `Updated ${cardIds.length} ${cardIds.length === 1 ? 'card' : 'cards'} to ${labelStatus}${
+          batchName ? ` (${batchName})` : ''
+        }`
+      );
+    },
+    [updateCatalog, updatePriceNotices, showToast, runCloudWrite]
+  );
+
+  const handleAddBulkBox = useCallback(
+    (box: BulkBoxRecord) => {
+      updateCatalog((prev) => ({
+        ...prev,
+        bulk_boxes: [...(prev.bulk_boxes ?? []), box],
+      }));
+      runCloudWrite((uid, role) => syncUpsertBulkBox(uid, box, role));
+      showToast(`Added bulk box ${box.id}`);
+    },
+    [updateCatalog, showToast, runCloudWrite]
+  );
+
+  const handleUpdateBulkBox = useCallback(
+    (updated: BulkBoxRecord, toastMessage?: string) => {
+      updateCatalog((prev) => ({
+        ...prev,
+        bulk_boxes: (prev.bulk_boxes ?? []).map((b) =>
+          b.id === updated.id ? updated : b
+        ),
+      }));
+      runCloudWrite((uid, role) => syncUpsertBulkBox(uid, updated, role));
+      if (toastMessage) {
+        showToast(toastMessage);
+      }
+    },
+    [updateCatalog, showToast, runCloudWrite]
+  );
+
+  const selectedCard = useMemo(() => {
+    if (!catalog || !selectedCardId) return null;
+    return catalog.cards.find((c) => c.id === selectedCardId) ?? null;
+  }, [catalog, selectedCardId]);
+
+  const pendingLabelCount = useMemo(() => {
+    if (!catalog) return 0;
+    return catalog.cards.filter((c) => isLocatedCard(c) && c.label_status === 'pending').length;
+  }, [catalog]);
+
+  const quarantinedCardIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!catalog) return ids;
+    for (const c of catalog.cards) {
+      if (isLocatedCard(c) && cardVerifications[c.id]?.status === 'needs_review') {
+        ids.add(c.id);
+      }
+    }
+    return ids;
+  }, [catalog, cardVerifications]);
+
+  const workbenchAlerts = useMemo(() => {
+    if (!catalog) {
+      return { totalLabelAlertCount: 0, pendingPriceIds: new Set<string>(), totalBadgeCount: 0 };
+    }
+    const analysis = computeWorkbenchAnalysis(catalog.cards, priceLabelNotices, {
+      pricingRules,
+    });
+    return {
+      totalLabelAlertCount: analysis.totalLabelAlertCount,
+      pendingPriceIds: new Set(analysis.pendingPriceLabels.map((i) => i.card.id)),
+      totalBadgeCount: analysis.totalLabelAlertCount + quarantinedCardIds.size,
+    };
+  }, [catalog, priceLabelNotices, quarantinedCardIds, pricingRules]);
+
+  const openWorkbenchReview = useCallback(() => {
+    setWorkbenchTabRequest('review');
+    setActiveView('workbench');
+  }, []);
+
+  const handleMarkAllNotificationsRead = useCallback(() => {
+    setNotifications((prev) => {
+      const next = prev.map((n) => (n.read ? n : { ...n, read: true }));
+      saveNotifications(next);
+      return next;
+    });
+  }, []);
+
+  const handleClearNotifications = useCallback(() => {
+    setNotifications([]);
+    saveNotifications([]);
+  }, []);
+
+  const handleClickNotification = useCallback(
+    (notif: AppNotification) => {
+      setNotifications((prev) => {
+        const next = prev.map((n) => (n.id === notif.id ? { ...n, read: true } : n));
+        saveNotifications(next);
+        return next;
+      });
+      if (notif.actionView === 'workbench') {
+        if (notif.type === 'warning') {
+          setWorkbenchTabRequest('review');
+        }
+        setActiveView('workbench');
+      } else if (notif.actionView) {
+        setActiveView(notif.actionView);
+      }
+      if (notif.cardId && notif.actionView !== 'workbench') {
+        setSelectedCardId(notif.cardId);
+      }
+    },
+    []
+  );
+
+  const navItems: Array<{
+    id: ActiveView;
+    label: string;
+    mobileLabel: string;
+    icon: typeof LayoutGrid;
+  }> = [
+    { id: 'catalog', label: 'Catalog', mobileLabel: 'Catalog', icon: LayoutGrid },
+    { id: 'workbench', label: 'Workbench', mobileLabel: 'Bench', icon: Wrench },
+    { id: 'sell', label: 'Sell', mobileLabel: 'Sell', icon: QrCode },
+    { id: 'intake', label: 'Intake', mobileLabel: 'Intake', icon: PlusCircle },
+    { id: 'labels', label: 'Labels', mobileLabel: 'Labels', icon: Printer },
+    { id: 'bulk', label: 'Bulk Boxes', mobileLabel: 'Bulk', icon: Box },
+    ...(permissions.canViewReports
+      ? [{ id: 'reports' as ActiveView, label: 'Reports', mobileLabel: 'Reports', icon: BarChart3 }]
+      : []),
+  ];
+
+  const activeWallpaperUrl = getWallpaperImageUrl(themePrefs);
+  const patternClass =
+    !activeWallpaperUrl && themePrefs.wallpaper === 'dot_grid'
+      ? 'pm-wallpaper-dots'
+      : !activeWallpaperUrl && themePrefs.wallpaper === 'archival_grid'
+      ? 'pm-wallpaper-grid'
+      : !activeWallpaperUrl && themePrefs.wallpaper === 'ambient_glow'
+      ? 'pm-wallpaper-glow'
+      : '';
+
+  return (
+    <div className="relative min-h-screen text-[var(--pm-ink)] flex flex-col">
+      {/* Live Theme & Wallpaper Backdrop Layer */}
+      <div
+        aria-hidden="true"
+        className={`fixed inset-0 -z-10 pointer-events-none bg-[var(--pm-canvas)] print:hidden ${patternClass}`}
+      >
+        {activeWallpaperUrl && (
+          <>
+            <img
+              src={activeWallpaperUrl}
+              alt=""
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
+            <div
+              className="absolute inset-0 transition-colors duration-200"
+              style={{
+                backgroundColor: `rgba(var(--pm-scrim-rgb), ${themePrefs.wallpaperDim / 100})`,
+              }}
+            />
+          </>
+        )}
+      </div>
+
+      {/* Hidden JSON File Picker */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".json,application/json"
+        onChange={handleFileImport}
+        className="hidden"
+      />
+
+      {/* Top Navigation Bar */}
+      <header
+        className="sticky top-0 z-30 h-16 backdrop-blur-md border-b border-[var(--pm-border)] print:hidden transition-colors"
+        style={{ backgroundColor: 'var(--pm-header-bg)' }}
+      >
+        <div className="max-w-7xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-6">
+          {/* Zone 1: Brand Lockup — CardPax LLC Logo + PaxMaster / By CardPax LLC */}
+          <button
+            type="button"
+            onClick={() => setActiveView('catalog')}
+            className="text-left group whitespace-nowrap shrink-0 flex items-center gap-1.5 sm:gap-2.5"
+          >
+            <BrandLogo size="header" className="transition-transform group-hover:scale-105" />
+            <span className="flex flex-col justify-center">
+              <span className="font-display text-base sm:text-xl font-extrabold tracking-tight leading-none text-[var(--pm-ink)] group-hover:text-[var(--pm-accent)] transition-colors">
+                PaxMaster
+              </span>
+              <span className="mt-0.5 text-[10px] sm:text-[10.5px] font-medium leading-tight tracking-wide text-[var(--pm-ink-muted)]">
+                By CardPax LLC
+              </span>
+            </span>
+          </button>
+
+          {/* Zone 2: Desktop Single-Line Text Navigation */}
+          <nav
+            aria-label="Primary navigation"
+            className="hidden md:flex items-center gap-5 text-sm font-medium"
+          >
+            {navItems.map((item) => {
+              const active = activeView === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveView(item.id)}
+                  className={`relative py-1 whitespace-nowrap shrink-0 transition-colors ${
+                    active
+                      ? item.id === 'sell'
+                        ? 'text-[var(--pm-accent)] font-bold'
+                        : 'text-[var(--pm-ink)] font-bold'
+                      : 'text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)]'
+                  }`}
+                >
+                  {item.label}
+                  {item.id === 'workbench' && workbenchAlerts.totalBadgeCount > 0 && (
+                    <span
+                      title="Pending Workbench reviews & price-update label alerts"
+                      className="ml-1 font-mono text-xs font-bold text-[var(--pm-accent)] tabular-nums"
+                    >
+                      ({workbenchAlerts.totalBadgeCount})
+                    </span>
+                  )}
+                  {item.id === 'labels' && pendingLabelCount > 0 && (
+                    <span className="ml-1 font-mono text-xs text-[var(--pm-accent)] tabular-nums">
+                      ({pendingLabelCount})
+                    </span>
+                  )}
+                  {active && (
+                    <span
+                      aria-hidden="true"
+                      className={`absolute left-0 right-0 -bottom-[19px] h-[2.5px] rounded-full ${
+                        item.id === 'sell' ? 'bg-[var(--pm-accent)]' : 'bg-[var(--pm-ink)]'
+                      }`}
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Zone 3: Cloud Account + Help + Theme Customizer + Notifications + Import / Export Actions */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <CloudAccountMenu
+              user={cloudUser}
+              authReady={authReady}
+              syncing={cloudSyncing}
+              syncError={cloudSyncError}
+              activeRole={activeRole}
+              workspaceName={workspaceName}
+              sharedConnection={sharedConnection}
+              canPushCatalog={permissions.canImportReplaceDatabase}
+              canWipeOwnDatabase={!sharedConnection && activeRole === 'owner'}
+              isAdmin={isAppAdminUser(cloudUser)}
+              onSignIn={handleCloudSignIn}
+              onSignOut={handleCloudSignOut}
+              onPushLocalToCloud={handlePushLocalToCloud}
+              onOpenTeamSync={() => setHelpCenterState({ open: true, tab: 'team' })}
+              onOpenReleasePublisher={() => setReleasePublisherOpen(true)}
+              onOpenWipeDatabase={() => setWipeModalOpen(true)}
+              onLeaveSharedWorkspace={handleLeaveSharedWorkspace}
+            />
+            <button
+              type="button"
+              onClick={() => setHelpCenterState({ open: true, tab: 'manual' })}
+              aria-label="Open Help Center, FAQ, and Training Manual"
+              title="Help, FAQ & Onboarding"
+              className="min-h-[40px] min-w-[40px] px-2.5 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] flex items-center justify-center transition-colors"
+            >
+              <HelpCircle className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setThemeModalOpen(true)}
+              aria-label="Customize theme and wallpaper"
+              title="Appearance & Themes"
+              className="min-h-[40px] min-w-[40px] px-2.5 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] flex items-center justify-center transition-colors"
+            >
+              <Palette className="w-4 h-4" />
+            </button>
+            <NotificationsMenu
+              notifications={notifications}
+              quarantinedCount={quarantinedCardIds.size}
+              pendingPriceLabelCount={workbenchAlerts.totalLabelAlertCount}
+              dailyAudit={dailyAudit}
+              onMarkAllRead={handleMarkAllNotificationsRead}
+              onClearAll={handleClearNotifications}
+              onClickNotification={handleClickNotification}
+              onOpenWorkbenchReview={openWorkbenchReview}
+              onOpenLabels={() => setActiveView('labels')}
+              onRunDailyCheck={() => runDailyVerificationSweep(true)}
+            />
+            {permissions.canImportReplaceDatabase && (
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="min-h-[40px] px-3 sm:px-3.5 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] text-xs sm:text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <Upload className="w-4 h-4" />
+                <span className="hidden lg:inline">Import</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleExport}
+              disabled={!catalog}
+              className="min-h-[40px] px-3 sm:px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-40 text-[var(--pm-primary-fg)] text-xs sm:text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Download className="w-4 h-4" />
+              <span className="hidden lg:inline">Export</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content Container */}
+      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-5 sm:py-6 pb-24 md:pb-10 print:p-0 print:max-w-none">
+        {/* Non-blocking Inline Onboarding Strip (shown until completed or dismissed — never an arrival popup) */}
+        {!loading && !onboardingState.completed && !onboardingState.dismissedBanner && (
+          <div className="mb-4 pm-card border border-[var(--pm-border)] rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 print:hidden">
+            <div className="flex items-start sm:items-center gap-3 min-w-0">
+              <div className="w-12 h-10 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] flex items-center justify-center shrink-0">
+                <BrandLogo size="xs" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-[var(--pm-ink)]">
+                  Setting up your first database or syncing a second device?
+                </p>
+                <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
+                  Walk through our Owner / Assistant setup guide, roll in an existing{' '}
+                  <code className="font-mono">.json</code> database, or link two apps live in real
+                  time.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setOnboardingOpen(true)}
+                className="min-h-[36px] px-3.5 rounded-xl bg-[var(--pm-primary)] text-[var(--pm-primary-fg)] hover:opacity-90 text-xs font-semibold whitespace-nowrap transition-opacity"
+              >
+                Start Guided Setup
+              </button>
+              <button
+                type="button"
+                onClick={() => setHelpCenterState({ open: true, tab: 'faq' })}
+                className="min-h-[36px] px-3 rounded-xl border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] text-xs font-semibold whitespace-nowrap transition-colors"
+              >
+                FAQ &amp; Manual
+              </button>
+              <button
+                type="button"
+                onClick={() => updateOnboarding({ dismissedBanner: true })}
+                aria-label="Dismiss setup banner"
+                className="min-h-[36px] min-w-[36px] rounded-xl text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)] hover:bg-[var(--pm-surface-muted)] flex items-center justify-center transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Quiet Live Shared Workspace / Assistant Role Context Bar */}
+        {!loading && (sharedConnection || activeRole === 'assistant') && (
+          <div className="mb-4 pm-card border border-[var(--pm-border)] rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
+            <div className="flex items-center gap-2 text-[var(--pm-ink)] min-w-0">
+              <Shield className="w-3.5 h-3.5 text-[var(--pm-accent)] shrink-0" />
+              <span className="font-semibold truncate">
+                {sharedConnection
+                  ? `Live Shared Database: ${sharedConnection.workspaceName}`
+                  : `${workspaceName} (Assistant View)`}
+              </span>
+              <span className="text-[var(--pm-ink-muted)]">·</span>
+              <span className="text-[var(--pm-ink-muted)]">
+                {permissions.shortLabel} access
+                {!permissions.canViewCostBasis ? ' (Cost Basis & Reports hidden)' : ''}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setHelpCenterState({ open: true, tab: 'team' })}
+              className="text-xs font-semibold text-[var(--pm-accent)] hover:underline whitespace-nowrap"
+            >
+              Manage Live Sync &amp; Role →
+            </button>
+          </div>
+        )}
+        {loading ? (
+          <div className="pm-card border rounded-2xl p-8 space-y-4">
+            <div className="h-6 w-48 bg-[var(--pm-surface-muted)] rounded-lg animate-pulse" />
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              {[0, 1, 2, 3].map((n) => (
+                <div key={n} className="h-20 bg-[var(--pm-surface-muted)] rounded-xl animate-pulse" />
+              ))}
+            </div>
+            <div className="h-64 bg-[var(--pm-surface-muted)] rounded-xl animate-pulse" />
+          </div>
+        ) : loadError || !catalog ? (
+          <div className="pm-card border border-[#FECACA] dark:border-[#991B1B]/60 rounded-2xl p-8 text-center max-w-lg mx-auto">
+            <AlertCircle className="w-8 h-8 text-[#DC2626] mx-auto" />
+            <h1 className="mt-3 font-display text-xl font-bold text-[var(--pm-ink)]">
+              Could not load catalog
+            </h1>
+            <p className="mt-1.5 text-sm text-[var(--pm-ink-muted)]">{loadError}</p>
+            <div className="mt-5 flex items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => loadSampleCatalog(true)}
+                className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-sm font-semibold transition-colors"
+              >
+                Retry Sample
+              </button>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-sm font-semibold transition-colors"
+              >
+                Import JSON File
+              </button>
+            </div>
+          </div>
+        ) : (
+          <Suspense
+            fallback={
+              <div className="pm-card border rounded-2xl p-8 space-y-4">
+                <div className="h-6 w-44 bg-[var(--pm-surface-muted)] rounded-lg animate-pulse" />
+                <div className="h-56 bg-[var(--pm-surface-muted)] rounded-xl animate-pulse" />
+              </div>
+            }
+          >
+            {activeView === 'catalog' && (
+              <CatalogView
+                cards={catalog.cards}
+                quarantinedCardIds={quarantinedCardIds}
+                dailyAuditRunning={dailyAudit.running}
+                pricingRules={pricingRules}
+                onSelectCard={setSelectedCardId}
+                onPreviewCard={setPreviewCard}
+                onGoToIntake={() => setActiveView('intake')}
+                onRefreshAllPrices={handleRefreshAllPrices}
+                onRunDailyCheck={() => runDailyVerificationSweep(true)}
+                onOpenSetMappings={() => setSetMappingModalOpen(true)}
+                onOpenWorkbenchReview={openWorkbenchReview}
+                onBatchUpdateCards={handleBatchUpdateCards}
+              />
+            )}
+
+            {activeView === 'workbench' && (
+              <WorkbenchView
+                cards={catalog.cards}
+                priceLabelNotices={priceLabelNotices}
+                verifications={cardVerifications}
+                customPhotos={customCardPhotos}
+                setMappings={setMappings}
+                dailyAudit={dailyAudit}
+                initialTab={workbenchTabRequest}
+                onSelectCard={setSelectedCardId}
+                onPreviewCard={setPreviewCard}
+                onRefreshAllPrices={handleRefreshAllPrices}
+                onRunDailyCheck={() => runDailyVerificationSweep(true)}
+                onRefreshSingleCard={handleRefreshSingleCard}
+                onRepriceAndQueueLabel={handleRepriceAndQueueLabel}
+                onSyncAllPriceLabels={handleSyncAllPriceLabels}
+                onApproveReviewedCard={handleApproveReviewedCard}
+                onSingleCardVerified={handleSingleCardVerified}
+                onOpenLabels={() => setActiveView('labels')}
+                pricingRules={pricingRules}
+                canEditPricingRules={permissions.canEditPricingRules}
+                onUpdatePricingRules={handleUpdatePricingRules}
+              />
+            )}
+
+            {activeView === 'sell' && (
+              <SellModeView
+                cards={catalog.cards}
+                counters={catalog.counters}
+                setMappings={setMappings}
+                pricingRules={pricingRules}
+                sessionSales={sessionSales}
+                onQuickSell={handleQuickSell}
+                onSellBundle={handleSellBundle}
+                onUndoSale={handleUndoSale}
+                onInspectCard={setSelectedCardId}
+                onCreateCardsBatch={handleCreateCardsBatch}
+              />
+            )}
+
+            {activeView === 'intake' && (
+              <IntakeView
+                counters={catalog.counters}
+                setMappings={setMappings}
+                pricingRules={pricingRules}
+                onSaveSetMappings={handleSaveSetMappings}
+                onCreateCard={handleCreateCard}
+                onCreateCardsBatch={handleCreateCardsBatch}
+                onSelectCard={setSelectedCardId}
+                onOpenLabels={() => setActiveView('labels')}
+              />
+            )}
+
+            {activeView === 'labels' && (
+              <LabelBatchView
+                catalog={catalog}
+                priceUpdateCardIds={workbenchAlerts.pendingPriceIds}
+                onUpdateLabelBatch={handleUpdateLabelBatch}
+                onSelectCard={setSelectedCardId}
+                onGoToIntake={() => setActiveView('intake')}
+              />
+            )}
+
+            {activeView === 'bulk' && (
+              <BulkBoxesView
+                boxes={catalog.bulk_boxes ?? []}
+                canViewCostBasis={permissions.canViewCostBasis}
+                onAddBox={handleAddBulkBox}
+                onUpdateBox={handleUpdateBulkBox}
+              />
+            )}
+
+            {activeView === 'reports' && permissions.canViewReports && (
+              <ReportsView
+                cards={catalog.cards}
+                bulkBoxes={catalog.bulk_boxes ?? []}
+                onSelectCard={setSelectedCardId}
+                onReleaseHold={handleReleaseHold}
+                onUpdateCard={handleUpdateCard}
+                onOpenLabels={() => setActiveView('labels')}
+                onOpenBulkBoxes={() => setActiveView('bulk')}
+              />
+            )}
+          </Suspense>
+        )}
+      </main>
+
+      {/* Quiet Footer with Real Catalog Context & Sample Reload */}
+      {catalog && (
+        <footer
+          className="hidden md:block border-t border-[var(--pm-border)] backdrop-blur-md print:hidden"
+          style={{ backgroundColor: 'var(--pm-header-bg)' }}
+        >
+          <div className="max-w-7xl mx-auto px-6 py-4 flex flex-wrap items-center justify-between gap-4 text-xs text-[var(--pm-ink-muted)]">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono tabular-nums">
+              <BrandLogo size="xs" />
+              <span className="font-sans font-semibold text-[var(--pm-ink)]">PaxMaster</span>
+              <span aria-hidden="true">·</span>
+              <span>By CardPax LLC</span>
+              <span aria-hidden="true">·</span>
+              <span>Source: {sourceFilename}</span>
+              <span aria-hidden="true">·</span>
+              <span>
+                CPX {catalog.counters.card_seq} / BIN {catalog.counters.bin_seq} / SLB{' '}
+                {catalog.counters.slab_seq}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => loadSampleCatalog(true)}
+              className="text-xs font-medium text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)] flex items-center gap-1.5 transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reload Sample Dataset
+            </button>
+          </div>
+        </footer>
+      )}
+
+      {/* Mobile Bottom Tab Bar — Thumb-Zone Ergonomics (<15% Sticky Height Combined) */}
+      <nav
+        aria-label="Mobile navigation"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 backdrop-blur-md border-t border-[var(--pm-border)] pb-safe print:hidden"
+        style={{ backgroundColor: 'var(--pm-header-bg)' }}
+      >
+        <div
+          className={`grid ${
+            navItems.length === 6 ? 'grid-cols-6' : 'grid-cols-7'
+          } items-center h-16`}
+        >
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeView === item.id;
+            const showDot =
+              (item.id === 'workbench' && workbenchAlerts.totalBadgeCount > 0) ||
+              (item.id === 'labels' && workbenchAlerts.pendingPriceIds.size > 0);
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveView(item.id)}
+                className={`relative min-h-[48px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                  active
+                    ? item.id === 'sell'
+                      ? 'text-[var(--pm-accent)]'
+                      : 'text-[var(--pm-ink)]'
+                    : 'text-[var(--pm-ink-muted)]'
+                }`}
+              >
+                <span className="relative">
+                  <Icon className="w-5 h-5" strokeWidth={active ? 2.4 : 1.9} />
+                  {showDot && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-[var(--pm-accent)]"
+                    />
+                  )}
+                </span>
+                <span className={`text-[9.5px] tracking-tight ${active ? 'font-bold' : 'font-medium'}`}>
+                  {item.mobileLabel}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* On-Demand Modals & Drawers (Code-Split) */}
+      <Suspense fallback={null}>
+        {selectedCard && (
+          <CardDetailModal
+            card={selectedCard}
+            canViewCostBasis={permissions.canViewCostBasis}
+            canDelete={permissions.canDeleteRecords}
+            onClose={() => setSelectedCardId(null)}
+            onUpdateCard={handleUpdateCard}
+            onRefreshPrice={handleRefreshSingleCard}
+            onPreviewCard={setPreviewCard}
+          />
+        )}
+
+        {previewCard && (
+          <CardImagePreviewModal
+            card={previewCard}
+            setMappings={setMappings}
+            verification={cardVerifications[previewCard.id]}
+            customPhotoUrl={customCardPhotos[previewCard.id]}
+            onVerificationResult={handleSingleCardVerified}
+            onSendToWorkbench={handleSendToWorkbench}
+            onClose={() => setPreviewCard(null)}
+            onOpenDetail={setSelectedCardId}
+          />
+        )}
+
+        {setMappingModalOpen && catalog && (
+          <SetMappingModal
+            cards={catalog.cards.filter(isLocatedCard)}
+            mappings={setMappings}
+            onSaveMappings={handleSaveSetMappings}
+            onClose={() => setSetMappingModalOpen(false)}
+          />
+        )}
+
+        {refreshModalState && (
+          <PriceRefreshModal
+            targetCards={refreshModalState.targetCards}
+            title={refreshModalState.title}
+            mappings={setMappings}
+            cardVerifications={cardVerifications}
+            onSaveMappings={handleSaveSetMappings}
+            onApplyCardUpdates={handleBatchUpdateCards}
+            onSyncVerifications={(updates) =>
+              updateVerifications((prev) => ({
+                ...prev,
+                ...updates,
+              }))
+            }
+            onClose={() => setRefreshModalState(null)}
+          />
+        )}
+
+        {themeModalOpen && (
+          <ThemeCustomizerModal
+            prefs={themePrefs}
+            onChange={setThemePrefs}
+            onClose={() => setThemeModalOpen(false)}
+          />
+        )}
+
+        {onboardingOpen && (
+          <OnboardingWizardModal
+            open={onboardingOpen}
+            onClose={() => setOnboardingOpen(false)}
+            user={cloudUser}
+            onboardingState={onboardingState}
+            sharedConnection={sharedConnection}
+            cardCount={catalog?.cards.length ?? 0}
+            onUpdateOnboarding={updateOnboarding}
+            onCompleteOnboarding={(finalPatch) => {
+              updateOnboarding({
+                ...finalPatch,
+                completed: true,
+                dismissedBanner: true,
+                completedAt: new Date().toISOString(),
+              });
+              showToast('Onboarding complete — your database is ready!');
+            }}
+            onSignIn={handleCloudSignIn}
+            onImportJsonFile={importCatalogFromFile}
+            onStartBlankDatabase={handleStartBlankDatabase}
+            onConnectedSharedWorkspace={handleConnectedSharedWorkspace}
+            onSaveWorkspaceName={handleSaveWorkspaceName}
+            onNavigateView={(view) => setActiveView(view)}
+          />
+        )}
+
+        {helpCenterState.open && (
+          <HelpCenterModal
+            open={helpCenterState.open}
+            initialTab={helpCenterState.tab}
+            onClose={() => setHelpCenterState((prev) => ({ ...prev, open: false }))}
+            user={cloudUser}
+            activeRole={activeRole}
+            workspaceName={workspaceName}
+            sharedConnection={sharedConnection}
+            isAdmin={isAppAdminUser(cloudUser)}
+            onNavigateView={(view) => setActiveView(view)}
+            onOpenOnboarding={() => setOnboardingOpen(true)}
+            onOpenReleasePublisher={() => setReleasePublisherOpen(true)}
+            onSignIn={handleCloudSignIn}
+            onChangeLocalRole={(role) => {
+              updateOnboarding({ selectedRole: role });
+              showToast(
+                role === 'assistant'
+                  ? 'Switched to Assistant Mode (Cost Basis & Reports hidden)'
+                  : 'Switched to Business Owner Mode (Full access)'
+              );
+            }}
+            onSaveWorkspaceName={handleSaveWorkspaceName}
+            onConnectedSharedWorkspace={handleConnectedSharedWorkspace}
+            onLeaveSharedWorkspace={handleLeaveSharedWorkspace}
+          />
+        )}
+
+        {releasePublisherOpen && isAppAdminUser(cloudUser) && (
+          <ReleasePublisherModal
+            open={releasePublisherOpen}
+            user={cloudUser}
+            currentRelease={liveRelease}
+            onClose={() => setReleasePublisherOpen(false)}
+            onPublished={(published, forced) => {
+              setLiveRelease(published);
+              showToast(
+                forced
+                  ? `Published ${published.version} and signed out active testers.`
+                  : `Published release notes for ${published.version}.`
+              );
+            }}
+          />
+        )}
+      </Suspense>
+
+      {/* Force Sign-Out Update Modal (shown after admin pushes a force sign-out release) */}
+      <ForceLogoutModal
+        notice={!cloudUser ? forcedLogoutNotice : null}
+        signingIn={signingInFromUpdate}
+        onReloadApp={() => {
+          if (forcedLogoutNotice) {
+            saveForcedLogoutNotice({ ...forcedLogoutNotice, reloaded: true });
+          }
+          window.location.reload();
+        }}
+        onSignInNow={async () => {
+          setSigningInFromUpdate(true);
+          try {
+            await handleCloudSignIn();
+          } finally {
+            setSigningInFromUpdate(false);
+          }
+        }}
+        onDismiss={() => {
+          clearForcedLogoutNotice();
+          setForcedLogoutNotice(null);
+        }}
+      />
+
+      {/* What's New Modal (shown once per new release right after sign-in) */}
+      <WhatsNewModal
+        release={cloudUser ? whatsNewRelease : null}
+        onAcknowledge={() => {
+          if (whatsNewRelease) {
+            markReleaseSeen(whatsNewRelease.releaseId, cloudUser?.uid);
+          }
+          setWhatsNewRelease(null);
+        }}
+        onOpenChangelog={() => setHelpCenterState({ open: true, tab: 'releases' })}
+      />
+
+      {/* Owner-Only Wipe & Reset My Database Modal */}
+      <WipeDatabaseModal
+        open={wipeModalOpen}
+        userEmail={cloudUser?.email ?? null}
+        workspaceName={workspaceName}
+        cardCount={catalog?.cards.length ?? 0}
+        bulkBoxCount={catalog?.bulk_boxes?.length ?? 0}
+        customPhotoCount={Object.keys(customCardPhotos).length}
+        isCloudSignedIn={Boolean(cloudUser && !sharedConnection)}
+        onExportBackup={handleExport}
+        onConfirmWipe={handleStartBlankDatabase}
+        onTriggerUpload={() => fileInputRef.current?.click()}
+        onClose={() => setWipeModalOpen(false)}
+      />
+
+      {/* Beta Build Notice Modal (shown on each login) */}
+      <BetaNoticeModal
+        open={Boolean(cloudUser && betaNoticeOpen && !whatsNewRelease && !forcedLogoutNotice)}
+        hasCards={Boolean(catalog && catalog.cards.length > 0)}
+        onExportBackup={handleExport}
+        onDismiss={() => setBetaNoticeOpen(false)}
+      />
+
+      {/* Non-intrusive Toast Notification */}
+      {toast && (
+        <div
+          role="status"
+          className={`fixed bottom-20 md:bottom-6 right-4 left-4 sm:left-auto z-[70] sm:max-w-lg rounded-2xl px-4 py-3 shadow-xl border flex items-start justify-between gap-3 print:hidden ${
+            toast.type === 'error'
+              ? 'bg-[#991B1B] border-[#7F1D1D] text-white'
+              : 'bg-[#14213D] border-[#24365C] text-white'
+          }`}
+        >
+          <div className="flex items-start gap-2.5 text-sm font-medium min-w-0 leading-snug">
+            {toast.type === 'error' ? (
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-[#F97316] shrink-0 mt-0.5" />
+            )}
+            <span className="whitespace-normal break-words">{toast.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="Dismiss notification"
+            className="min-h-[28px] min-w-[28px] -mt-0.5 -mr-1 flex items-center justify-center text-white/70 hover:text-white shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

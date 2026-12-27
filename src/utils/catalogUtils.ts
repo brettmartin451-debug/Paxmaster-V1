@@ -1,0 +1,296 @@
+import type {
+  BulkBoxRecord,
+  CardPaxCatalog,
+  CardRecord,
+  PriceHistoryEntry,
+} from '../types/catalog';
+
+export const SAMPLE_CATALOG_URL =
+  '/assets/aistudio/CardPax_catalog_sample___real_data_for_Gemini_337dd477.json';
+
+export const LOCAL_STORAGE_KEY = 'cardpax_catalog_v2_data';
+
+export const STANDARD_CONDITIONS = ['NM', 'LP', 'MP', 'HP', 'DMG'] as const;
+
+export const CORE_CARD_KEYS = new Set<string>([
+  'id',
+  'name',
+  'set',
+  'set_code',
+  'number',
+  'variant',
+  'condition',
+  'status',
+  'placement',
+  'market',
+  'asking_price',
+  'cost_basis',
+  'market_source',
+  'price_history',
+  'date_added',
+  'sold_price',
+  'sold_date',
+  'sold_txn',
+  'sold_note',
+  'label_status',
+  'label_batch',
+  'basis_note',
+  'source_offer',
+  'source_quote',
+  'notes',
+]);
+
+/**
+ * Exclude any card with location_status "unlocated" from counts, views, and lookups.
+ * Unlocated cards remain untouched inside catalog.cards so export stays lossless.
+ */
+export function isLocatedCard(card: CardRecord): boolean {
+  return card.location_status !== 'unlocated';
+}
+
+export function todayISO(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+const USD_FORMATTER = new Intl.NumberFormat('en-US', {
+  style: 'currency',
+  currency: 'USD',
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+export function formatCurrency(value: number | null | undefined): string {
+  if (value === null || value === undefined || Number.isNaN(value)) {
+    return '—';
+  }
+  return USD_FORMATTER.format(value);
+}
+
+export function formatPlacement(placement: string | null | undefined): string {
+  switch (placement) {
+    case 'display_case':
+      return 'Display Case';
+    case 'binder':
+      return 'Binder';
+    case 'bulk_bin':
+      return 'Bulk Bin';
+    default:
+      return placement ? placement.replace(/_/g, ' ') : 'Unassigned';
+  }
+}
+
+export function formatStatus(status: string | null | undefined): string {
+  switch (status) {
+    case 'in_stock':
+      return 'In Stock';
+    case 'on_hold':
+      return 'On Hold';
+    case 'sold':
+      return 'Sold';
+    case 'written_off':
+      return 'Written Off';
+    default:
+      return status ? status.replace(/_/g, ' ') : 'Unknown';
+  }
+}
+
+export function formatLabelStatus(status: string | null | undefined): string {
+  switch (status) {
+    case 'pending':
+      return 'Pending';
+    case 'batched':
+      return 'Batched';
+    case 'printed':
+      return 'Printed';
+    case 'sold':
+      return 'Sold';
+    default:
+      return status || 'None';
+  }
+}
+
+export function formatSeriesId(
+  prefix: 'CPX' | 'BIN' | 'SLB' | 'BOX',
+  seq: number
+): string {
+  return `${prefix}-${String(seq).padStart(4, '0')}`;
+}
+
+/**
+ * Asking price rule:
+ * - BIN cards (< $1.00): $0.50 flat
+ * - CPX & SLB cards: market rounded to the nearest dollar
+ */
+export function computeDefaultAskingPrice(market: number, isBin: boolean): number {
+  if (isBin) {
+    return 0.5;
+  }
+  if (!Number.isFinite(market) || market < 0) {
+    return 0;
+  }
+  return Math.round(market);
+}
+
+/**
+ * Append-only helper for price_history — never overwrites historical points.
+ */
+export function appendPriceHistory(
+  existing: PriceHistoryEntry[] | undefined,
+  market: number,
+  date: string,
+  src: string
+): PriceHistoryEntry[] {
+  const prev = Array.isArray(existing) ? existing : [];
+  return [...prev, { date, market, src }];
+}
+
+/**
+ * Extracts a CardPax ID from typed input or QR scan payload (even if wrapped in a URL/prefix).
+ */
+export function extractCardIdFromScan(raw: string): string {
+  const cleaned = raw.trim().toUpperCase();
+  if (!cleaned) return '';
+  const match = cleaned.match(/\b(CPX|BIN|SLB)-\d{3,6}\b/);
+  if (match) {
+    return match[0];
+  }
+  return cleaned;
+}
+
+export function getNextBatchName(catalog: CardPaxCatalog): string {
+  let maxBatch = 0;
+  const inspect = (val: string | null | undefined) => {
+    if (!val) return;
+    const match = val.match(/BATCH-(\d+)/i);
+    if (match) {
+      const n = parseInt(match[1], 10);
+      if (n > maxBatch) maxBatch = n;
+    }
+  };
+  for (const c of catalog.cards) inspect(c.label_batch);
+  for (const b of catalog.bulk_boxes ?? []) inspect(b.label_batch);
+  return `BATCH-${String(maxBatch + 1).padStart(3, '0')}`;
+}
+
+export function getNextBulkBoxId(boxes: BulkBoxRecord[]): string {
+  let maxSeq = 0;
+  for (const box of boxes) {
+    const match = box.id.match(/BOX-(\d+)/i);
+    if (match) {
+      const n = parseInt(match[1], 10);
+      if (n > maxSeq) maxSeq = n;
+    }
+  }
+  return formatSeriesId('BOX', maxSeq + 1);
+}
+
+export function getDistinctConditions(cards: CardRecord[]): string[] {
+  const extras = new Set<string>();
+  const stdSet = new Set<string>(STANDARD_CONDITIONS);
+  for (const card of cards) {
+    if (card.condition && !stdSet.has(card.condition)) {
+      extras.add(card.condition);
+    }
+  }
+  return [...STANDARD_CONDITIONS, ...Array.from(extras).sort()];
+}
+
+export function getDistinctSets(cards: CardRecord[]): string[] {
+  const sets = new Set<string>();
+  for (const card of cards) {
+    if (card.set) {
+      sets.add(card.set);
+    }
+  }
+  return Array.from(sets).sort((a, b) => a.localeCompare(b));
+}
+
+export interface InventoryTotals {
+  inStockCount: number;
+  totalMarket: number;
+  totalAsking: number;
+  totalKnownCostBasis: number;
+  knownCostCount: number;
+}
+
+export function computeInStockTotals(cards: CardRecord[]): InventoryTotals {
+  let inStockCount = 0;
+  let totalMarket = 0;
+  let totalAsking = 0;
+  let totalKnownCostBasis = 0;
+  let knownCostCount = 0;
+
+  for (const card of cards) {
+    if (!isLocatedCard(card) || card.status !== 'in_stock') continue;
+    inStockCount += 1;
+    totalMarket += typeof card.market === 'number' && Number.isFinite(card.market) ? card.market : 0;
+    totalAsking +=
+      typeof card.asking_price === 'number' && Number.isFinite(card.asking_price)
+        ? card.asking_price
+        : 0;
+    if (typeof card.cost_basis === 'number' && Number.isFinite(card.cost_basis)) {
+      totalKnownCostBasis += card.cost_basis;
+      knownCostCount += 1;
+    }
+  }
+
+  return {
+    inStockCount,
+    totalMarket,
+    totalAsking,
+    totalKnownCostBasis,
+    knownCostCount,
+  };
+}
+
+/**
+ * Validates imported JSON without mutating or stripping any unknown keys.
+ */
+export function validateCatalogJson(
+  data: unknown
+): { valid: true; catalog: CardPaxCatalog } | { valid: false; error: string } {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { valid: false, error: 'File must contain a JSON object at the root.' };
+  }
+  const obj = data as Record<string, unknown>;
+  if (!Array.isArray(obj.cards)) {
+    return { valid: false, error: 'Missing required "cards" array.' };
+  }
+  if (!obj.counters || typeof obj.counters !== 'object' || Array.isArray(obj.counters)) {
+    return { valid: false, error: 'Missing required "counters" object.' };
+  }
+  const counters = obj.counters as Record<string, unknown>;
+  if (
+    typeof counters.card_seq !== 'number' ||
+    typeof counters.bin_seq !== 'number' ||
+    typeof counters.slab_seq !== 'number'
+  ) {
+    return {
+      valid: false,
+      error: 'Counters must include numeric card_seq, bin_seq, and slab_seq fields.',
+    };
+  }
+  if (obj.bulk_boxes !== undefined && !Array.isArray(obj.bulk_boxes)) {
+    return { valid: false, error: '"bulk_boxes" must be an array when present.' };
+  }
+
+  // Return the exact object as parsed so round-trip export preserves every field & order.
+  return { valid: true, catalog: obj as CardPaxCatalog };
+}
+
+export function triggerCatalogDownload(catalog: CardPaxCatalog, filename?: string): void {
+  const json = JSON.stringify(catalog, null, 2);
+  const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename || `CardPax_catalog_${todayISO()}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}

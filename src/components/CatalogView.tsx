@@ -1,0 +1,1072 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  Loader2,
+  MoreHorizontal,
+  PauseCircle,
+  PlayCircle,
+  Printer,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Settings2,
+  ShieldCheck,
+  SlidersHorizontal,
+  Tag,
+  Wrench,
+  X,
+} from 'lucide-react';
+import type { CardPlacement, CardRecord } from '../types/catalog';
+import {
+  computeInStockTotals,
+  formatCurrency,
+  formatPlacement,
+  formatStatus,
+  getDistinctConditions,
+  getDistinctSets,
+  isLocatedCard,
+} from '../utils/catalogUtils';
+import { type PricingRules, computeCardRuleAsking } from '../utils/pricingRules';
+
+interface CatalogViewProps {
+  cards: CardRecord[];
+  quarantinedCardIds: Set<string>;
+  dailyAuditRunning: boolean;
+  pricingRules: PricingRules;
+  onSelectCard: (cardId: string) => void;
+  onPreviewCard: (card: CardRecord) => void;
+  onGoToIntake: () => void;
+  onRefreshAllPrices: () => void;
+  onRunDailyCheck: () => void;
+  onOpenSetMappings: () => void;
+  onOpenWorkbenchReview: () => void;
+  onBatchUpdateCards: (updatedCards: CardRecord[], toastMessage?: string) => void;
+}
+
+type SortField = 'market' | 'asking_price' | 'name' | 'date_added';
+type SortDir = 'desc' | 'asc';
+
+export function statusTextClass(status: string): string {
+  switch (status) {
+    case 'in_stock':
+      return 'text-[#15803D] dark:text-[#4ADE80] font-medium';
+    case 'on_hold':
+      return 'text-[#B45309] dark:text-[#FBBF24] font-semibold';
+    case 'sold':
+      return 'text-[#1D4ED8] dark:text-[#60A5FA] font-medium';
+    case 'written_off':
+      return 'text-[#B91C1C] dark:text-[#F87171] font-medium';
+    default:
+      return 'text-[var(--pm-ink-muted)] font-medium';
+  }
+}
+
+export default function CatalogView({
+  cards,
+  quarantinedCardIds,
+  dailyAuditRunning,
+  pricingRules,
+  onSelectCard,
+  onPreviewCard,
+  onGoToIntake,
+  onRefreshAllPrices,
+  onRunDailyCheck,
+  onOpenSetMappings,
+  onOpenWorkbenchReview,
+  onBatchUpdateCards,
+}: CatalogViewProps) {
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [placementFilter, setPlacementFilter] = useState<string>('all');
+  const [conditionFilter, setConditionFilter] = useState<string>('all');
+  const [setFilter, setSetFilter] = useState<string>('all');
+  const [sortField, setSortField] = useState<SortField>('market');
+  const [sortDir, setSortDir] = useState<SortDir>('desc');
+  const [showFilters, setShowFilters] = useState(false);
+  const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
+
+  // Multi-select bulk actions state
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkHoldOpen, setBulkHoldOpen] = useState(false);
+  const [bulkHoldFor, setBulkHoldFor] = useState('');
+
+  const actionsMenuRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // Keyboard shortcuts: `/` focuses search; `Escape` clears focused search or clears bulk selection
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      if (e.key === '/' && !isEditable && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      } else if (e.key === 'Escape') {
+        if (document.activeElement === searchInputRef.current && search) {
+          e.preventDefault();
+          setSearch('');
+        } else if (!isEditable && selectedIds.size > 0) {
+          e.preventDefault();
+          setSelectedIds(new Set());
+          setBulkHoldOpen(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [search, selectedIds.size]);
+
+  useEffect(() => {
+    if (!actionsMenuOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (actionsMenuRef.current && !actionsMenuRef.current.contains(e.target as Node)) {
+        setActionsMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setActionsMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [actionsMenuOpen]);
+
+  const locatedCards = useMemo(
+    () => cards.filter((c) => isLocatedCard(c) && !quarantinedCardIds.has(c.id)),
+    [cards, quarantinedCardIds]
+  );
+  const quarantinedCount = useMemo(
+    () => cards.filter((c) => isLocatedCard(c) && quarantinedCardIds.has(c.id)).length,
+    [cards, quarantinedCardIds]
+  );
+  const totals = useMemo(() => computeInStockTotals(locatedCards), [locatedCards]);
+  const conditionOptions = useMemo(() => getDistinctConditions(locatedCards), [locatedCards]);
+  const setOptions = useMemo(() => getDistinctSets(locatedCards), [locatedCards]);
+
+  const statusCounts = useMemo(() => {
+    const map: Record<string, number> = {
+      all: locatedCards.length,
+      in_stock: 0,
+      on_hold: 0,
+      sold: 0,
+      written_off: 0,
+    };
+    for (const c of locatedCards) {
+      if (c.status in map) {
+        map[c.status] += 1;
+      }
+    }
+    return map;
+  }, [locatedCards]);
+
+  const visibleStatusOptions = useMemo(() => {
+    const base = [
+      { value: 'all', label: 'All' },
+      { value: 'in_stock', label: 'In Stock' },
+      { value: 'on_hold', label: 'On Hold' },
+      { value: 'sold', label: 'Sold' },
+    ];
+    if (statusCounts.written_off > 0 || statusFilter === 'written_off') {
+      base.push({ value: 'written_off', label: 'Written Off' });
+    }
+    return base;
+  }, [statusCounts.written_off, statusFilter]);
+
+  const filteredCards = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = locatedCards.filter((card) => {
+      if (statusFilter !== 'all' && card.status !== statusFilter) return false;
+      if (placementFilter !== 'all' && card.placement !== placementFilter) return false;
+      if (conditionFilter !== 'all' && card.condition !== conditionFilter) return false;
+      if (setFilter !== 'all' && card.set !== setFilter) return false;
+
+      if (q) {
+        const haystack = [
+          card.id,
+          card.name,
+          card.name_jp ?? '',
+          card.set,
+          card.set_code ?? '',
+          card.number ?? '',
+          card.variant ?? '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+
+    list.sort((a, b) => {
+      let cmp = 0;
+      switch (sortField) {
+        case 'market':
+          cmp = (a.market ?? 0) - (b.market ?? 0);
+          break;
+        case 'asking_price':
+          cmp = (a.asking_price ?? -1) - (b.asking_price ?? -1);
+          break;
+        case 'name':
+          cmp = (a.name || '').localeCompare(b.name || '');
+          break;
+        case 'date_added':
+          cmp = (a.date_added || '').localeCompare(b.date_added || '');
+          break;
+      }
+      if (cmp === 0) {
+        cmp = a.id.localeCompare(b.id);
+      }
+      return sortDir === 'asc' ? cmp : -cmp;
+    });
+
+    return list;
+  }, [
+    locatedCards,
+    search,
+    statusFilter,
+    placementFilter,
+    conditionFilter,
+    setFilter,
+    sortField,
+    sortDir,
+  ]);
+
+  const secondaryFilterCount =
+    (placementFilter !== 'all' ? 1 : 0) +
+    (conditionFilter !== 'all' ? 1 : 0) +
+    (setFilter !== 'all' ? 1 : 0) +
+    (sortField !== 'market' || sortDir !== 'desc' ? 1 : 0);
+
+  const hasActiveFilters =
+    search.trim() !== '' ||
+    statusFilter !== 'all' ||
+    placementFilter !== 'all' ||
+    conditionFilter !== 'all' ||
+    setFilter !== 'all';
+
+  const resetFilters = () => {
+    setSearch('');
+    setStatusFilter('all');
+    setPlacementFilter('all');
+    setConditionFilter('all');
+    setSetFilter('all');
+    setSortField('market');
+    setSortDir('desc');
+  };
+
+  // Multi-select helpers
+  const selectedCards = useMemo(
+    () => locatedCards.filter((c) => selectedIds.has(c.id)),
+    [locatedCards, selectedIds]
+  );
+
+  const allFilteredSelected =
+    filteredCards.length > 0 && filteredCards.every((c) => selectedIds.has(c.id));
+
+  const toggleSelectCard = (cardId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(cardId)) next.delete(cardId);
+      else next.add(cardId);
+      return next;
+    });
+  };
+
+  const toggleSelectAllFiltered = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        for (const c of filteredCards) next.delete(c.id);
+      } else {
+        for (const c of filteredCards) next.add(c.id);
+      }
+      return next;
+    });
+  };
+
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+    setBulkHoldOpen(false);
+    setBulkHoldFor('');
+  };
+
+  const handleBulkMovePlacement = (nextPlacement: CardPlacement) => {
+    if (selectedCards.length === 0) return;
+    const updated = selectedCards.map((c) => ({ ...c, placement: nextPlacement }));
+    onBatchUpdateCards(
+      updated,
+      `Moved ${updated.length} ${updated.length === 1 ? 'card' : 'cards'} to ${formatPlacement(nextPlacement)}`
+    );
+    clearSelection();
+  };
+
+  const handleBulkQueueLabels = () => {
+    if (selectedCards.length === 0) return;
+    const updated = selectedCards.map((c) => ({
+      ...c,
+      label_status: 'pending',
+      label_batch: null,
+    }));
+    onBatchUpdateCards(
+      updated,
+      `Queued ${updated.length} ${updated.length === 1 ? 'card' : 'cards'} for label printing`
+    );
+    clearSelection();
+  };
+
+  const handleBulkPutOnHold = () => {
+    const eligible = selectedCards.filter((c) => c.status === 'in_stock');
+    if (eligible.length === 0) {
+      clearSelection();
+      return;
+    }
+    const buyer = bulkHoldFor.trim();
+    const updated = eligible.map((c) => ({
+      ...c,
+      status: 'on_hold' as const,
+      ...(buyer ? { hold_for: buyer } : {}),
+    }));
+    onBatchUpdateCards(
+      updated,
+      `Placed ${updated.length} ${updated.length === 1 ? 'card' : 'cards'} on hold${buyer ? ` for ${buyer}` : ''}`
+    );
+    clearSelection();
+  };
+
+  const handleBulkReleaseHold = () => {
+    const held = selectedCards.filter((c) => c.status === 'on_hold');
+    if (held.length === 0) return;
+    const updated = held.map((c) => {
+      const copy: CardRecord = { ...c, status: 'in_stock' };
+      delete copy.hold_for;
+      delete copy.hold_until;
+      delete copy.hold_note;
+      return copy;
+    });
+    onBatchUpdateCards(
+      updated,
+      `Released hold on ${updated.length} ${updated.length === 1 ? 'card' : 'cards'}`
+    );
+    clearSelection();
+  };
+
+  const handleBulkApplyPricingRules = () => {
+    if (selectedCards.length === 0) return;
+    const updated: CardRecord[] = [];
+    for (const c of selectedCards) {
+      if (c.status === 'sold' || c.status === 'written_off') continue;
+      const nextAsk = computeCardRuleAsking(c, pricingRules);
+      if (c.asking_price !== nextAsk) {
+        updated.push({
+          ...c,
+          asking_price: nextAsk,
+          label_status: 'pending',
+          label_batch: null,
+        });
+      }
+    }
+    if (updated.length > 0) {
+      onBatchUpdateCards(
+        updated,
+        `Repriced ${updated.length} ${updated.length === 1 ? 'card' : 'cards'} using Pricing Rules & queued labels`
+      );
+    }
+    clearSelection();
+  };
+
+  const selectedHeldCount = selectedCards.filter((c) => c.status === 'on_hold').length;
+  const selectedInStockCount = selectedCards.filter((c) => c.status === 'in_stock').length;
+
+  return (
+    <div className="space-y-4">
+      {/* Compact Summary Strip */}
+      <section
+        aria-label="In-stock inventory totals"
+        className="pm-card border rounded-2xl overflow-hidden"
+      >
+        <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 divide-x divide-[var(--pm-border-subtle)]">
+          <div className="px-4 py-3.5 sm:px-5">
+            <p className="text-xs font-medium text-[var(--pm-ink-muted)]">In Stock</p>
+            <p className="mt-0.5 font-display text-xl sm:text-2xl font-bold text-[var(--pm-ink)] font-mono tabular-nums">
+              {totals.inStockCount.toLocaleString()}
+            </p>
+          </div>
+          <div className="px-4 py-3.5 sm:px-5">
+            <p className="text-xs font-medium text-[var(--pm-ink-muted)]">Market Value</p>
+            <p className="mt-0.5 font-display text-xl sm:text-2xl font-bold text-[var(--pm-ink)] font-mono tabular-nums">
+              {formatCurrency(totals.totalMarket)}
+            </p>
+          </div>
+          <div className="px-4 py-3.5 sm:px-5">
+            <p className="text-xs font-medium text-[var(--pm-ink-muted)]">Asking Value</p>
+            <p className="mt-0.5 font-display text-xl sm:text-2xl font-bold text-[var(--pm-accent)] font-mono tabular-nums">
+              {formatCurrency(totals.totalAsking)}
+            </p>
+          </div>
+          <div className="px-4 py-3.5 sm:px-5">
+            <p className="text-xs font-medium text-[var(--pm-ink-muted)]">Cost Basis</p>
+            <p className="mt-0.5 font-display text-xl sm:text-2xl font-bold text-[var(--pm-ink)] font-mono tabular-nums">
+              {formatCurrency(totals.totalKnownCostBasis)}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Compact Quarantine Notice (only shown when items need Workbench review) */}
+      {quarantinedCount > 0 && (
+        <div
+          role="status"
+          className="pm-card border border-[var(--pm-accent)]/40 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 text-sm min-w-0">
+            <AlertTriangle className="w-4 h-4 text-[var(--pm-accent)] shrink-0" />
+            <p className="text-xs sm:text-sm font-medium text-[var(--pm-ink)]">
+              <strong>{quarantinedCount}</strong>{' '}
+              {quarantinedCount === 1 ? 'card needs' : 'cards need'} link or image review in
+              Workbench.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenWorkbenchReview}
+            className="min-h-[36px] px-3.5 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Wrench className="w-3.5 h-3.5" />
+            Review ({quarantinedCount})
+          </button>
+        </div>
+      )}
+
+      {/* Streamlined Command Bar */}
+      <section aria-label="Search and catalog actions" className="space-y-2.5">
+        <div className="flex flex-col lg:flex-row lg:items-center gap-2.5">
+          {/* Search Input */}
+          <div className="relative flex-1 min-w-0">
+            <Search
+              className="w-4 h-4 text-[var(--pm-ink-muted)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search cards, sets, numbers, or IDs... (press /)"
+              className="w-full h-11 pl-10 pr-10 rounded-xl pm-card border text-sm text-[var(--pm-ink)] placeholder:text-[var(--pm-ink-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--pm-accent)]/30 focus:border-[var(--pm-accent)] transition-colors"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                aria-label="Clear search"
+                className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[38px] min-w-[38px] flex items-center justify-center text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)] rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          {/* Segmented Status Filter + Compact Controls */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="tablist"
+              aria-label="Filter by status"
+              className="flex items-center gap-0.5 p-1 bg-[var(--pm-surface-muted)] rounded-xl overflow-x-auto"
+            >
+              {visibleStatusOptions.map((opt) => {
+                const active = statusFilter === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setStatusFilter(opt.value)}
+                    className={`min-h-[36px] px-3 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                      active
+                        ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)]'
+                        : 'text-[var(--pm-ink-secondary)] hover:text-[var(--pm-ink)]'
+                    }`}
+                  >
+                    {opt.label}
+                    <span
+                      className={`ml-1.5 font-mono tabular-nums ${
+                        active ? 'opacity-80' : 'text-[var(--pm-ink-subtle)]'
+                      }`}
+                    >
+                      {statusCounts[opt.value] ?? 0}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Collapsible Filters Trigger */}
+            <button
+              type="button"
+              onClick={() => setShowFilters((v) => !v)}
+              aria-expanded={showFilters}
+              className={`h-11 px-3.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                showFilters || secondaryFilterCount > 0
+                  ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)] border-transparent'
+                  : 'pm-card hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)]'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>Filters</span>
+              {secondaryFilterCount > 0 && (
+                <span className="font-mono tabular-nums opacity-85">({secondaryFilterCount})</span>
+              )}
+            </button>
+
+            {/* Consolidated Market & Sync Tools Menu */}
+            <div ref={actionsMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setActionsMenuOpen((v) => !v)}
+                aria-expanded={actionsMenuOpen}
+                aria-haspopup="menu"
+                className="h-11 px-3.5 rounded-xl pm-card border hover:bg-[var(--pm-surface-muted)] text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              >
+                {dailyAuditRunning ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--pm-accent)]" />
+                ) : (
+                  <MoreHorizontal className="w-4 h-4 text-[var(--pm-ink-muted)]" />
+                )}
+                <span>{dailyAuditRunning ? 'Checking...' : 'Tools'}</span>
+                <ChevronDown className="w-3.5 h-3.5 text-[var(--pm-ink-muted)]" />
+              </button>
+
+              {actionsMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-1.5 w-60 rounded-2xl bg-[var(--pm-surface)] border border-[var(--pm-border)] shadow-xl py-1.5 z-40"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={locatedCards.length === 0}
+                    onClick={() => {
+                      setActionsMenuOpen(false);
+                      onRefreshAllPrices();
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left hover:bg-[var(--pm-surface-hover)] disabled:opacity-40 flex items-center gap-2.5 text-xs font-semibold text-[var(--pm-ink)] transition-colors"
+                  >
+                    <RefreshCw className="w-4 h-4 text-[var(--pm-accent)] shrink-0" />
+                    <div>
+                      <div>Refresh All Prices</div>
+                      <div className="text-[11px] font-normal text-[var(--pm-ink-muted)]">
+                        Pull live TCGplayer market data
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setActionsMenuOpen(false);
+                      onOpenSetMappings();
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left hover:bg-[var(--pm-surface-hover)] flex items-center gap-2.5 text-xs font-semibold text-[var(--pm-ink)] transition-colors"
+                  >
+                    <Settings2 className="w-4 h-4 text-[var(--pm-ink-muted)] shrink-0" />
+                    <div>
+                      <div>TCG Set Mapping</div>
+                      <div className="text-[11px] font-normal text-[var(--pm-ink-muted)]">
+                        Verify set groups &amp; scans
+                      </div>
+                    </div>
+                  </button>
+
+                  <div className="my-1 border-t border-[var(--pm-border-subtle)]" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={dailyAuditRunning || cards.length === 0}
+                    onClick={() => {
+                      setActionsMenuOpen(false);
+                      onRunDailyCheck();
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left hover:bg-[var(--pm-surface-hover)] disabled:opacity-40 flex items-center gap-2.5 text-xs font-semibold text-[var(--pm-ink)] transition-colors"
+                  >
+                    {dailyAuditRunning ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-[var(--pm-accent)] shrink-0" />
+                    ) : (
+                      <ShieldCheck className="w-4 h-4 text-[#15803D] dark:text-[#4ADE80] shrink-0" />
+                    )}
+                    <div>
+                      <div>{dailyAuditRunning ? 'Checking Links...' : 'Check Links & Market'}</div>
+                      <div className="text-[11px] font-normal text-[var(--pm-ink-muted)]">
+                        Audit card links &amp; verify images
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Optional Collapsible Filter & Sort Drawer */}
+        {showFilters && (
+          <div className="pm-card border rounded-2xl p-3.5 flex flex-wrap items-center gap-2.5">
+            <select
+              aria-label="Filter by placement"
+              value={placementFilter}
+              onChange={(e) => setPlacementFilter(e.target.value)}
+              className="h-10 px-3 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-xs font-medium text-[var(--pm-ink)] focus:outline-none focus:ring-2 focus:ring-[var(--pm-accent)]/30"
+            >
+              <option value="all">All Placements</option>
+              <option value="display_case">Display Case</option>
+              <option value="binder">Binder</option>
+              <option value="bulk_bin">Bulk Bin</option>
+            </select>
+
+            <select
+              aria-label="Filter by condition"
+              value={conditionFilter}
+              onChange={(e) => setConditionFilter(e.target.value)}
+              className="h-10 px-3 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-xs font-medium text-[var(--pm-ink)] focus:outline-none focus:ring-2 focus:ring-[var(--pm-accent)]/30"
+            >
+              <option value="all">All Conditions</option>
+              {conditionOptions.map((cond) => (
+                <option key={cond} value={cond}>
+                  {cond}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filter by set"
+              value={setFilter}
+              onChange={(e) => setSetFilter(e.target.value)}
+              className="h-10 px-3 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-xs font-medium text-[var(--pm-ink)] max-w-[220px] truncate focus:outline-none focus:ring-2 focus:ring-[var(--pm-accent)]/30"
+            >
+              <option value="all">All Sets ({setOptions.length})</option>
+              {setOptions.map((setName) => (
+                <option key={setName} value={setName}>
+                  {setName}
+                </option>
+              ))}
+            </select>
+
+            <div className="flex items-center gap-1.5 sm:ml-auto">
+              <select
+                aria-label="Sort cards by"
+                value={sortField}
+                onChange={(e) => setSortField(e.target.value as SortField)}
+                className="h-10 px-3 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-xs font-medium text-[var(--pm-ink)] focus:outline-none focus:ring-2 focus:ring-[var(--pm-accent)]/30"
+              >
+                <option value="market">Sort: Market Price</option>
+                <option value="asking_price">Sort: Asking Price</option>
+                <option value="name">Sort: Name</option>
+                <option value="date_added">Sort: Date Added</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={() => setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'))}
+                aria-label={`Sort direction: ${sortDir === 'desc' ? 'Descending' : 'Ascending'}`}
+                className="h-10 min-w-[40px] px-3 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[var(--pm-ink)] hover:bg-[var(--pm-surface-muted)] flex items-center justify-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+              >
+                {sortDir === 'desc' ? (
+                  <ArrowDownWideNarrow className="w-4 h-4" />
+                ) : (
+                  <ArrowUpNarrowWide className="w-4 h-4" />
+                )}
+                <span className="hidden sm:inline">
+                  {sortDir === 'desc' ? 'High–Low' : 'Low–High'}
+                </span>
+              </button>
+
+              {(hasActiveFilters || secondaryFilterCount > 0) && (
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="h-10 px-3 rounded-xl text-xs font-semibold text-[var(--pm-accent)] hover:bg-[var(--pm-accent-soft)] flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Contextual Bulk Action Bar (appears only when 1+ cards are selected) */}
+      {selectedCards.length > 0 && (
+        <div
+          role="region"
+          aria-label="Bulk catalog actions"
+          className="pm-card border-2 border-[var(--pm-accent)]/60 rounded-2xl px-4 py-3 space-y-2.5 shadow-md"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5">
+              <span className="px-2.5 py-1 rounded-lg bg-[var(--pm-accent)] text-white font-mono text-xs font-bold tabular-nums">
+                {selectedCards.length} selected
+              </span>
+              <button
+                type="button"
+                onClick={clearSelection}
+                className="text-xs font-semibold text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)]"
+              >
+                Clear (Esc)
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <select
+                aria-label="Move selected cards to placement"
+                defaultValue=""
+                onChange={(e) => {
+                  const v = e.target.value as CardPlacement;
+                  if (v) {
+                    handleBulkMovePlacement(v);
+                    e.target.value = '';
+                  }
+                }}
+                className="h-9 px-2.5 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] text-xs font-semibold text-[var(--pm-ink)]"
+              >
+                <option value="" disabled>
+                  Move to...
+                </option>
+                <option value="display_case">Display Case</option>
+                <option value="binder">Binder</option>
+                <option value="bulk_bin">Bulk Bin</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={handleBulkQueueLabels}
+                className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-hover)] text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Printer className="w-3.5 h-3.5 text-[var(--pm-accent)]" />
+                Queue Labels
+              </button>
+
+              <button
+                type="button"
+                onClick={handleBulkApplyPricingRules}
+                className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-hover)] text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Tag className="w-3.5 h-3.5 text-[var(--pm-accent)]" />
+                Apply Pricing Rules
+              </button>
+
+              {selectedInStockCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setBulkHoldOpen((v) => !v)}
+                  className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-hover)] text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <PauseCircle className="w-3.5 h-3.5 text-amber-500" />
+                  Hold ({selectedInStockCount})
+                </button>
+              )}
+
+              {selectedHeldCount > 0 && (
+                <button
+                  type="button"
+                  onClick={handleBulkReleaseHold}
+                  className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <PlayCircle className="w-3.5 h-3.5" />
+                  Release Hold ({selectedHeldCount})
+                </button>
+              )}
+            </div>
+          </div>
+
+          {bulkHoldOpen && selectedInStockCount > 0 && (
+            <div className="pt-2 border-t border-[var(--pm-border-subtle)] flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={bulkHoldFor}
+                onChange={(e) => setBulkHoldFor(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleBulkPutOnHold();
+                  }
+                }}
+                placeholder="Hold for buyer name (optional)..."
+                className="flex-1 min-w-[200px] h-9 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-xs text-[var(--pm-ink)]"
+              />
+              <button
+                type="button"
+                onClick={handleBulkPutOnHold}
+                className="min-h-[36px] px-4 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-xs font-bold whitespace-nowrap"
+              >
+                Confirm Hold ({selectedInStockCount})
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Empty State */}
+      {filteredCards.length === 0 ? (
+        <div className="pm-card border rounded-2xl p-10 text-center">
+          <p className="font-display text-lg font-semibold text-[var(--pm-ink)]">
+            {locatedCards.length === 0 ? 'No cards in catalog yet' : 'No matching cards found'}
+          </p>
+          <p className="mt-1.5 text-sm text-[var(--pm-ink-muted)] max-w-md mx-auto">
+            {locatedCards.length === 0
+              ? 'Import a catalog JSON file or log your first card through Intake.'
+              : 'Try broadening your search or clearing active filters.'}
+          </p>
+          <div className="mt-5 flex items-center justify-center gap-3">
+            {hasActiveFilters ? (
+              <button
+                type="button"
+                onClick={resetFilters}
+                className="min-h-[42px] px-5 py-2 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-sm font-semibold transition-colors"
+              >
+                Clear Filters
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onGoToIntake}
+                className="min-h-[42px] px-5 py-2 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-sm font-semibold transition-colors"
+              >
+                Add First Card
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Desktop Data Table — Clean, Low-Noise Layout */}
+          <div className="hidden md:block pm-card border rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[var(--pm-border-subtle)] bg-[var(--pm-surface-muted)]/55 text-xs font-semibold text-[var(--pm-ink-muted)]">
+                    <th className="py-3 pl-4 pr-1 w-10">
+                      <input
+                        type="checkbox"
+                        checked={allFilteredSelected}
+                        onChange={toggleSelectAllFiltered}
+                        aria-label="Select all visible cards"
+                        className="w-4 h-4 accent-[var(--pm-accent)] rounded cursor-pointer align-middle"
+                      />
+                    </th>
+                    <th className="py-3 pl-2 pr-3">Card</th>
+                    <th className="py-3 px-3 whitespace-nowrap">Cond.</th>
+                    <th className="py-3 px-3 whitespace-nowrap">Location</th>
+                    <th className="py-3 px-3 whitespace-nowrap">Status</th>
+                    <th className="py-3 px-3 text-right whitespace-nowrap">Market</th>
+                    <th className="py-3 px-3 text-right whitespace-nowrap">Asking</th>
+                    <th className="py-3 pl-2 pr-4 text-right whitespace-nowrap w-12">
+                      <span className="sr-only">Preview</span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--pm-border-subtle)] text-sm">
+                  {filteredCards.map((card) => {
+                    const isSelected = selectedIds.has(card.id);
+                    return (
+                    <tr
+                      key={card.id}
+                      onClick={() => onSelectCard(card.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onSelectCard(card.id);
+                        }
+                      }}
+                      tabIndex={0}
+                      className={`cursor-pointer hover:bg-[var(--pm-surface-hover)] focus-visible:bg-[var(--pm-surface-hover)] focus-visible:outline-none transition-colors group ${
+                        isSelected ? 'bg-[var(--pm-accent-soft)]/50' : ''
+                      }`}
+                    >
+                      <td
+                        className="py-3 pl-4 pr-1 align-middle"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectCard(card.id)}
+                          aria-label={`Select ${card.name}`}
+                          className="w-4 h-4 accent-[var(--pm-accent)] rounded cursor-pointer align-middle"
+                        />
+                      </td>
+                      <td className="py-3 pl-2 pr-3 align-middle">
+                        <div className="flex items-baseline gap-2 min-w-0">
+                          <span className="font-semibold text-[var(--pm-ink)] group-hover:text-[var(--pm-accent)] transition-colors">
+                            {card.name}
+                          </span>
+                          {card.name_jp && (
+                            <span className="text-xs font-normal text-[var(--pm-ink-subtle)] truncate">
+                              {card.name_jp}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 text-xs text-[var(--pm-ink-muted)] flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                          <span className="font-mono text-[11px] text-[var(--pm-ink-subtle)]">
+                            {card.id}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{card.set}</span>
+                          {card.number && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono">#{card.number}</span>
+                            </>
+                          )}
+                          {card.variant && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="truncate max-w-[260px]">{card.variant}</span>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap align-middle font-mono text-xs font-semibold text-[var(--pm-ink)]">
+                        {card.condition}
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap align-middle text-xs text-[var(--pm-ink-secondary)]">
+                        {formatPlacement(card.placement)}
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap align-middle text-xs">
+                        <span className={statusTextClass(card.status)}>
+                          {formatStatus(card.status)}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap align-middle font-mono tabular-nums text-[var(--pm-ink-secondary)]">
+                        {formatCurrency(card.market)}
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap align-middle font-mono tabular-nums font-semibold text-[var(--pm-ink)]">
+                        {formatCurrency(card.asking_price)}
+                      </td>
+                      <td className="py-2.5 pl-2 pr-4 text-right whitespace-nowrap align-middle">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onPreviewCard(card);
+                          }}
+                          title={`Preview image for ${card.name}`}
+                          aria-label={`Preview image for ${card.name}`}
+                          className="h-9 w-9 rounded-lg text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)] hover:bg-[var(--pm-surface-muted)] inline-flex items-center justify-center transition-colors"
+                        >
+                          <Eye className="w-4 h-4" />
+                        </button>
+                      </td>
+                    </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Quiet Footer Count */}
+            <div className="px-5 py-2.5 border-t border-[var(--pm-border-subtle)] flex items-center justify-between text-xs text-[var(--pm-ink-muted)]">
+              <span className="tabular-nums">
+                Showing <strong className="text-[var(--pm-ink)]">{filteredCards.length}</strong> of{' '}
+                {locatedCards.length} cards
+              </span>
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="text-xs font-semibold text-[var(--pm-accent)] hover:underline"
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Mobile Touch-Friendly List */}
+          <div className="md:hidden pm-card border rounded-2xl divide-y divide-[var(--pm-border-subtle)] overflow-hidden">
+            {filteredCards.map((card) => {
+              const isSelected = selectedIds.has(card.id);
+              return (
+              <div
+                key={card.id}
+                className={`px-3.5 py-3 min-h-[72px] flex items-center justify-between gap-2 active:bg-[var(--pm-surface-hover)] transition-colors ${
+                  isSelected ? 'bg-[var(--pm-accent-soft)]/50' : ''
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={isSelected}
+                  onChange={() => toggleSelectCard(card.id)}
+                  aria-label={`Select ${card.name}`}
+                  className="w-4 h-4 accent-[var(--pm-accent)] rounded shrink-0 cursor-pointer"
+                />
+                <button
+                  type="button"
+                  onClick={() => onPreviewCard(card)}
+                  aria-label={`Preview image for ${card.name}`}
+                  className="min-h-[42px] min-w-[42px] rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] flex items-center justify-center shrink-0"
+                >
+                  <Eye className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectCard(card.id)}
+                  className="flex-1 min-w-0 text-left flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-baseline gap-2">
+                      <span className="font-semibold text-[var(--pm-ink)] truncate">
+                        {card.name}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 text-xs text-[var(--pm-ink-muted)] flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                      <span className="font-mono text-[11px]">{card.id}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate max-w-[130px]">{card.set}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono font-medium text-[var(--pm-ink)]">
+                        {card.condition}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className={statusTextClass(card.status)}>
+                        {formatStatus(card.status)}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="text-right">
+                      <div className="font-mono text-base font-bold text-[var(--pm-ink)] tabular-nums">
+                        {formatCurrency(card.asking_price)}
+                      </div>
+                      <div className="font-mono text-[11px] text-[var(--pm-ink-subtle)] tabular-nums">
+                        Mkt {formatCurrency(card.market)}
+                      </div>
+                    </div>
+                    <ChevronRight className="w-4 h-4 text-[var(--pm-ink-subtle)]" aria-hidden="true" />
+                  </div>
+                </button>
+              </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

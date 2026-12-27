@@ -1,0 +1,538 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  fetchTcgcsvJson,
+  pairCardFromDirectUrl,
+  verifyCardWaterfall,
+} from './server/cardVerifier.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const MAX_IMAGE_BASE64_LEN = 12 * 1024 * 1024;
+
+const PORT = Number(process.env.PORT) || 3000;
+const PRIMARY_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const BULK_SCAN_PRIMARY_MODEL = 'gemini-helium';
+const BULK_SCAN_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+
+function createAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error(
+      'GEMINI_API_KEY is not configured. Please check your API key in Settings > Secrets.'
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+interface IdentifiedCard {
+  is_slab: boolean;
+  name: string;
+  name_jp?: string;
+  language?: string;
+  set: string;
+  set_code?: string;
+  number?: string;
+  variant?: string;
+  condition: string;
+  condition_note?: string;
+  grader?: string;
+  grade?: string;
+  cert?: string;
+  confidence?: string;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
+}
+
+function parseJsonFromText<T>(rawText: string | undefined): T | null {
+  if (!rawText) return null;
+  const trimmed = rawText.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return null;
+  try {
+    return JSON.parse(candidate.slice(start, end + 1)) as T;
+  } catch {
+    return null;
+  }
+}
+
+function formatApiError(err: unknown): { status: number; message: string } {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg.includes('GEMINI_API_KEY')) {
+    return { status: 503, message: msg };
+  }
+  if (isQuotaError(err)) {
+    return {
+      status: 429,
+      message:
+        'Vision API rate limit reached (429). Wait a moment and retry, or check Settings > Secrets.',
+    };
+  }
+  if (msg.includes('403') || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
+    return {
+      status: 403,
+      message: 'API key was rejected. Please check your API key in Settings > Secrets.',
+    };
+  }
+  return {
+    status: 500,
+    message: msg || 'Failed to identify card from image.',
+  };
+}
+
+async function callWithQuotaFallback<T>(runner: (model: string) => Promise<T>): Promise<T> {
+  try {
+    return await runner(PRIMARY_MODEL);
+  } catch (primaryErr) {
+    if (!isQuotaError(primaryErr)) {
+      throw primaryErr;
+    }
+    await sleep(800);
+    return await runner(FALLBACK_MODEL);
+  }
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '25mb' }));
+
+  // POST /api/intake/identify — Pure camera vision card identification (NO web search grounding)
+  app.post('/api/intake/identify', async (req, res) => {
+    try {
+      const { frontImage, backImage, mimeType = 'image/jpeg' } = req.body ?? {};
+      if (!frontImage || typeof frontImage !== 'string') {
+        res.status(400).json({ error: 'A front card image is required.' });
+        return;
+      }
+      if (
+        frontImage.length > MAX_IMAGE_BASE64_LEN ||
+        (typeof backImage === 'string' && backImage.length > MAX_IMAGE_BASE64_LEN)
+      ) {
+        res.status(413).json({ error: 'Card image payload is too large. Please capture a smaller photo.' });
+        return;
+      }
+
+      const safeMime =
+        typeof mimeType === 'string' && ALLOWED_IMAGE_MIMES.has(mimeType.toLowerCase())
+          ? mimeType.toLowerCase()
+          : 'image/jpeg';
+
+      const ai = createAiClient();
+
+      const cleanBase64 = (img: string) => {
+        const idx = img.indexOf(',');
+        return idx !== -1 ? img.slice(idx + 1) : img;
+      };
+
+      const imageParts: Array<{ inlineData: { mimeType: string; data: string } }> = [
+        {
+          inlineData: {
+            mimeType: safeMime,
+            data: cleanBase64(frontImage),
+          },
+        },
+      ];
+
+      if (backImage && typeof backImage === 'string') {
+        imageParts.push({
+          inlineData: {
+            mimeType: safeMime,
+            data: cleanBase64(backImage),
+          },
+        });
+      }
+
+      const visionPrompt = `You are an expert trading card grader and cataloger for PaxMaster (by CardPax LLC).
+Inspect the provided card photo${backImage ? 's (front and back)' : ' (front)'} and extract exact catalog fields.
+- Determine if this is a graded slab (PSA, CGC, BGS, SGC, TAG) or a raw single card.
+- Provide the English card name in "name", and native printed name in "name_jp" if Japanese/Chinese (else "").
+- Identify the exact "set" name (e.g. "Surging Sparks", "Crown Zenith", "Black Bolt"), official "set_code" (e.g. "SSP", "CRZ", "BLK"), collector "number" printed in the bottom corner (e.g. "063/102", "SWSH250"), and "variant" finish (e.g. "Secret Rare", "Art Rare (AR)", "Reverse Holofoil", "Holofoil", "Common (non-holo)").
+- For raw cards, assess visible condition conservatively as "NM", "LP", "MP", "HP", or "DMG" with a brief 1-sentence "condition_note".
+- For slabs, set "is_slab": true, fill "grader", "grade", "cert", and set "condition" to "<grader> <grade>" (e.g. "CGC 8.5").`;
+
+      const visionResponse = await callWithQuotaFallback((model) =>
+        ai.models.generateContent({
+          model,
+          contents: { parts: [...imageParts, { text: visionPrompt }] },
+          config: {
+            ...(model === PRIMARY_MODEL
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                is_slab: { type: Type.BOOLEAN },
+                name: { type: Type.STRING },
+                name_jp: { type: Type.STRING },
+                language: { type: Type.STRING },
+                set: { type: Type.STRING },
+                set_code: { type: Type.STRING },
+                number: { type: Type.STRING },
+                variant: { type: Type.STRING },
+                condition: { type: Type.STRING },
+                condition_note: { type: Type.STRING },
+                grader: { type: Type.STRING },
+                grade: { type: Type.STRING },
+                cert: { type: Type.STRING },
+                confidence: { type: Type.STRING },
+              },
+              required: ['is_slab', 'name', 'set', 'condition'],
+            },
+          },
+        })
+      );
+
+      const identified = parseJsonFromText<IdentifiedCard>(visionResponse.text);
+      if (!identified || !identified.name) {
+        res.status(422).json({
+          error:
+            'Could not clearly identify a trading card in the photo. Try a sharper, well-lit shot showing the full card front.',
+        });
+        return;
+      }
+
+      res.json({ card: identified });
+    } catch (err) {
+      const { status, message } = formatApiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // POST /api/intake/bulk-scan — Multi-card vision identification for 3x3/2x2/3x4 binder grids & video keyframes
+  app.post('/api/intake/bulk-scan', async (req, res) => {
+    try {
+      const { mode, layout = '3x3', frames } = req.body ?? {};
+      if (mode !== 'grid' && mode !== 'video_frames') {
+        res.status(400).json({ error: 'Invalid bulk scan mode. Expected "grid" or "video_frames".' });
+        return;
+      }
+      if (!Array.isArray(frames) || frames.length === 0 || frames.length > 12) {
+        res.status(400).json({ error: 'Provide between 1 and 12 image frames per scan batch.' });
+        return;
+      }
+
+      const safeLayout =
+        layout === '3x3' || layout === '2x2' || layout === '3x4' || layout === 'auto'
+          ? layout
+          : '3x3';
+
+      const cleanBase64 = (img: string) => {
+        const idx = img.indexOf(',');
+        return idx !== -1 ? img.slice(idx + 1) : img;
+      };
+
+      const extractMime = (img: string): string => {
+        const match = img.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+        const found = match ? match[1].toLowerCase() : 'image/jpeg';
+        return ALLOWED_IMAGE_MIMES.has(found) ? found : 'image/jpeg';
+      };
+
+      const inputBlocks: Array<
+        | { type: 'image'; mime_type: string; data: string }
+        | { type: 'text'; text: string }
+      > = [];
+
+      for (let i = 0; i < frames.length; i += 1) {
+        const f = frames[i];
+        if (!f || typeof f.dataUrl !== 'string' || !f.dataUrl.trim()) {
+          res.status(400).json({ error: `Frame ${i + 1} is missing image data.` });
+          return;
+        }
+        if (f.dataUrl.length > MAX_IMAGE_BASE64_LEN) {
+          res.status(413).json({ error: `Frame ${i + 1} exceeds maximum allowed image size.` });
+          return;
+        }
+        const label =
+          typeof f.label === 'string' && f.label.trim()
+            ? f.label.trim().slice(0, 60)
+            : `Frame ${i + 1}`;
+        inputBlocks.push({
+          type: 'text',
+          text: `[Frame index ${i}: ${label}]`,
+        });
+        inputBlocks.push({
+          type: 'image',
+          mime_type: extractMime(f.dataUrl),
+          data: cleanBase64(f.dataUrl),
+        });
+      }
+
+      const layoutDesc =
+        safeLayout === '3x3'
+          ? 'a 3x3 grid (3 rows, 3 columns — up to 9 cards, like a standard 9-pocket binder page)'
+          : safeLayout === '2x2'
+          ? 'a 2x2 grid (2 rows, 2 columns — up to 4 cards)'
+          : safeLayout === '3x4'
+          ? 'a 3x4 grid (3 rows, 4 columns — up to 12 cards)'
+          : 'a multi-card layout (binder page, tabletop spread, or stack)';
+
+      const bulkPrompt =
+        mode === 'grid'
+          ? `You are an expert trading card cataloger for PaxMaster (by CardPax LLC).
+Inspect this photo of ${layoutDesc} and identify EVERY visible trading card, reading left-to-right, top-to-bottom.
+- Skip completely empty binder pockets or non-card objects.
+- If a slot contains a card whose details are partially obscured or glossy, still include it with your best identification and set "confidence": "low" or "medium".
+- Set "slot_row" (1-based row number from top) and "slot_col" (1-based column number from left) accurately for every card, and set "slot_label" like "R1·C1" through "R3·C3". Set "frame_index": 0.
+- Provide the English card name in "name", and native printed name in "name_jp" if Japanese/Chinese/Korean (else "").
+- Provide exact "set" name, official "set_code" (e.g. "SSP", "PRE", "CRZ"), bottom-corner collector "number" (e.g. "161/131"), and "variant" finish (e.g. "Special Illustration Rare", "Illustration Rare", "Reverse Holofoil", "Holofoil", "Full Art", "Common").
+- For raw cards, set "is_slab": false and estimate "condition" conservatively ("NM", "LP", "MP", "HP", "DMG"). For graded slabs (PSA, CGC, BGS, SGC, TAG), set "is_slab": true, fill "grader", "grade", "cert", and set "condition" to "<grader> <grade>".`
+          : `You are an expert trading card cataloger for PaxMaster (by CardPax LLC).
+The images above are chronological keyframes extracted from a collector's video (such as flipping through a binder, fanning a stack, or panning across cards on a table).
+- Identify EVERY distinct trading card clearly visible across these frames.
+- IMPORTANT DEDUPLICATION: Because consecutive video frames often show the same card or binder page from slightly different angles, output each physical card ONLY ONCE (unless two clearly separate physical copies sit side-by-side in the same frame).
+- For each card, set "frame_index" to the 0-based index of the sharpest frame where that card is most clearly visible, and set "slot_label" to that frame's timestamp label (plus position like "0:06 · Top-Left" if multiple cards share a frame). Set "slot_row" and "slot_col" to 0 unless clearly in a 3x3 page.
+- Provide English "name", native "name_jp" if non-English (else ""), "language", exact "set", "set_code", collector "number", "variant" finish, "condition" ("NM"/"LP"/"MP"/"HP"/"DMG" or "<grader> <grade>"), "is_slab", "grader", "grade", "cert", and "confidence" ("high" | "medium" | "low").
+- Skip blurry transition frames where no card is legible.`;
+
+      inputBlocks.push({ type: 'text', text: bulkPrompt });
+
+      const ai = createAiClient();
+      const responseSchema = {
+        type: 'object',
+        properties: {
+          cards: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                is_slab: { type: 'boolean' },
+                name: { type: 'string' },
+                name_jp: { type: 'string' },
+                language: { type: 'string' },
+                set: { type: 'string' },
+                set_code: { type: 'string' },
+                number: { type: 'string' },
+                variant: { type: 'string' },
+                condition: { type: 'string' },
+                condition_note: { type: 'string' },
+                grader: { type: 'string' },
+                grade: { type: 'string' },
+                cert: { type: 'string' },
+                confidence: { type: 'string' },
+                slot_row: { type: 'integer' },
+                slot_col: { type: 'integer' },
+                frame_index: { type: 'integer' },
+                slot_label: { type: 'string' },
+              },
+              required: ['is_slab', 'name', 'set', 'condition', 'confidence', 'frame_index'],
+            },
+          },
+        },
+        required: ['cards'],
+      };
+
+      const runInteraction = (model: string) =>
+        ai.interactions.create({
+          model,
+          input: inputBlocks,
+          store: false,
+          ...(model === BULK_SCAN_PRIMARY_MODEL
+            ? { generation_config: { thinking_level: 'low' as const } }
+            : {}),
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: responseSchema,
+          },
+        });
+
+      let interaction;
+      try {
+        interaction = await runInteraction(BULK_SCAN_PRIMARY_MODEL);
+      } catch (primaryErr) {
+        if (!isQuotaError(primaryErr)) throw primaryErr;
+        await sleep(800);
+        interaction = await runInteraction(BULK_SCAN_FALLBACK_MODEL);
+      }
+
+      const parsed = parseJsonFromText<{ cards?: Array<IdentifiedCard & Record<string, unknown>> }>(
+        interaction.output_text
+      );
+      const cards = Array.isArray(parsed?.cards)
+        ? parsed!.cards.filter((c) => c && typeof c.name === 'string' && c.name.trim().length > 0)
+        : [];
+
+      res.json({ cards });
+    } catch (err) {
+      const { status, message } = formatApiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // POST /api/cards/verify — Live waterfall verification: TCGplayer -> PriceCharting -> Bulbapedia -> Limitless -> Pokémon TCG API -> TCGdex
+  app.post('/api/cards/verify', async (req, res) => {
+    try {
+      const { card, pairedUrl, mappedGroup } = req.body ?? {};
+      if (
+        !card ||
+        typeof card !== 'object' ||
+        typeof card.name !== 'string' ||
+        !card.name.trim() ||
+        card.name.length > 250
+      ) {
+        res.status(400).json({ error: 'A valid card object with name is required.' });
+        return;
+      }
+
+      const result = await verifyCardWaterfall(card, {
+        pairedUrl:
+          typeof pairedUrl === 'string' && pairedUrl.trim() && pairedUrl.length <= 2048
+            ? pairedUrl.trim()
+            : undefined,
+        mappedGroup:
+          mappedGroup &&
+          typeof mappedGroup.categoryId === 'number' &&
+          typeof mappedGroup.groupId === 'number'
+            ? { categoryId: mappedGroup.categoryId, groupId: mappedGroup.groupId }
+            : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Card verification failed.',
+      });
+    }
+  });
+
+  // POST /api/cards/pair-url — Auto-check & pair a user-provided public card URL
+  app.post('/api/cards/pair-url', async (req, res) => {
+    try {
+      const { url, card } = req.body ?? {};
+      if (typeof url !== 'string' || !url.trim() || url.length > 2048) {
+        res.status(400).json({ error: 'A valid direct card URL is required.' });
+        return;
+      }
+      if (!card || typeof card !== 'object') {
+        res.status(400).json({ error: 'Card metadata is required for pairing.' });
+        return;
+      }
+
+      const result = await pairCardFromDirectUrl(url, card);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        paired: false,
+        statusMessage: err instanceof Error ? err.message : 'Unable to pair URL.',
+      });
+    }
+  });
+
+  // GET /api/tcgcsv/tcgplayer/... — Strictly validated server-side tcgcsv.com proxy
+  const isPositiveIntParam = (v: string) => /^\d{1,7}$/.test(v);
+
+  app.get('/api/tcgcsv/tcgplayer/categories', async (_req, res) => {
+    try {
+      const results = await fetchTcgcsvJson('tcgplayer/categories');
+      res.set('Cache-Control', 'public, max-age=3600');
+      res.json({ results });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to load tcgcsv categories.',
+      });
+    }
+  });
+
+  app.get('/api/tcgcsv/tcgplayer/:categoryId/groups', async (req, res) => {
+    const { categoryId } = req.params;
+    if (!isPositiveIntParam(categoryId)) {
+      res.status(400).json({ error: 'Invalid categoryId parameter.' });
+      return;
+    }
+    try {
+      const results = await fetchTcgcsvJson(`tcgplayer/${categoryId}/groups`);
+      res.set('Cache-Control', 'public, max-age=3600');
+      res.json({ results });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to load tcgcsv groups.',
+      });
+    }
+  });
+
+  // Combined products + prices bundle endpoint for fast TCG Set Mapping previews (1 request per group)
+  app.get('/api/tcgcsv/tcgplayer/:categoryId/:groupId/bundle', async (req, res) => {
+    const { categoryId, groupId } = req.params;
+    if (!isPositiveIntParam(categoryId) || !isPositiveIntParam(groupId)) {
+      res.status(400).json({ error: 'Invalid tcgcsv bundle parameters.' });
+      return;
+    }
+    const forceRefresh = req.query.refresh === '1';
+    try {
+      const [products, prices] = await Promise.all([
+        fetchTcgcsvJson(`tcgplayer/${categoryId}/${groupId}/products`, { forceRefresh }),
+        fetchTcgcsvJson(`tcgplayer/${categoryId}/${groupId}/prices`, { forceRefresh }),
+      ]);
+      res.set('Cache-Control', forceRefresh ? 'no-store' : 'public, max-age=3600');
+      res.json({ products, prices });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to load group products and prices.',
+      });
+    }
+  });
+
+  app.get('/api/tcgcsv/tcgplayer/:categoryId/:groupId/:resource', async (req, res) => {
+    const { categoryId, groupId, resource } = req.params;
+    if (
+      !isPositiveIntParam(categoryId) ||
+      !isPositiveIntParam(groupId) ||
+      (resource !== 'products' && resource !== 'prices')
+    ) {
+      res.status(400).json({ error: 'Invalid tcgcsv request parameters.' });
+      return;
+    }
+    try {
+      const results = await fetchTcgcsvJson(`tcgplayer/${categoryId}/${groupId}/${resource}`);
+      res.set('Cache-Control', 'public, max-age=3600');
+      res.json({ results });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : `Failed to load tcgcsv ${resource}.`,
+      });
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`PaxMaster server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

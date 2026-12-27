@@ -1,0 +1,716 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated owner's private PaxMaster workspace metadata, sequence counters, and theme settings.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "schema": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "counters": {
+          "type": "object",
+          "description": "Auto-incrementing card_seq, bin_seq, and slab_seq counters."
+        },
+        "themeScheme": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "themeWallpaper": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "lastDailyAuditAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "email", "schema", "counters", "createdAt", "updatedAt"]
+    },
+    "CatalogCard": {
+      "title": "CatalogCard",
+      "description": "Individual Pokémon TCG inventory card or graded slab record synced across devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "set": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "set_code": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "number": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "variant": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "condition": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "status": {
+          "type": "string",
+          "enum": ["in_stock", "on_hold", "sold", "written_off"]
+        },
+        "placement": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "market": {
+          "type": "number"
+        },
+        "asking_price": {
+          "type": "number"
+        },
+        "cost_basis": {
+          "type": "number"
+        },
+        "market_source": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "price_history": {
+          "type": "array",
+          "description": "Bounded append-only market price snapshots (max 200 entries)."
+        },
+        "date_added": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "sold_price": {
+          "type": "number"
+        },
+        "sold_date": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "sold_txn": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "sold_note": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "label_status": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "label_batch": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "basis_note": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "source_offer": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "source_quote": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "location_status": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "grader": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "grade": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "cert": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "hold_for": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "hold_until": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "hold_note": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "name_jp": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "market_at_sale": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "id", "name", "set", "condition", "status", "placement", "market", "createdAt", "updatedAt"]
+    },
+    "BulkBox": {
+      "title": "BulkBox",
+      "description": "Bulk card box inventory record synced across devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "count_est": {
+          "type": "number"
+        },
+        "cost_basis": {
+          "type": "number"
+        },
+        "basis_note": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "date_boxed": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "label_status": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "label_batch": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "id", "description", "count_est", "createdAt", "updatedAt"]
+    },
+    "CardVerification": {
+      "title": "CardVerification",
+      "description": "Verified external marketplace link, artwork URL, and waterfall audit record for a card.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cardId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["verified", "needs_review", "manual_approved"]
+        },
+        "issueType": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "source": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "pairedUrl": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "fallbackImageUrl": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "matchedTitle": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "matchedSet": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "matchedNumber": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "matchedFinish": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "proposedMarket": {
+          "type": "number"
+        },
+        "candidates": {
+          "type": "array",
+          "description": "Bounded ambiguous candidate list (max 8 entries)."
+        },
+        "waterfallLog": {
+          "type": "array",
+          "description": "Bounded waterfall step log (max 15 entries)."
+        },
+        "lastCheckedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "manualOverride": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "cardId", "status", "source", "lastCheckedAt", "createdAt", "updatedAt"]
+    },
+    "SetMapping": {
+      "title": "SetMapping",
+      "description": "Confirmed TCG Set Mapping entry linking a catalog set name to a TCGplayer/tcgcsv group.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "setName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "status": {
+          "type": "string",
+          "enum": ["mapped", "no_feed"]
+        },
+        "categoryId": {
+          "type": "number"
+        },
+        "groupId": {
+          "type": "number"
+        },
+        "groupName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "abbreviation": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "setName", "status", "createdAt", "updatedAt"]
+    },
+    "CustomCardPhoto": {
+      "title": "CustomCardPhoto",
+      "description": "Dedicated subcollection for compact user-uploaded card thumbnails (e.g. Chinese/foreign variants).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cardId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dataUrl": {
+          "type": "string",
+          "maxLength": 220000,
+          "pattern": "^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "cardId", "dataUrl", "createdAt", "updatedAt"]
+    },
+    "SharedWorkspaceMeta": {
+      "title": "SharedWorkspaceMeta",
+      "description": "PII-free shared workspace metadata, shop name, and sequence counters readable by active workspace members.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "schema": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "counters": {
+          "type": "object",
+          "description": "Auto-incrementing card_seq, bin_seq, and slab_seq counters."
+        },
+        "lastDailyAuditAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "workspaceName", "schema", "counters", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMember": {
+      "title": "WorkspaceMember",
+      "description": "Authorized team member or second-device account granted live real-time access to a workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["assistant", "co_owner"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "revoked"]
+        },
+        "inviteCode": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "memberUid", "role", "status", "inviteCode", "createdAt", "updatedAt"]
+    },
+    "WorkspaceInvite": {
+      "title": "WorkspaceInvite",
+      "description": "Owner-generated sync invite code allowing an assistant or second app to join a live workspace.",
+      "type": "object",
+      "properties": {
+        "inviteCode": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceOwnerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["assistant", "co_owner"]
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["inviteCode", "workspaceOwnerId", "workspaceName", "role", "active", "createdBy", "createdAt", "updatedAt"]
+    },
+    "AppReleaseConfig": {
+      "title": "AppReleaseConfig",
+      "description": "Singleton live release pointer controlling What's New notes and admin-triggered force sign-out epochs.",
+      "type": "object",
+      "properties": {
+        "releaseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "notes": {
+          "type": "array",
+          "description": "Bounded release highlights list (max 20 items)."
+        },
+        "forceLogoutEpoch": {
+          "type": "number",
+          "description": "UTC epoch ms; sessions authenticated before this timestamp are signed out automatically."
+        },
+        "forceLogoutMessage": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "publishedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "publishedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["releaseId", "version", "title", "summary", "notes", "forceLogoutEpoch", "publishedAt", "publishedBy", "createdAt", "updatedAt"]
+    },
+    "AppReleaseEntry": {
+      "title": "AppReleaseEntry",
+      "description": "Published changelog history entry readable by signed-in testers in What's New.",
+      "type": "object",
+      "properties": {
+        "releaseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "notes": {
+          "type": "array",
+          "description": "Bounded release highlights list (max 20 items)."
+        },
+        "forcedLogout": {
+          "type": "boolean"
+        },
+        "isPublic": {
+          "type": "boolean"
+        },
+        "publishedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "publishedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["releaseId", "version", "title", "summary", "notes", "forcedLogout", "isPublic", "publishedAt", "publishedBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-private workspace profile (contains email PII), counters, and theme settings."
+    },
+    "/users/{userId}/meta/{metaId}": {
+      "schema": { "$ref": "#/entities/SharedWorkspaceMeta" },
+      "description": "PII-free shared workspace metadata and counters accessible to active workspace members."
+    },
+    "/users/{userId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/WorkspaceMember" },
+      "description": "Active team members (assistants and co-owners) authorized for live simultaneous database access."
+    },
+    "/workspaceInvites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/WorkspaceInvite" },
+      "description": "Owner-managed invite codes allowing assistants or second devices to join a live shared workspace."
+    },
+    "/users/{userId}/cards/{cardId}": {
+      "schema": { "$ref": "#/entities/CatalogCard" },
+      "description": "Individual inventory cards belonging to the workspace."
+    },
+    "/users/{userId}/bulkBoxes/{boxId}": {
+      "schema": { "$ref": "#/entities/BulkBox" },
+      "description": "Bulk card boxes belonging to the workspace."
+    },
+    "/users/{userId}/verifications/{cardId}": {
+      "schema": { "$ref": "#/entities/CardVerification" },
+      "description": "Per-card link, image, and waterfall verification state."
+    },
+    "/users/{userId}/setMappings/{mappingId}": {
+      "schema": { "$ref": "#/entities/SetMapping" },
+      "description": "Confirmed TCG Set Mapping entries for fast batch lookups."
+    },
+    "/users/{userId}/customPhotos/{cardId}": {
+      "schema": { "$ref": "#/entities/CustomCardPhoto" },
+      "description": "Isolated compact user-uploaded card thumbnails."
+    },
+    "/appConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AppReleaseConfig" },
+      "description": "Singleton live release pointer (/appConfig/release) managed by app admin and read by signed-in clients."
+    },
+    "/appReleases/{releaseId}": {
+      "schema": { "$ref": "#/entities/AppReleaseEntry" },
+      "description": "Historical changelog entries published by app admin and readable by signed-in users."
+    }
+  }
+}

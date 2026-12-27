@@ -1,0 +1,1091 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Award,
+  BellRing,
+  Clock,
+  ExternalLink,
+  Eye,
+  Flame,
+  Globe,
+  Loader2,
+  Printer,
+  RefreshCw,
+  ShieldCheck,
+  Sliders,
+  Tag,
+  TrendingDown,
+  TrendingUp,
+} from 'lucide-react';
+import type { CardRecord } from '../types/catalog';
+import type { SetMappingMap } from '../utils/tcgcsv';
+import { formatCurrency, formatPlacement, isLocatedCard } from '../utils/catalogUtils';
+import { buildExternalCardLinks } from '../utils/cardImages';
+import {
+  type LabelPriceUpdateItem,
+  type PriceLabelNoticeMap,
+  computeWorkbenchAnalysis,
+} from '../utils/workbenchAnalytics';
+import {
+  type CardVerificationMap,
+  type CustomCardPhotoMap,
+  type ServerVerifyResult,
+  formatRelativeCheckTime,
+} from '../utils/cardVerification';
+import WorkbenchCardReviewPanel, {
+  type ApproveReviewedCardPayload,
+} from './WorkbenchCardReviewPanel';
+import PricingRulesModal from './PricingRulesModal';
+import type { PricingRules } from '../utils/pricingRules';
+
+export type WorkbenchTab =
+  | 'all'
+  | 'review'
+  | 'labels'
+  | 'price_moves'
+  | 'slow'
+  | 'fast'
+  | 'online'
+  | 'grading';
+
+export interface DailyAuditUiState {
+  running: boolean;
+  current: number;
+  total: number;
+  lastRunAt: string | null;
+}
+
+interface WorkbenchViewProps {
+  cards: CardRecord[];
+  priceLabelNotices: PriceLabelNoticeMap;
+  verifications: CardVerificationMap;
+  customPhotos: CustomCardPhotoMap;
+  setMappings: SetMappingMap;
+  dailyAudit: DailyAuditUiState;
+  initialTab?: WorkbenchTab;
+  onSelectCard: (cardId: string) => void;
+  onPreviewCard: (card: CardRecord) => void;
+  onRefreshAllPrices: () => void;
+  onRunDailyCheck: () => void;
+  onRefreshSingleCard: (card: CardRecord) => void;
+  onRepriceAndQueueLabel: (card: CardRecord, newAsking: number) => void;
+  onSyncAllPriceLabels: (items: LabelPriceUpdateItem[]) => void;
+  onApproveReviewedCard: (payload: ApproveReviewedCardPayload) => void;
+  onSingleCardVerified: (card: CardRecord, result: ServerVerifyResult) => void;
+  onOpenLabels: () => void;
+  pricingRules: PricingRules;
+  canEditPricingRules?: boolean;
+  onUpdatePricingRules: (rules: PricingRules) => void;
+}
+
+export default function WorkbenchView({
+  cards,
+  priceLabelNotices,
+  verifications,
+  customPhotos,
+  setMappings,
+  dailyAudit,
+  initialTab,
+  onSelectCard,
+  onPreviewCard,
+  onRefreshAllPrices,
+  onRunDailyCheck,
+  onRefreshSingleCard,
+  onRepriceAndQueueLabel,
+  onSyncAllPriceLabels,
+  onApproveReviewedCard,
+  onSingleCardVerified,
+  onOpenLabels,
+  pricingRules,
+  canEditPricingRules = true,
+  onUpdatePricingRules,
+}: WorkbenchViewProps) {
+  const [activeTab, setActiveTab] = useState<WorkbenchTab>(initialTab || 'all');
+  const [slowDays, setSlowDays] = useState<number>(30);
+  const [onlineMinMarket, setOnlineMinMarket] = useState<number>(35);
+  const [gradingMinMarket, setGradingMinMarket] = useState<number>(25);
+  const [gradingFee, setGradingFee] = useState<number>(22);
+  const [showPricingRulesModal, setShowPricingRulesModal] = useState(false);
+
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
+
+  const quarantinedCount = useMemo(
+    () =>
+      cards.filter((c) => isLocatedCard(c) && verifications[c.id]?.status === 'needs_review')
+        .length,
+    [cards, verifications]
+  );
+
+  const analysis = useMemo(
+    () =>
+      computeWorkbenchAnalysis(cards, priceLabelNotices, {
+        slowDaysThreshold: slowDays,
+        onlineMinMarket,
+        gradingMinMarket,
+        gradingFee,
+        pricingRules,
+      }),
+    [cards, priceLabelNotices, slowDays, onlineMinMarket, gradingMinMarket, gradingFee, pricingRules]
+  );
+
+  const showSection = (tab: Exclude<WorkbenchTab, 'all'>) =>
+    activeTab === 'all' || activeTab === tab;
+
+  const hasLabelNotifications =
+    analysis.pendingPriceLabels.length > 0 || analysis.labelUpdatesNeeded.length > 0;
+
+  return (
+    <div className="space-y-6">
+      {/* Header & Refresh Action */}
+      <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div>
+            <h1 className="font-display text-2xl font-bold text-[var(--pm-ink)]">Workbench</h1>
+            <p className="mt-1 text-sm text-[var(--pm-ink-muted)]">
+              Review quarantined links &amp; photos, pair direct card pages, update price labels,
+              and act on market shifts, velocity, online picks, and grading ROI.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onRunDailyCheck}
+              disabled={dailyAudit.running}
+              className="min-h-[42px] px-4 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-50 text-white text-xs font-bold flex items-center gap-2 whitespace-nowrap transition-colors"
+            >
+              {dailyAudit.running ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ShieldCheck className="w-3.5 h-3.5" />
+              )}
+              {dailyAudit.running
+                ? `Checking ${dailyAudit.current}/${dailyAudit.total}...`
+                : 'Run Daily Link & Price Check'}
+            </button>
+            <button
+              type="button"
+              onClick={onRefreshAllPrices}
+              className="min-h-[42px] px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-xs font-semibold flex items-center gap-2 whitespace-nowrap transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-[var(--pm-accent)]" />
+              Refresh All Prices
+            </button>
+            <button
+              type="button"
+              onClick={onOpenLabels}
+              className="min-h-[42px] px-4 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] text-xs font-semibold flex items-center gap-2 whitespace-nowrap transition-colors"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              Labels Queue
+            </button>
+            {canEditPricingRules && (
+              <button
+                type="button"
+                onClick={() => setShowPricingRulesModal(true)}
+                className="min-h-[42px] px-3.5 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] text-xs font-semibold flex items-center gap-2 whitespace-nowrap transition-colors"
+              >
+                <Sliders className="w-3.5 h-3.5 text-[var(--pm-accent)]" />
+                Pricing Rules
+              </button>
+            )}
+          </div>
+        </div>
+        {canEditPricingRules && showPricingRulesModal && (
+          <PricingRulesModal
+            rules={pricingRules}
+            onSave={onUpdatePricingRules}
+            onClose={() => setShowPricingRulesModal(false)}
+          />
+        )}
+
+        {/* Daily Check Status & Progress Strip */}
+        <div className="pt-2 border-t border-[var(--pm-border-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--pm-ink-muted)]">
+          <span>
+            Waterfall:{' '}
+            <strong className="text-[var(--pm-ink)]">
+              TCGplayer → PriceCharting → Bulbapedia → Limitless TCG → Pokémon TCG API → TCGdex
+            </strong>{' '}
+            (Pokémon any language · Market Price only · auto-runs every 24h)
+          </span>
+          <span className="font-mono tabular-nums">
+            Last full check:{' '}
+            <strong className="text-[var(--pm-ink)]">{formatRelativeCheckTime(dailyAudit.lastRunAt)}</strong>
+          </span>
+        </div>
+
+        {dailyAudit.running && dailyAudit.total > 0 && (
+          <div className="w-full h-2 bg-[var(--pm-surface-muted)] rounded-full overflow-hidden">
+            <div
+              className="h-full bg-[var(--pm-accent)] transition-all duration-300"
+              style={{
+                width: `${Math.min(100, Math.round((dailyAudit.current / dailyAudit.total) * 100))}%`,
+              }}
+            />
+          </div>
+        )}
+      </section>
+
+      {/* Quarantine Alert Banner */}
+      {quarantinedCount > 0 && activeTab !== 'review' && (
+        <div className="bg-amber-50 dark:bg-amber-950/35 border border-amber-300/80 dark:border-amber-700/60 rounded-2xl px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-sm">
+            <AlertTriangle className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold text-[var(--pm-ink)]">
+                {quarantinedCount} {quarantinedCount === 1 ? 'card needs' : 'cards need'} link
+                pairing or photo approval to return to Catalog
+              </p>
+              <p className="text-xs text-[var(--pm-ink-muted)]">
+                Review mismatches, paste a direct card URL to auto-pair, or upload your own photo
+                for Chinese/foreign variants.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('review')}
+            className="min-h-[38px] px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-xs font-bold whitespace-nowrap shrink-0"
+          >
+            Open Review Queue ({quarantinedCount})
+          </button>
+        </div>
+      )}
+
+      {/* Prominent Notification Banner for Pending Price-Update Labels */}
+      {hasLabelNotifications && (
+        <div
+          role="status"
+          className="bg-[var(--pm-accent-soft)] border-2 border-[var(--pm-accent)]/40 rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+        >
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[var(--pm-accent)] text-white flex items-center justify-center shrink-0 mt-0.5">
+              <BellRing className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="font-display text-base font-bold text-[var(--pm-ink)]">
+                Price-Update Label Attention Needed
+              </h2>
+              <p className="mt-0.5 text-sm text-[var(--pm-ink-muted)]">
+                {analysis.pendingPriceLabels.length > 0 && (
+                  <>
+                    <strong className="text-[var(--pm-accent)] font-mono tabular-nums">
+                      {analysis.pendingPriceLabels.length}
+                    </strong>{' '}
+                    {analysis.pendingPriceLabels.length === 1 ? 'card has a' : 'cards have'}{' '}
+                    <strong>pending label</strong> queued from a price update.
+                  </>
+                )}
+                {analysis.pendingPriceLabels.length > 0 && analysis.labelUpdatesNeeded.length > 0
+                  ? ' '
+                  : ''}
+                {analysis.labelUpdatesNeeded.length > 0 && (
+                  <>
+                    <strong className="text-[var(--pm-ink)] font-mono tabular-nums">
+                      {analysis.labelUpdatesNeeded.length}
+                    </strong>{' '}
+                    printed {analysis.labelUpdatesNeeded.length === 1 ? 'sticker is' : 'stickers are'}{' '}
+                    out of sync with updated market prices.
+                  </>
+                )}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {analysis.labelUpdatesNeeded.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onSyncAllPriceLabels(analysis.labelUpdatesNeeded)}
+                className="min-h-[42px] px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Tag className="w-3.5 h-3.5" />
+                Sync &amp; Queue All ({analysis.labelUpdatesNeeded.length})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenLabels}
+              className="min-h-[42px] px-4 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              Print Pending Labels
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Workbench Section Filter Bar */}
+      <div
+        role="tablist"
+        aria-label="Workbench sections"
+        className="flex items-center gap-1 p-1 bg-[var(--pm-surface-muted)] rounded-xl overflow-x-auto"
+      >
+        {(
+          [
+            ['all', 'All Alerts', null],
+            ['review', 'Card Review & Pairing', quarantinedCount],
+            ['labels', 'Price Labels', analysis.totalLabelAlertCount],
+            ['price_moves', 'Price Changes', analysis.priceChanges.length],
+            ['slow', 'Slow Movers', analysis.slowMovers.length],
+            ['fast', 'Fast Movers', analysis.fastSoldProof.length + analysis.fastHotStock.length],
+            ['online', 'Sell Online', analysis.onlineCandidates.length],
+            ['grading', 'Grading ROI', analysis.gradingCandidates.length],
+          ] as const
+        ).map(([id, label, count]) => {
+          const active = activeTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setActiveTab(id)}
+              className={`min-h-[40px] px-3.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                active
+                  ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)]'
+                  : 'text-[var(--pm-ink-secondary)] hover:text-[var(--pm-ink)] hover:bg-[var(--pm-surface)]/70'
+              }`}
+            >
+              {label}
+              {count !== null && (
+                <span
+                  className={`ml-1.5 font-mono tabular-nums ${
+                    active
+                      ? 'opacity-80'
+                      : (id === 'labels' || id === 'review') && count > 0
+                      ? 'text-[var(--pm-accent)] font-bold'
+                      : 'text-[var(--pm-ink-subtle)]'
+                  }`}
+                >
+                  {count}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* SECTION 0: Card Review, Direct URL Auto-Pairing & Photo Upload */}
+      {showSection('review') && (
+        <WorkbenchCardReviewPanel
+          cards={cards}
+          verifications={verifications}
+          customPhotos={customPhotos}
+          setMappings={setMappings}
+          onApproveCard={onApproveReviewedCard}
+          onSingleCardVerified={onSingleCardVerified}
+          onSelectCardDetail={onSelectCard}
+        />
+      )}
+
+      {/* SECTION 1: Label Updates for Price Changes */}
+      {showSection('labels') && (
+        <section className="pm-card border rounded-2xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-[var(--pm-border-subtle)] flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <Printer className="w-5 h-5 text-[var(--pm-accent)]" />
+              <div>
+                <h2 className="font-display text-base font-bold text-[var(--pm-ink)]">
+                  Label Updates for Price Changes
+                </h2>
+                <p className="text-xs text-[var(--pm-ink-muted)]">
+                  Reprice stale stickers after market moves and track pending price-update reprints.
+                </p>
+              </div>
+            </div>
+            {analysis.labelUpdatesNeeded.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onSyncAllPriceLabels(analysis.labelUpdatesNeeded)}
+                className="min-h-[38px] px-3.5 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-xs font-semibold"
+              >
+                Update All &amp; Queue Labels ({analysis.labelUpdatesNeeded.length})
+              </button>
+            )}
+          </div>
+
+          {analysis.pendingPriceLabels.length === 0 && analysis.labelUpdatesNeeded.length === 0 ? (
+            <div className="p-6 text-sm text-[var(--pm-ink-muted)]">
+              All printed sleeve stickers match current market pricing and no price-change reprints
+              are pending.
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--pm-border-subtle)]">
+              {/* Pending Reprint Queue */}
+              {analysis.pendingPriceLabels.length > 0 && (
+                <div className="p-4 sm:p-5 bg-[var(--pm-accent-soft)] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-bold uppercase tracking-wider text-[var(--pm-accent)]">
+                      Pending Price-Update Labels Ready to Print ({analysis.pendingPriceLabels.length})
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onOpenLabels}
+                      className="text-xs font-bold text-[var(--pm-accent)] hover:underline"
+                    >
+                      Open Labels Tab →
+                    </button>
+                  </div>
+                  <div className="divide-y divide-[var(--pm-border-subtle)] bg-[var(--pm-surface)] border border-[var(--pm-border)] rounded-xl overflow-hidden">
+                    {analysis.pendingPriceLabels.map((item) => (
+                      <div
+                        key={`pend-${item.card.id}`}
+                        className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm"
+                      >
+                        <div className="min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => onSelectCard(item.card.id)}
+                            className="font-semibold text-[var(--pm-ink)] hover:text-[var(--pm-accent)] text-left"
+                          >
+                            <span className="font-mono text-xs text-[var(--pm-ink-muted)] mr-2">
+                              {item.card.id}
+                            </span>
+                            {item.card.name}
+                          </button>
+                          <p className="text-xs text-[var(--pm-ink-muted)]">
+                            {item.reason} · Sticker{' '}
+                            <strong className="font-mono text-[var(--pm-ink)]">
+                              {formatCurrency(item.currentAsking)}
+                            </strong>{' '}
+                            (Mkt {formatCurrency(item.currentMarket)})
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onPreviewCard(item.card)}
+                            className="min-h-[34px] px-2.5 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-muted)] text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            View
+                          </button>
+                          <button
+                            type="button"
+                            onClick={onOpenLabels}
+                            className="min-h-[34px] px-3 rounded-lg bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-xs font-semibold"
+                          >
+                            Print Label
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Stale Printed Labels Needing Reprice */}
+              {analysis.labelUpdatesNeeded.map((item) => {
+                const up = item.deltaFromSticker >= 0;
+                return (
+                  <div
+                    key={`stale-${item.card.id}`}
+                    className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => onSelectCard(item.card.id)}
+                        className="font-semibold text-sm text-[var(--pm-ink)] hover:text-[var(--pm-accent)] text-left"
+                      >
+                        <span className="font-mono text-xs text-[var(--pm-ink-muted)] mr-2">
+                          {item.card.id}
+                        </span>
+                        {item.card.name}
+                      </button>
+                      <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">{item.reason}</p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3 shrink-0">
+                      <div className="text-right font-mono text-xs tabular-nums">
+                        <span className="text-[var(--pm-ink-muted)]">
+                          {formatCurrency(item.currentAsking)}
+                        </span>{' '}
+                        →{' '}
+                        <strong className={up ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'}>
+                          {formatCurrency(item.suggestedAsking)}
+                        </strong>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onRepriceAndQueueLabel(item.card, item.suggestedAsking)
+                        }
+                        className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-xs font-semibold whitespace-nowrap"
+                      >
+                        Reprice &amp; Queue Label
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* SECTION 2: Market Price Change Notices */}
+      {showSection('price_moves') && (
+        <section className="pm-card border rounded-2xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-[var(--pm-border-subtle)] flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <TrendingUp className="w-5 h-5 text-emerald-700 dark:text-emerald-400" />
+              <div>
+                <h2 className="font-display text-base font-bold text-[var(--pm-ink)]">
+                  Market Price Changes ({analysis.priceChanges.length})
+                </h2>
+                <p className="text-xs text-[var(--pm-ink-muted)]">
+                  Recent market shifts tracked across your append-only price history ledger.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {analysis.priceChanges.length === 0 ? (
+            <div className="p-6 text-sm text-[var(--pm-ink-muted)]">
+              No market price changes recorded yet. Run{' '}
+              <strong className="text-[var(--pm-ink)]">Refresh All Prices</strong> to log the latest
+              market snapshots across all Pokémon APIs and surface movers here.
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--pm-border-subtle)]">
+              {analysis.priceChanges.slice(0, activeTab === 'all' ? 8 : 50).map((m) => {
+                const up = m.delta >= 0;
+                return (
+                  <div
+                    key={m.card.id}
+                    className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-baseline gap-x-2">
+                        <span className="font-mono text-xs font-bold text-[var(--pm-ink-muted)]">
+                          {m.card.id}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onSelectCard(m.card.id)}
+                          className="font-semibold text-sm text-[var(--pm-ink)] hover:text-[var(--pm-accent)] text-left"
+                        >
+                          {m.card.name}
+                        </button>
+                      </div>
+                      <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
+                        {m.card.set} · Updated {m.changeDate} ({m.source}) · Sticker{' '}
+                        <span className="font-mono text-[var(--pm-ink)]">
+                          {formatCurrency(m.card.asking_price)}
+                        </span>
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                      <div className="text-right font-mono tabular-nums">
+                        <div className="text-xs text-[var(--pm-ink-muted)]">
+                          {formatCurrency(m.previousMarket)} →{' '}
+                          <strong className="text-[var(--pm-ink)]">
+                            {formatCurrency(m.currentMarket)}
+                          </strong>
+                        </div>
+                        <div
+                          className={`text-xs font-bold inline-flex items-center gap-1 ${
+                            up ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'
+                          }`}
+                        >
+                          {up ? (
+                            <TrendingUp className="w-3 h-3" />
+                          ) : (
+                            <TrendingDown className="w-3 h-3" />
+                          )}
+                          {up ? '+' : ''}
+                          {formatCurrency(m.delta)} ({up ? '+' : ''}
+                          {m.pctChange.toFixed(0)}%)
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => onPreviewCard(m.card)}
+                        aria-label={`View card ${m.card.name}`}
+                        className="min-h-[36px] min-w-[36px] rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] flex items-center justify-center"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                      </button>
+
+                      {m.stickerOutOfSync ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onRepriceAndQueueLabel(m.card, m.suggestedAsking)
+                          }
+                          className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-xs font-semibold whitespace-nowrap"
+                        >
+                          Set {formatCurrency(m.suggestedAsking)} &amp; Queue Label
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onRefreshSingleCard(m.card)}
+                          className="min-h-[36px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] text-xs font-semibold"
+                        >
+                          Refresh
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* SECTION 3: Slow Movers */}
+      {showSection('slow') && (
+        <section className="pm-card border rounded-2xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-[var(--pm-border-subtle)] flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <Clock className="w-5 h-5 text-amber-700 dark:text-amber-400" />
+              <div>
+                <h2 className="font-display text-base font-bold text-[var(--pm-ink)]">
+                  Slow Movers ({analysis.slowMovers.length})
+                </h2>
+                <p className="text-xs text-[var(--pm-ink-muted)]">
+                  Longest-held in-stock inventory — consider a markdown or placement refresh.
+                </p>
+              </div>
+            </div>
+            <label className="flex items-center gap-2 text-xs text-[var(--pm-ink-muted)]">
+              <span>Aged</span>
+              <select
+                value={slowDays}
+                onChange={(e) => setSlowDays(Number(e.target.value))}
+                className="h-9 px-2.5 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-xs font-semibold text-[var(--pm-ink)]"
+              >
+                <option value={14}>14+ days</option>
+                <option value={30}>30+ days</option>
+                <option value={60}>60+ days</option>
+                <option value={90}>90+ days</option>
+              </select>
+            </label>
+          </div>
+
+          {analysis.slowMovers.length === 0 ? (
+            <div className="p-6 text-sm text-[var(--pm-ink-muted)]">
+              No cards have sat in stock past {slowDays} days.
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--pm-border-subtle)]">
+              {analysis.slowMovers.slice(0, activeTab === 'all' ? 8 : 50).map((item) => (
+                <div
+                  key={item.card.id}
+                  className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-baseline gap-x-2">
+                      <span className="font-mono text-xs font-bold text-[var(--pm-ink-muted)]">
+                        {item.card.id}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onSelectCard(item.card.id)}
+                        className="font-semibold text-sm text-[var(--pm-ink)] hover:text-[var(--pm-accent)] text-left"
+                      >
+                        {item.card.name}
+                      </button>
+                      <span className="font-mono text-xs font-bold text-amber-700 dark:text-amber-400">
+                        {item.daysInStock}d in stock
+                      </span>
+                    </div>
+                    <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
+                      {item.card.set} · {item.card.condition} ·{' '}
+                      {formatPlacement(item.card.placement)} · Added {item.card.date_added}
+                      {item.overpricedBy >= 1 && (
+                        <span className="text-red-700 dark:text-red-400 font-semibold">
+                          {' '}
+                          · Priced {formatCurrency(item.overpricedBy)} over market
+                        </span>
+                      )}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <div className="text-right font-mono text-xs tabular-nums mr-1">
+                      <div className="font-bold text-[var(--pm-ink)]">
+                        Ask {formatCurrency(item.card.asking_price)}
+                      </div>
+                      <div className="text-[var(--pm-ink-subtle)]">Mkt {formatCurrency(item.card.market)}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onPreviewCard(item.card)}
+                      aria-label={`View card ${item.card.name}`}
+                      className="min-h-[36px] min-w-[36px] rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] flex items-center justify-center"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                    </button>
+                    {item.suggestedMarkdown < (item.card.asking_price ?? item.card.market ?? 0) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onRepriceAndQueueLabel(item.card, item.suggestedMarkdown)
+                        }
+                        className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] text-[var(--pm-ink)] text-xs font-semibold whitespace-nowrap transition-colors"
+                      >
+                        Drop to {formatCurrency(item.suggestedMarkdown)} &amp; Queue Label
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* SECTION 4: Fast Movers */}
+      {showSection('fast') && (
+        <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          {/* Sold Velocity Proof */}
+          <div className="pm-card border rounded-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-[var(--pm-border-subtle)] flex items-center gap-2.5">
+              <Flame className="w-5 h-5 text-[var(--pm-accent)]" />
+              <div>
+                <h2 className="font-display text-base font-bold text-[var(--pm-ink)]">
+                  Fastest Sales ({analysis.fastSoldProof.length})
+                </h2>
+                <p className="text-xs text-[var(--pm-ink-muted)]">
+                  Quickest turnover from intake to sold date.
+                </p>
+              </div>
+            </div>
+            {analysis.fastSoldProof.length === 0 ? (
+              <p className="p-5 text-sm text-[var(--pm-ink-muted)]">
+                No sold cards with intake &amp; sold dates yet.
+              </p>
+            ) : (
+              <div className="divide-y divide-[var(--pm-border-subtle)]">
+                {analysis.fastSoldProof.slice(0, activeTab === 'all' ? 6 : 20).map((item) => (
+                  <div
+                    key={item.card.id}
+                    className="px-5 py-3 flex items-center justify-between gap-3 text-sm"
+                  >
+                    <div className="min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => onSelectCard(item.card.id)}
+                        className="font-semibold text-[var(--pm-ink)] hover:text-[var(--pm-accent)] text-left truncate block max-w-full"
+                      >
+                        <span className="font-mono text-xs text-[var(--pm-ink-muted)] mr-2">
+                          {item.card.id}
+                        </span>
+                        {item.card.name}
+                      </button>
+                      <p className="text-xs text-[var(--pm-ink-muted)] truncate">
+                        {item.card.set} · Sold in{' '}
+                        <strong className="font-mono text-emerald-700 dark:text-emerald-400">
+                          {item.daysToSell === 0 ? 'same day' : `${item.daysToSell}d`}
+                        </strong>
+                      </p>
+                    </div>
+                    <div className="text-right font-mono tabular-nums shrink-0">
+                      <div className="text-sm font-bold text-[var(--pm-ink)]">
+                        {formatCurrency(item.card.sold_price)}
+                      </div>
+                      {item.realizedProfit !== null && (
+                        <div
+                          className={`text-[11px] font-semibold ${
+                            item.realizedProfit >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'
+                          }`}
+                        >
+                          {item.realizedProfit >= 0 ? '+' : ''}
+                          {formatCurrency(item.realizedProfit)} net
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* High-Demand Active Stock */}
+          <div className="pm-card border rounded-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-[var(--pm-border-subtle)] flex items-center gap-2.5">
+              <TrendingUp className="w-5 h-5 text-[var(--pm-ink)]" />
+              <div>
+                <h2 className="font-display text-base font-bold text-[var(--pm-ink)]">
+                  Fast-Moving Active Stock ({analysis.fastHotStock.length})
+                </h2>
+                <p className="text-xs text-[var(--pm-ink-muted)]">
+                  In-stock cards matching hot sets, rising markets, or active buyer holds.
+                </p>
+              </div>
+            </div>
+            {analysis.fastHotStock.length === 0 ? (
+              <p className="p-5 text-sm text-[var(--pm-ink-muted)]">
+                No high-velocity stock signals detected yet.
+              </p>
+            ) : (
+              <div className="divide-y divide-[var(--pm-border-subtle)]">
+                {analysis.fastHotStock.slice(0, activeTab === 'all' ? 6 : 20).map((item) => (
+                  <div
+                    key={item.card.id}
+                    className="px-5 py-3 flex items-center justify-between gap-3 text-sm"
+                  >
+                    <div className="min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => onSelectCard(item.card.id)}
+                        className="font-semibold text-[var(--pm-ink)] hover:text-[var(--pm-accent)] text-left truncate block max-w-full"
+                      >
+                        <span className="font-mono text-xs text-[var(--pm-ink-muted)] mr-2">
+                          {item.card.id}
+                        </span>
+                        {item.card.name}
+                      </button>
+                      <p className="text-xs text-[var(--pm-ink-muted)] truncate">
+                        <strong className="text-[var(--pm-accent)]">{item.signalStrength}</strong> ·{' '}
+                        {item.reason}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono text-sm font-bold text-[var(--pm-ink)] tabular-nums">
+                        {formatCurrency(item.card.asking_price ?? item.card.market)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onPreviewCard(item.card)}
+                        aria-label={`View card ${item.card.name}`}
+                        className="min-h-[34px] min-w-[34px] rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] flex items-center justify-center"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* SECTION 5: Suggested for Online Sale (eBay / TCGplayer) */}
+      {showSection('online') && (
+        <section className="pm-card border rounded-2xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-[var(--pm-border-subtle)] flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <Globe className="w-5 h-5 text-blue-700 dark:text-blue-400" />
+              <div>
+                <h2 className="font-display text-base font-bold text-[var(--pm-ink)]">
+                  Suggested for Online Sale — eBay / TCGplayer ({analysis.onlineCandidates.length})
+                </h2>
+                <p className="text-xs text-[var(--pm-ink-muted)]">
+                  High-ticket singles, slabs, foreign prints, and aged stock that typically net more
+                  with national online reach.
+                </p>
+              </div>
+            </div>
+            <label className="flex items-center gap-2 text-xs text-[var(--pm-ink-muted)]">
+              <span>Min ticket</span>
+              <select
+                value={onlineMinMarket}
+                onChange={(e) => setOnlineMinMarket(Number(e.target.value))}
+                className="h-9 px-2.5 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-xs font-semibold text-[var(--pm-ink)]"
+              >
+                <option value={20}>$20+</option>
+                <option value={35}>$35+</option>
+                <option value={50}>$50+</option>
+                <option value={75}>$75+</option>
+              </select>
+            </label>
+          </div>
+
+          {analysis.onlineCandidates.length === 0 ? (
+            <div className="p-6 text-sm text-[var(--pm-ink-muted)]">
+              No active cards meet the current online-channel threshold. Try lowering the minimum
+              ticket filter above.
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--pm-border-subtle)]">
+              {analysis.onlineCandidates.slice(0, activeTab === 'all' ? 8 : 50).map((item) => {
+                const links = buildExternalCardLinks(item.card);
+                return (
+                  <div
+                    key={item.card.id}
+                    className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-baseline gap-x-2">
+                        <span className="font-mono text-xs font-bold text-[var(--pm-ink-muted)]">
+                          {item.card.id}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onSelectCard(item.card.id)}
+                          className="font-semibold text-sm text-[var(--pm-ink)] hover:text-[var(--pm-accent)] text-left"
+                        >
+                          {item.card.name}
+                        </button>
+                        <span className="font-mono text-xs font-semibold text-[var(--pm-ink)]">
+                          {item.card.condition}
+                        </span>
+                      </div>
+                      <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
+                        {item.reasons.join(' · ')}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                      <div className="text-right font-mono text-xs tabular-nums">
+                        <div className="font-bold text-[var(--pm-ink)]">
+                          Est. Online Net {formatCurrency(item.estOnlineNet)}
+                        </div>
+                        <div className="text-[var(--pm-ink-muted)]">
+                          Mkt {formatCurrency(item.card.market)}
+                          {item.estAdvantage > 0 && (
+                            <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                              {' '}
+                              (+{formatCurrency(item.estAdvantage)} vs 80% show)
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => onPreviewCard(item.card)}
+                        aria-label={`View card ${item.card.name}`}
+                        className="min-h-[36px] min-w-[36px] rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] flex items-center justify-center"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                      </button>
+
+                      <a
+                        href={links.ebaySold}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        eBay Comps
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* SECTION 6: Grading Candidates (High Return Revenue) */}
+      {showSection('grading') && (
+        <section className="pm-card border rounded-2xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-[var(--pm-border-subtle)] flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <Award className="w-5 h-5 text-[var(--pm-accent)]" />
+              <div>
+                <h2 className="font-display text-base font-bold text-[var(--pm-ink)]">
+                  Grading Candidates — High Return Potential ({analysis.gradingCandidates.length})
+                </h2>
+                <p className="text-xs text-[var(--pm-ink-muted)]">
+                  Raw NM singles with strong projected upside after grading fees (verify centering &amp;
+                  surface before submitting).
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--pm-ink-muted)]">
+              <label className="flex items-center gap-1.5">
+                <span>Min Raw $</span>
+                <input
+                  type="number"
+                  min={5}
+                  step={5}
+                  value={gradingMinMarket}
+                  onChange={(e) => setGradingMinMarket(Math.max(1, Number(e.target.value) || 25))}
+                  className="w-16 h-9 px-2 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-xs font-semibold text-[var(--pm-ink)]"
+                />
+              </label>
+              <label className="flex items-center gap-1.5">
+                <span>Grading Fee $</span>
+                <input
+                  type="number"
+                  min={5}
+                  step={1}
+                  value={gradingFee}
+                  onChange={(e) => setGradingFee(Math.max(0, Number(e.target.value) || 22))}
+                  className="w-16 h-9 px-2 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-xs font-semibold text-[var(--pm-ink)]"
+                />
+              </label>
+            </div>
+          </div>
+
+          {analysis.gradingCandidates.length === 0 ? (
+            <div className="p-6 text-sm text-[var(--pm-ink-muted)]">
+              No raw NM in-stock cards exceed ${gradingMinMarket} with positive projected grading
+              ROI. Lower the Min Raw threshold to inspect mid-tier submissions.
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--pm-border-subtle)]">
+              {analysis.gradingCandidates.slice(0, activeTab === 'all' ? 8 : 50).map((item) => (
+                <div
+                  key={item.card.id}
+                  className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-baseline gap-x-2">
+                      <span className="font-mono text-xs font-bold text-[var(--pm-ink-muted)]">
+                        {item.card.id}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onSelectCard(item.card.id)}
+                        className="font-semibold text-sm text-[var(--pm-ink)] hover:text-[var(--pm-accent)] text-left"
+                      >
+                        {item.card.name}
+                      </button>
+                      <span className="font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                        +{formatCurrency(item.projectedNet10)} est. net ({item.roiPct10}% ROI on 10)
+                      </span>
+                    </div>
+                    <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
+                      {item.card.set}
+                      {item.card.number ? ` #${item.card.number}` : ''} · {item.rationale}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                    <div className="text-right font-mono text-xs tabular-nums">
+                      <div className="text-[var(--pm-ink-muted)]">
+                        Raw <strong className="text-[var(--pm-ink)]">{formatCurrency(item.rawMarket)}</strong>{' '}
+                        + Fee {formatCurrency(item.gradingCost)}
+                      </div>
+                      <div className="text-[var(--pm-ink)]">
+                        Est. 10: <strong className="text-emerald-700 dark:text-emerald-400">{formatCurrency(item.estGraded10)}</strong>{' '}
+                        · Est. 9: {formatCurrency(item.estGraded9)}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onPreviewCard(item.card)}
+                      aria-label={`View card ${item.card.name}`}
+                      className="min-h-[36px] min-w-[36px] rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] flex items-center justify-center"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}

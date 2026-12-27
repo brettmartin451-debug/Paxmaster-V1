@@ -1,0 +1,736 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Global Safety Net (Default-Deny Catch-All)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Hardened Global Primitives ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAppAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'bresamallama@gmail.com';
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function hasWorkspace(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function isActiveMember(userId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(userId)/members/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(userId)/members/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function isCoOwner(userId) {
+      return isActiveMember(userId)
+        && get(/databases/$(database)/documents/users/$(userId)/members/$(request.auth.uid)).data.role == 'co_owner';
+    }
+
+    function hasWorkspaceAccess(userId) {
+      return isOwner(userId) || isActiveMember(userId);
+    }
+
+    function hasOwnerPrivilege(userId) {
+      return isOwner(userId) || isCoOwner(userId);
+    }
+
+    function optStr(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function optNum(data, field, minVal, maxVal) {
+      return !(field in data) || data[field] == null || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function optBool(data, field) {
+      return !(field in data) || data[field] == null || data[field] is bool;
+    }
+
+    // ---- Validation Blueprints ----
+
+    function isValidCounters(counters) {
+      return counters is map
+        && counters.keys().hasAll(['card_seq', 'bin_seq', 'slab_seq'])
+        && counters.keys().hasOnly(['card_seq', 'bin_seq', 'slab_seq'])
+        && counters.card_seq is number && counters.card_seq >= 0 && counters.card_seq <= 10000000
+        && counters.bin_seq is number && counters.bin_seq >= 0 && counters.bin_seq <= 10000000
+        && counters.slab_seq is number && counters.slab_seq >= 0 && counters.slab_seq <= 10000000;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'email', 'schema', 'counters', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'displayName', 'email', 'schema', 'counters',
+          'themeScheme', 'themeWallpaper', 'lastDailyAuditAt', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.schema is string && data.schema.size() >= 1 && data.schema.size() <= 64
+        && isValidCounters(data.counters)
+        && optStr(data, 'displayName', 120)
+        && optStr(data, 'themeScheme', 32)
+        && optStr(data, 'themeWallpaper', 64)
+        && optStr(data, 'lastDailyAuditAt', 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSharedWorkspaceMeta(data, userId) {
+      return data.keys().hasAll(['ownerId', 'workspaceName', 'schema', 'counters', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'workspaceName', 'schema', 'counters', 'lastDailyAuditAt', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 120
+        && data.schema is string && data.schema.size() >= 1 && data.schema.size() <= 64
+        && isValidCounters(data.counters)
+        && optStr(data, 'lastDailyAuditAt', 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceMember(data, userId, memberUid) {
+      return data.keys().hasAll(['ownerId', 'memberUid', 'role', 'status', 'inviteCode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'memberUid', 'displayName', 'role', 'status', 'inviteCode', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.memberUid is string && data.memberUid == memberUid && isValidId(data.memberUid)
+        && data.role is string && data.role in ['assistant', 'co_owner']
+        && data.status is string && data.status in ['active', 'revoked']
+        && data.inviteCode is string && data.inviteCode.size() >= 6 && data.inviteCode.size() <= 32
+        && data.inviteCode.matches('^[a-zA-Z0-9_\\-]+$')
+        && optStr(data, 'displayName', 120)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceInvite(data, inviteCode) {
+      return data.keys().hasAll(['inviteCode', 'workspaceOwnerId', 'workspaceName', 'role', 'active', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'inviteCode', 'workspaceOwnerId', 'workspaceName', 'role', 'active', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.inviteCode is string && data.inviteCode == inviteCode
+        && data.inviteCode.size() >= 6 && data.inviteCode.size() <= 32
+        && data.inviteCode.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.workspaceOwnerId is string && data.workspaceOwnerId == request.auth.uid && isValidId(data.workspaceOwnerId)
+        && data.createdBy is string && data.createdBy == request.auth.uid && isValidId(data.createdBy)
+        && data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 120
+        && data.role is string && data.role in ['assistant', 'co_owner']
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPriceHistory(data) {
+      return !('price_history' in data)
+        || data.price_history == null
+        || (data.price_history is list
+            && data.price_history.size() <= 200
+            && (data.price_history.size() == 0 || data.price_history[0] is map));
+    }
+
+    function isValidCatalogCard(data, userId, cardId) {
+      return data.keys().hasAll(['ownerId', 'id', 'name', 'set', 'condition', 'status', 'placement', 'market', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'id', 'name', 'set', 'set_code', 'number', 'variant', 'condition',
+          'status', 'placement', 'market', 'asking_price', 'cost_basis', 'market_source',
+          'price_history', 'date_added', 'sold_price', 'sold_date', 'sold_txn', 'sold_note',
+          'label_status', 'label_batch', 'basis_note', 'source_offer', 'source_quote',
+          'notes', 'location_status', 'grader', 'grade', 'cert', 'hold_for', 'hold_until',
+          'hold_note', 'name_jp', 'language', 'market_at_sale', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.id is string && data.id == cardId && isValidId(data.id) && data.id.size() <= 64
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+        && data.set is string && data.set.size() <= 200
+        && data.condition is string && data.condition.size() <= 40
+        && data.status is string && data.status in ['in_stock', 'on_hold', 'sold', 'written_off']
+        && data.placement is string && data.placement.size() <= 64
+        && data.market is number && data.market >= 0 && data.market <= 1000000
+        && optNum(data, 'asking_price', 0, 1000000)
+        && optNum(data, 'cost_basis', 0, 1000000)
+        && optNum(data, 'sold_price', 0, 1000000)
+        && optNum(data, 'market_at_sale', 0, 1000000)
+        && optStr(data, 'set_code', 40)
+        && optStr(data, 'number', 40)
+        && optStr(data, 'variant', 160)
+        && optStr(data, 'market_source', 160)
+        && optStr(data, 'date_added', 40)
+        && optStr(data, 'sold_date', 40)
+        && optStr(data, 'sold_txn', 80)
+        && optStr(data, 'sold_note', 500)
+        && optStr(data, 'label_status', 32)
+        && optStr(data, 'label_batch', 80)
+        && optStr(data, 'basis_note', 500)
+        && optStr(data, 'source_offer', 120)
+        && optStr(data, 'source_quote', 120)
+        && optStr(data, 'notes', 1000)
+        && optStr(data, 'location_status', 64)
+        && optStr(data, 'grader', 32)
+        && optStr(data, 'grade', 32)
+        && optStr(data, 'cert', 80)
+        && optStr(data, 'hold_for', 120)
+        && optStr(data, 'hold_until', 40)
+        && optStr(data, 'hold_note', 500)
+        && optStr(data, 'name_jp', 200)
+        && optStr(data, 'language', 40)
+        && isValidPriceHistory(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBulkBox(data, userId, boxId) {
+      return data.keys().hasAll(['ownerId', 'id', 'description', 'count_est', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'id', 'description', 'count_est', 'cost_basis', 'basis_note',
+          'date_boxed', 'status', 'label_status', 'label_batch', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.id is string && data.id == boxId && isValidId(data.id) && data.id.size() <= 64
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 300
+        && data.count_est is number && data.count_est >= 0 && data.count_est <= 1000000
+        && optNum(data, 'cost_basis', 0, 1000000)
+        && optStr(data, 'basis_note', 500)
+        && optStr(data, 'date_boxed', 40)
+        && optStr(data, 'status', 32)
+        && optStr(data, 'label_status', 32)
+        && optStr(data, 'label_batch', 80)
+        && optStr(data, 'notes', 1000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVerificationCandidates(data) {
+      return !('candidates' in data)
+        || data.candidates == null
+        || (data.candidates is list
+            && data.candidates.size() <= 8
+            && (data.candidates.size() == 0 || data.candidates[0] is map));
+    }
+
+    function isValidWaterfallLog(data) {
+      return !('waterfallLog' in data)
+        || data.waterfallLog == null
+        || (data.waterfallLog is list
+            && data.waterfallLog.size() <= 15
+            && (data.waterfallLog.size() == 0 || data.waterfallLog[0] is string));
+    }
+
+    function isValidCardVerification(data, userId, cardId) {
+      return data.keys().hasAll(['ownerId', 'cardId', 'status', 'source', 'lastCheckedAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'cardId', 'status', 'issueType', 'reason', 'source', 'pairedUrl',
+          'imageUrl', 'fallbackImageUrl', 'matchedTitle', 'matchedSet', 'matchedNumber',
+          'matchedFinish', 'proposedMarket', 'candidates', 'waterfallLog',
+          'lastCheckedAt', 'manualOverride', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.cardId is string && data.cardId == cardId && isValidId(data.cardId) && data.cardId.size() <= 64
+        && data.status is string && data.status in ['verified', 'needs_review', 'manual_approved']
+        && data.source is string && data.source.size() >= 1 && data.source.size() <= 40
+        && data.lastCheckedAt is string && data.lastCheckedAt.size() >= 1 && data.lastCheckedAt.size() <= 40
+        && optStr(data, 'issueType', 32)
+        && optStr(data, 'reason', 600)
+        && optStr(data, 'pairedUrl', 1024)
+        && optStr(data, 'imageUrl', 1024)
+        && optStr(data, 'fallbackImageUrl', 1024)
+        && optStr(data, 'matchedTitle', 240)
+        && optStr(data, 'matchedSet', 240)
+        && optStr(data, 'matchedNumber', 64)
+        && optStr(data, 'matchedFinish', 80)
+        && optNum(data, 'proposedMarket', 0, 1000000)
+        && optBool(data, 'manualOverride')
+        && isValidVerificationCandidates(data)
+        && isValidWaterfallLog(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSetMapping(data, userId) {
+      return data.keys().hasAll(['ownerId', 'setName', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'setName', 'status', 'categoryId', 'groupId',
+          'groupName', 'abbreviation', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.setName is string && data.setName.size() >= 1 && data.setName.size() <= 200
+        && data.status is string && data.status in ['mapped', 'no_feed']
+        && optNum(data, 'categoryId', 0, 10000)
+        && optNum(data, 'groupId', 0, 10000000)
+        && optStr(data, 'groupName', 200)
+        && optStr(data, 'abbreviation', 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomPhoto(data, userId, cardId) {
+      return data.keys().hasAll(['ownerId', 'cardId', 'dataUrl', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'cardId', 'dataUrl', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.cardId is string && data.cardId == cardId && isValidId(data.cardId) && data.cardId.size() <= 64
+        && data.dataUrl is string
+        && data.dataUrl.size() >= 30 && data.dataUrl.size() <= 220000
+        && data.dataUrl.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReleaseNotes(data) {
+      return data.notes is list
+        && data.notes.size() <= 20
+        && (data.notes.size() == 0 || data.notes[0] is string);
+    }
+
+    function isValidAppReleaseConfig(data) {
+      return data.keys().hasAll([
+          'releaseId', 'version', 'title', 'summary', 'notes',
+          'forceLogoutEpoch', 'publishedAt', 'publishedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'releaseId', 'version', 'title', 'summary', 'notes',
+          'forceLogoutEpoch', 'forceLogoutMessage', 'publishedAt', 'publishedBy',
+          'createdAt', 'updatedAt'
+        ])
+        && data.releaseId is string && isValidId(data.releaseId) && data.releaseId.size() <= 64
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 32
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.summary is string && data.summary.size() <= 300
+        && isValidReleaseNotes(data)
+        && data.forceLogoutEpoch is number
+        && data.forceLogoutEpoch >= 0 && data.forceLogoutEpoch <= 100000000000000
+        && optStr(data, 'forceLogoutMessage', 240)
+        && data.publishedAt is string && data.publishedAt.size() >= 1 && data.publishedAt.size() <= 40
+        && data.publishedBy is string && data.publishedBy == request.auth.uid && isValidId(data.publishedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAppReleaseEntry(data, releaseId) {
+      return data.keys().hasAll([
+          'releaseId', 'version', 'title', 'summary', 'notes',
+          'forcedLogout', 'isPublic', 'publishedAt', 'publishedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'releaseId', 'version', 'title', 'summary', 'notes',
+          'forcedLogout', 'isPublic', 'publishedAt', 'publishedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.releaseId is string && data.releaseId == releaseId
+        && isValidId(data.releaseId) && data.releaseId.size() <= 64
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 32
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.summary is string && data.summary.size() <= 300
+        && isValidReleaseNotes(data)
+        && data.forcedLogout is bool
+        && data.isPublic is bool && data.isPublic == true
+        && data.publishedAt is string && data.publishedAt.size() >= 1 && data.publishedAt.size() <= 40
+        && data.publishedBy is string && data.publishedBy == request.auth.uid && isValidId(data.publishedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ---- Collection Rules ----
+
+    match /appConfig/{configId} {
+      // Signed-in clients listen to the singleton release doc for What's New & force-logout epochs.
+      allow get: if isSignedIn() && configId == 'release';
+      allow list: if false;
+      allow create: if isAppAdmin()
+        && configId == 'release'
+        && isValidAppReleaseConfig(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAppAdmin()
+        && configId == 'release'
+        && isValidAppReleaseConfig(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'releaseId', 'version', 'title', 'summary', 'notes',
+          'forceLogoutEpoch', 'forceLogoutMessage', 'publishedAt', 'publishedBy', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /appReleases/{releaseId} {
+      // Signed-in users can read published changelog history entries (explicit resource.data filter).
+      allow get: if isSignedIn() && isValidId(releaseId);
+      allow list: if isSignedIn() && resource.data.isPublic == true;
+      allow create: if isAppAdmin()
+        && isValidId(releaseId)
+        && isValidAppReleaseEntry(incoming(), releaseId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAppAdmin()
+        && isValidId(releaseId)
+        && isValidAppReleaseEntry(incoming(), releaseId)
+        && incoming().releaseId == existing().releaseId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'version', 'title', 'summary', 'notes', 'forcedLogout',
+          'publishedAt', 'publishedBy', 'updatedAt'
+        ]);
+      allow delete: if isAppAdmin() && isValidId(releaseId);
+    }
+
+    match /workspaceInvites/{inviteCode} {
+      // Anyone signed in who knows the exact high-entropy invite code can fetch it to join.
+      allow get: if isSignedIn() && isValidId(inviteCode);
+      // Only the workspace owner can list their own invite codes (enforced on resource.data).
+      allow list: if isVerifiedUser() && resource.data.workspaceOwnerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(inviteCode)
+        && isValidWorkspaceInvite(incoming(), inviteCode)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && hasWorkspace(request.auth.uid);
+      allow update: if isVerifiedUser()
+        && isValidId(inviteCode)
+        && isValidWorkspaceInvite(incoming(), inviteCode)
+        && existing().workspaceOwnerId == request.auth.uid
+        && incoming().workspaceOwnerId == existing().workspaceOwnerId
+        && incoming().inviteCode == existing().inviteCode
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'workspaceName', 'role', 'updatedAt']);
+      allow delete: if isVerifiedUser()
+        && isValidId(inviteCode)
+        && existing().workspaceOwnerId == request.auth.uid;
+    }
+
+    match /users/{userId} {
+      // Strictly owner-only because this document contains email PII.
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update workspace counters / schema / audit timestamp
+          incoming().diff(existing()).affectedKeys().hasOnly(['counters', 'schema', 'lastDailyAuditAt', 'displayName', 'email', 'updatedAt'])
+          // Action: Update theme & wallpaper preferences
+          || incoming().diff(existing()).affectedKeys().hasOnly(['themeScheme', 'themeWallpaper', 'updatedAt'])
+        );
+      allow delete: if false;
+
+      match /meta/{metaId} {
+        allow get: if isValidId(userId) && metaId == 'workspace' && hasWorkspaceAccess(userId);
+        allow list: if false;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && metaId == 'workspace'
+          && isValidSharedWorkspaceMeta(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isOwner(userId)
+          && hasWorkspace(userId);
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && metaId == 'workspace'
+          && isValidSharedWorkspaceMeta(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Tier 1: Owner / Co-Owner can update workspace name, counters, schema, and audit timestamp
+            (hasOwnerPrivilege(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['workspaceName', 'counters', 'schema', 'lastDailyAuditAt', 'updatedAt']))
+            // Tier 2: Assistant can only increment sequence counters and audit timestamp
+            || (isActiveMember(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['counters', 'lastDailyAuditAt', 'updatedAt']))
+          )
+          && hasWorkspace(userId);
+        allow delete: if false;
+      }
+
+      match /members/{memberUid} {
+        allow get: if isValidId(userId)
+          && isValidId(memberUid)
+          && (isOwner(userId) || (isSignedIn() && request.auth.uid == memberUid));
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(memberUid)
+          && isValidWorkspaceMember(incoming(), userId, memberUid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Owner directly registers a member
+            isOwner(userId)
+            // Action: User joins via a verified, active owner invite code (role locked to invite)
+            || (
+              request.auth.uid == memberUid
+              && request.auth.uid != userId
+              && incoming().status == 'active'
+              && exists(/databases/$(database)/documents/workspaceInvites/$(incoming().inviteCode))
+              && get(/databases/$(database)/documents/workspaceInvites/$(incoming().inviteCode)).data.active == true
+              && get(/databases/$(database)/documents/workspaceInvites/$(incoming().inviteCode)).data.workspaceOwnerId == userId
+              && get(/databases/$(database)/documents/workspaceInvites/$(incoming().inviteCode)).data.role == incoming().role
+            )
+          )
+          && hasWorkspace(userId);
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(memberUid)
+          && isValidWorkspaceMember(incoming(), userId, memberUid)
+          && incoming().ownerId == existing().ownerId
+          && incoming().memberUid == existing().memberUid
+          && incoming().inviteCode == existing().inviteCode
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isOwner(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'displayName', 'updatedAt'])
+          && hasWorkspace(userId);
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(memberUid)
+          && (isOwner(userId) || request.auth.uid == memberUid)
+          && hasWorkspace(userId);
+      }
+
+      match /cards/{cardId} {
+        allow get: if isValidId(userId) && isValidId(cardId) && hasWorkspaceAccess(userId);
+        allow list: if hasWorkspaceAccess(userId) && resource.data.ownerId == userId;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(cardId)
+          && isValidCatalogCard(incoming(), userId, cardId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasWorkspaceAccess(userId)
+          && (
+            hasOwnerPrivilege(userId)
+            || (!('cost_basis' in incoming()) || incoming().cost_basis == null)
+          )
+          && hasWorkspace(userId);
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(cardId)
+          && isValidCatalogCard(incoming(), userId, cardId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Tier 1: Owner / Co-Owner full edit (including cost_basis & basis_note)
+            (hasOwnerPrivilege(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'set', 'set_code', 'number', 'variant', 'condition',
+              'status', 'placement', 'market', 'asking_price', 'cost_basis',
+              'market_source', 'price_history', 'date_added', 'sold_price',
+              'sold_date', 'sold_txn', 'sold_note', 'label_status', 'label_batch',
+              'basis_note', 'source_offer', 'source_quote', 'notes',
+              'location_status', 'grader', 'grade', 'cert', 'hold_for',
+              'hold_until', 'hold_note', 'name_jp', 'language', 'market_at_sale',
+              'updatedAt'
+            ]))
+            // Tier 2 (Assistant): Market price & waterfall refresh
+            || (isActiveMember(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'market', 'market_source', 'price_history', 'asking_price',
+              'label_status', 'label_batch', 'updatedAt'
+            ]))
+            // Tier 2 (Assistant): Sale / Hold / Status transition
+            || (isActiveMember(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'sold_price', 'sold_date', 'sold_txn', 'sold_note',
+              'market_at_sale', 'label_status', 'label_batch',
+              'hold_for', 'hold_until', 'hold_note', 'updatedAt'
+            ]))
+            // Tier 2 (Assistant): Operational cataloging (cannot alter cost_basis or basis_note)
+            || (isActiveMember(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'set', 'set_code', 'number', 'variant', 'condition',
+              'placement', 'asking_price', 'label_status', 'label_batch',
+              'notes', 'location_status', 'grader', 'grade', 'cert',
+              'name_jp', 'language', 'updatedAt'
+            ]))
+          )
+          && hasWorkspace(userId);
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(cardId)
+          && hasOwnerPrivilege(userId)
+          && hasWorkspace(userId);
+      }
+
+      match /bulkBoxes/{boxId} {
+        allow get: if isValidId(userId) && isValidId(boxId) && hasWorkspaceAccess(userId);
+        allow list: if hasWorkspaceAccess(userId) && resource.data.ownerId == userId;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(boxId)
+          && isValidBulkBox(incoming(), userId, boxId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasWorkspaceAccess(userId)
+          && hasWorkspace(userId);
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(boxId)
+          && isValidBulkBox(incoming(), userId, boxId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Tier 1: Owner / Co-Owner full bulk box update
+            (hasOwnerPrivilege(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'description', 'count_est', 'cost_basis', 'basis_note',
+              'date_boxed', 'status', 'label_status', 'label_batch', 'notes', 'updatedAt'
+            ]))
+            // Tier 2: Assistant operational update (cannot alter cost_basis / basis_note)
+            || (isActiveMember(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'description', 'count_est', 'date_boxed', 'status',
+              'label_status', 'label_batch', 'notes', 'updatedAt'
+            ]))
+          )
+          && hasWorkspace(userId);
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(boxId)
+          && hasOwnerPrivilege(userId)
+          && hasWorkspace(userId);
+      }
+
+      match /verifications/{cardId} {
+        allow get: if isValidId(userId) && isValidId(cardId) && hasWorkspaceAccess(userId);
+        allow list: if hasWorkspaceAccess(userId) && resource.data.ownerId == userId;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(cardId)
+          && isValidCardVerification(incoming(), userId, cardId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasWorkspaceAccess(userId)
+          && hasWorkspace(userId);
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(cardId)
+          && isValidCardVerification(incoming(), userId, cardId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().cardId == existing().cardId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && hasWorkspaceAccess(userId)
+          && (
+            // Action: Update verification match / Workbench approval
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'issueType', 'reason', 'source', 'pairedUrl',
+              'imageUrl', 'fallbackImageUrl', 'matchedTitle', 'matchedSet',
+              'matchedNumber', 'matchedFinish', 'proposedMarket', 'candidates',
+              'waterfallLog', 'lastCheckedAt', 'manualOverride', 'updatedAt'
+            ])
+          )
+          && hasWorkspace(userId);
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(cardId)
+          && hasOwnerPrivilege(userId)
+          && hasWorkspace(userId);
+      }
+
+      match /setMappings/{mappingId} {
+        allow get: if isValidId(userId) && isValidId(mappingId) && hasWorkspaceAccess(userId);
+        allow list: if hasWorkspaceAccess(userId) && resource.data.ownerId == userId;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(mappingId)
+          && isValidSetMapping(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasWorkspaceAccess(userId)
+          && hasWorkspace(userId);
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(mappingId)
+          && isValidSetMapping(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && hasWorkspaceAccess(userId)
+          && (
+            // Action: Update TCG set mapping
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'setName', 'status', 'categoryId', 'groupId',
+              'groupName', 'abbreviation', 'updatedAt'
+            ])
+          )
+          && hasWorkspace(userId);
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(mappingId)
+          && hasOwnerPrivilege(userId)
+          && hasWorkspace(userId);
+      }
+
+      match /customPhotos/{cardId} {
+        allow get: if isValidId(userId) && isValidId(cardId) && hasWorkspaceAccess(userId);
+        allow list: if hasWorkspaceAccess(userId) && resource.data.ownerId == userId;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(cardId)
+          && isValidCustomPhoto(incoming(), userId, cardId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasWorkspaceAccess(userId)
+          && hasWorkspace(userId);
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(cardId)
+          && isValidCustomPhoto(incoming(), userId, cardId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().cardId == existing().cardId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && hasWorkspaceAccess(userId)
+          && (
+            // Action: Replace uploaded card photo
+            incoming().diff(existing()).affectedKeys().hasOnly(['dataUrl', 'updatedAt'])
+          )
+          && hasWorkspace(userId);
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(cardId)
+          && hasOwnerPrivilege(userId)
+          && hasWorkspace(userId);
+      }
+    }
+  }
+}

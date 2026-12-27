@@ -1,0 +1,6 @@
+{
+  "name": "CardPax Inventory",
+  "description": "Trading card inventory catalog, show-table Sell mode, intake, and reporting built for CardPax JSON exports.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
