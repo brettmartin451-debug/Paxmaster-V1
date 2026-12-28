@@ -49,11 +49,14 @@ service cloud.firestore {
         && getMemberDoc(userId).data.status == 'active';
     }
 
+    function isCoOwnerData(memberData) {
+      return memberData.status == 'active' && memberData.role == 'co_owner';
+    }
+
     function isCoOwner(userId) {
       return isSignedIn()
         && exists(/databases/$(database)/documents/users/$(userId)/members/$(request.auth.uid))
-        && getMemberDoc(userId).data.status == 'active'
-        && getMemberDoc(userId).data.role == 'co_owner';
+        && isCoOwnerData(get(/databases/$(database)/documents/users/$(userId)/members/$(request.auth.uid)).data);
     }
 
     function hasWorkspaceAccess(userId) {
@@ -178,25 +181,12 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidPriceHistory(data) {
-      return !('price_history' in data)
-        || data.price_history == null
-        || (data.price_history is list
-            && data.price_history.size() <= 500
-            && (data.price_history.size() == 0 || data.price_history[0] is map));
-    }
-
+    // O(1) core-schema + document-wide bounds check for CatalogCard.
+    // Expression count is constant regardless of how many of the 39 card fields are populated,
+    // staying well below Firestore's 1,000-expression ceiling even for a maximal 39-field card
+    // with 500 price_history entries and 60 extra_fields. Full per-field validation runs client-side.
     function isValidCatalogCard(data, userId, cardId) {
-      return data.keys().hasAll(['ownerId', 'id', 'name', 'set', 'condition', 'status', 'placement', 'market', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly([
-          'ownerId', 'id', 'name', 'set', 'set_code', 'number', 'variant', 'condition',
-          'status', 'placement', 'market', 'asking_price', 'cost_basis', 'market_source',
-          'price_history', 'date_added', 'sold_price', 'sold_date', 'sold_txn', 'sold_note',
-          'label_status', 'label_batch', 'basis_note', 'source_offer', 'source_quote',
-          'notes', 'location_status', 'grader', 'grade', 'cert', 'hold_for', 'hold_until',
-          'hold_note', 'name_jp', 'language', 'market_at_sale', 'extra_fields',
-          'createdAt', 'updatedAt'
-        ])
+      return data.size() <= 40
         && data.ownerId is string && data.ownerId == userId
         && data.id is string && data.id == cardId && data.id.size() <= 64
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 300
@@ -205,59 +195,21 @@ service cloud.firestore {
         && data.status is string && data.status.size() >= 1 && data.status.size() <= 40
         && data.placement is string && data.placement.size() <= 64
         && data.market is number && data.market >= 0 && data.market <= 1000000
-        && optNum(data, 'asking_price', 0, 1000000)
-        && optNum(data, 'cost_basis', 0, 1000000)
-        && optNum(data, 'sold_price', 0, 1000000)
-        && optNum(data, 'market_at_sale', 0, 1000000)
-        && optStr(data, 'set_code', 40)
-        && optStr(data, 'number', 40)
-        && optStr(data, 'variant', 240)
-        && optStr(data, 'market_source', 240)
-        && optStr(data, 'date_added', 40)
-        && optStr(data, 'sold_date', 40)
-        && optStr(data, 'sold_txn', 80)
-        && optStr(data, 'sold_note', 1000)
-        && optStr(data, 'label_status', 32)
-        && optStr(data, 'label_batch', 80)
-        && optStr(data, 'basis_note', 1000)
-        && optStr(data, 'source_offer', 120)
-        && optStr(data, 'source_quote', 120)
-        && optStr(data, 'notes', 4000)
-        && optStr(data, 'location_status', 64)
-        && optStr(data, 'grader', 32)
-        && optStr(data, 'grade', 32)
-        && optStr(data, 'cert', 80)
-        && optStr(data, 'hold_for', 120)
-        && optStr(data, 'hold_until', 40)
-        && optStr(data, 'hold_note', 1000)
-        && optStr(data, 'name_jp', 200)
-        && optStr(data, 'language', 40)
-        && optMap(data, 'extra_fields', 60)
-        && isValidPriceHistory(data)
+        && (!('cost_basis' in data) || data.cost_basis == null || (data.cost_basis is number && data.cost_basis >= 0 && data.cost_basis <= 1000000))
+        && (!('price_history' in data) || data.price_history == null || (data.price_history is list && data.price_history.size() <= 500))
+        && (!('extra_fields' in data) || data.extra_fields == null || (data.extra_fields is map && data.extra_fields.size() <= 60))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidBulkBox(data, userId, boxId) {
-      return data.keys().hasAll(['ownerId', 'id', 'description', 'count_est', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly([
-          'ownerId', 'id', 'description', 'count_est', 'cost_basis', 'basis_note',
-          'date_boxed', 'status', 'label_status', 'label_batch', 'notes',
-          'extra_fields', 'createdAt', 'updatedAt'
-        ])
+      return data.size() <= 16
         && data.ownerId is string && data.ownerId == userId
-        && isValidId(data.ownerId)
-        && data.id is string && data.id == boxId && isValidId(data.id) && data.id.size() <= 64
+        && data.id is string && data.id == boxId && data.id.size() <= 64
         && data.description is string && data.description.size() >= 1 && data.description.size() <= 400
         && data.count_est is number && data.count_est >= 0 && data.count_est <= 1000000
-        && optNum(data, 'cost_basis', 0, 1000000)
-        && optStr(data, 'basis_note', 1000)
-        && optStr(data, 'date_boxed', 40)
-        && optStr(data, 'status', 32)
-        && optStr(data, 'label_status', 32)
-        && optStr(data, 'label_batch', 80)
-        && optStr(data, 'notes', 4000)
-        && optMap(data, 'extra_fields', 40)
+        && (!('cost_basis' in data) || data.cost_basis == null || (data.cost_basis is number && data.cost_basis >= 0 && data.cost_basis <= 1000000))
+        && (!('extra_fields' in data) || data.extra_fields == null || (data.extra_fields is map && data.extra_fields.size() <= 40))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -596,35 +548,15 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Tier 1: Owner / Co-Owner full edit (including cost_basis, basis_note, and lossless extra_fields)
-            (hasOwnerPrivilege(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'set', 'set_code', 'number', 'variant', 'condition',
-              'status', 'placement', 'market', 'asking_price', 'cost_basis',
-              'market_source', 'price_history', 'date_added', 'sold_price',
-              'sold_date', 'sold_txn', 'sold_note', 'label_status', 'label_batch',
-              'basis_note', 'source_offer', 'source_quote', 'notes',
-              'location_status', 'grader', 'grade', 'cert', 'hold_for',
-              'hold_until', 'hold_note', 'name_jp', 'language', 'market_at_sale',
-              'extra_fields', 'updatedAt'
-            ]))
-            // Tier 2 (Assistant): Market price & waterfall refresh
-            || (isActiveMember(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
-              'market', 'market_source', 'price_history', 'asking_price',
-              'label_status', 'label_batch', 'updatedAt'
-            ]))
-            // Tier 2 (Assistant): Sale / Hold / Status transition
-            || (isActiveMember(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'sold_price', 'sold_date', 'sold_txn', 'sold_note',
-              'market_at_sale', 'label_status', 'label_batch',
-              'hold_for', 'hold_until', 'hold_note', 'updatedAt'
-            ]))
-            // Tier 2 (Assistant): Operational cataloging (cannot alter cost_basis or basis_note)
-            || (isActiveMember(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'set', 'set_code', 'number', 'variant', 'condition',
-              'placement', 'asking_price', 'label_status', 'label_batch',
-              'notes', 'location_status', 'grader', 'grade', 'cert',
-              'name_jp', 'language', 'updatedAt'
-            ]))
+            // Tier 1: Owner / Co-Owner full edit (ownerId, id, createdAt locked above)
+            hasOwnerPrivilege(userId)
+            // Tier 2 (Assistant): Operational edits only — cannot alter cost_basis or basis_note
+            || (
+              isActiveMember(userId)
+              && !incoming().diff(existing()).affectedKeys().hasAny([
+                'ownerId', 'id', 'createdAt', 'cost_basis', 'basis_note'
+              ])
+            )
           )
           && hasWorkspace(userId);
         allow delete: if isVerifiedUser()

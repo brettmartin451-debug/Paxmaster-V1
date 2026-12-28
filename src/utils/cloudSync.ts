@@ -773,9 +773,42 @@ const TRANSIENT_FIRESTORE_CODES = new Set([
   'internal',
 ]);
 
-function inspectItemForRuleViolations(item: BatchWriteItem): string | null {
-  if (item.kind === 'delete' || !item.data) return null;
-  const data = item.data;
+const CARD_OPT_STRING_MAX_LEN: Record<string, number> = {
+  set_code: 40,
+  number: 40,
+  variant: 240,
+  market_source: 240,
+  date_added: 40,
+  sold_date: 40,
+  sold_txn: 80,
+  sold_note: 1000,
+  label_status: 32,
+  label_batch: 80,
+  basis_note: 1000,
+  source_offer: 120,
+  source_quote: 120,
+  notes: 4000,
+  location_status: 64,
+  grader: 32,
+  grade: 32,
+  cert: 80,
+  hold_for: 120,
+  hold_until: 40,
+  hold_note: 1000,
+  name_jp: 200,
+  language: 40,
+};
+
+const CARD_OPT_NUM_KEYS = ['asking_price', 'cost_basis', 'sold_price', 'market_at_sale'] as const;
+
+export function inspectCardPayloadFields(
+  data: Record<string, unknown>,
+  kind: 'set' | 'update'
+): string | null {
+  const keys = Object.keys(data);
+  if (keys.length > 40) {
+    return `Card payload has ${keys.length} fields (max 40)`;
+  }
   for (const [k, v] of Object.entries(data)) {
     if (v === undefined) {
       return `Field "${k}" is undefined (Firestore rejects undefined values)`;
@@ -784,37 +817,81 @@ function inspectItemForRuleViolations(item: BatchWriteItem): string | null {
       return `Field "${k}" is non-finite (${String(v)})`;
     }
   }
-  if (typeof data.id === 'string' && !isValidFirestoreDocId(data.id, 64)) {
+  if (kind === 'set') {
+    if (typeof data.ownerId !== 'string' || !isValidFirestoreDocId(data.ownerId, 128)) {
+      return `Invalid or missing "ownerId"`;
+    }
+    if (typeof data.id !== 'string' || !isValidFirestoreDocId(data.id, 64)) {
+      return `Invalid document ID "${String(data.id ?? '')}" (must match ^[a-zA-Z0-9_-]{1,64}$)`;
+    }
+  } else if (typeof data.id === 'string' && !isValidFirestoreDocId(data.id, 64)) {
     return `Invalid document ID "${data.id}" (must match ^[a-zA-Z0-9_-]{1,64}$)`;
   }
-  if (typeof data.name === 'string' && (data.name.length < 1 || data.name.length > 300)) {
-    return `Field "name" length ${data.name.length} outside [1..300]`;
+
+  if (typeof data.name !== 'string' || data.name.length < 1 || data.name.length > 300) {
+    return `Field "name" must be a string of length 1..300`;
   }
-  if (typeof data.set === 'string' && data.set.length > 300) {
-    return `Field "set" length ${data.set.length} exceeds 300`;
+  if (typeof data.set !== 'string' || data.set.length > 300) {
+    return `Field "set" must be a string of length <= 300`;
   }
-  if (typeof data.condition === 'string' && data.condition.length > 40) {
-    return `Field "condition" length ${data.condition.length} exceeds 40`;
+  if (typeof data.condition !== 'string' || data.condition.length > 40) {
+    return `Field "condition" must be a string of length <= 40`;
   }
-  if (typeof data.status === 'string' && (data.status.length < 1 || data.status.length > 40)) {
-    return `Field "status" length ${data.status.length} outside [1..40]`;
+  if (typeof data.status !== 'string' || data.status.length < 1 || data.status.length > 40) {
+    return `Field "status" must be a string of length 1..40`;
   }
-  if (typeof data.placement === 'string' && data.placement.length > 64) {
-    return `Field "placement" length ${data.placement.length} exceeds 64`;
+  if (typeof data.placement !== 'string' || data.placement.length > 64) {
+    return `Field "placement" must be a string of length <= 64`;
   }
-  if (typeof data.market === 'number' && (data.market < 0 || data.market > 1000000)) {
-    return `Field "market" value ${data.market} outside [0..1000000]`;
+  if (typeof data.market !== 'number' || data.market < 0 || data.market > 1000000) {
+    return `Field "market" value ${String(data.market)} outside [0..1000000]`;
   }
-  if (Array.isArray(data.price_history) && data.price_history.length > 500) {
-    return `Field "price_history" has ${data.price_history.length} entries (max 500)`;
+  for (const numKey of CARD_OPT_NUM_KEYS) {
+    if (numKey in data && data[numKey] !== null) {
+      const val = data[numKey];
+      if (typeof val !== 'number' || !Number.isFinite(val) || val < 0 || val > 1000000) {
+        return `Field "${numKey}" value ${String(val)} outside [0..1000000]`;
+      }
+    }
   }
-  if (isPlainObject(data.extra_fields) && Object.keys(data.extra_fields).length > 60) {
-    return `Field "extra_fields" has ${Object.keys(data.extra_fields).length} keys (max 60)`;
+  for (const [strKey, maxLen] of Object.entries(CARD_OPT_STRING_MAX_LEN)) {
+    if (strKey in data && data[strKey] !== null) {
+      const val = data[strKey];
+      if (typeof val !== 'string' || val.length > maxLen) {
+        return `Field "${strKey}" must be a string of length <= ${maxLen}`;
+      }
+    }
   }
-  if (item.kind === 'set' && typeof data.name === 'string') {
-    const unknownKeys = Object.keys(data).filter((k) => !KNOWN_CARD_CLOUD_KEYS.has(k));
-    if (unknownKeys.length > 0) {
-      return `Unexpected key(s) in card payload: ${unknownKeys.join(', ')}`;
+  if ('price_history' in data && data.price_history !== null) {
+    if (!Array.isArray(data.price_history) || data.price_history.length > 500) {
+      return `Field "price_history" must be an array of <= 500 entries`;
+    }
+  }
+  if ('extra_fields' in data && data.extra_fields !== null) {
+    if (!isPlainObject(data.extra_fields) || Object.keys(data.extra_fields).length > 60) {
+      return `Field "extra_fields" must be a plain object with <= 60 keys`;
+    }
+  }
+  const unknownKeys = keys.filter((k) => !KNOWN_CARD_CLOUD_KEYS.has(k));
+  if (unknownKeys.length > 0) {
+    return `Unexpected key(s) in card payload: ${unknownKeys.join(', ')}`;
+  }
+  return null;
+}
+
+function inspectItemForRuleViolations(item: BatchWriteItem): string | null {
+  if (item.kind === 'delete' || !item.data) return null;
+  const data = item.data;
+  // Detect card payloads by presence of core card fields
+  if (typeof data.name === 'string' && 'market' in data) {
+    return inspectCardPayloadFields(data, item.kind);
+  }
+  for (const [k, v] of Object.entries(data)) {
+    if (v === undefined) {
+      return `Field "${k}" is undefined (Firestore rejects undefined values)`;
+    }
+    if (typeof v === 'number' && !Number.isFinite(v)) {
+      return `Field "${k}" is non-finite (${String(v)})`;
     }
   }
   return null;
@@ -2426,6 +2503,30 @@ export async function replaceCloudCatalog(
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         },
+      });
+    }
+  }
+
+  // Pre-write client-side schema audit: validate every card payload BEFORE issuing any Firestore write
+  // so field-level issues surface cleanly with exact doc ID and reason instead of opaque rule errors.
+  for (let idx = 0; idx < cardWriteItems.length; idx += 1) {
+    const item = cardWriteItems[idx];
+    const violation = inspectItemForRuleViolations(item);
+    if (violation) {
+      throw new CloudBatchSyncError({
+        code: 'client-validation-failed',
+        firestoreMessage: violation,
+        phase: 'write_cards',
+        path: `users/${workspaceOwnerId}/cards/${item.docId || item.ref.id}`,
+        targetWorkspaceOwnerId: workspaceOwnerId,
+        chunkIndex: idx,
+        totalChunks: cardWriteItems.length,
+        chunkDocIds: [item.docId || item.ref.id],
+        failedDocId: item.docId || item.ref.id,
+        failedDocDetails: `Pre-write client schema check failed before any Firestore write: ${violation}`,
+        actuallyWrittenCards: 0,
+        actuallyWrittenBoxes: 0,
+        abortedBeforeDeletes: true,
       });
     }
   }
