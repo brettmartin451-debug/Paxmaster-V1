@@ -2,8 +2,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { User } from 'firebase/auth';
 import {
+  Check,
   Cloud,
   CloudOff,
+  Copy,
   Loader2,
   LogIn,
   LogOut,
@@ -12,7 +14,11 @@ import {
   Trash2,
   Users,
 } from 'lucide-react';
-import type { SharedWorkspaceConnection, UserAccessRole } from '../utils/workspaceAccess';
+import {
+  formatShortWorkspaceId,
+  type SharedWorkspaceConnection,
+  type UserAccessRole,
+} from '../utils/workspaceAccess';
 
 interface CloudAccountMenuProps {
   user: User | null;
@@ -21,6 +27,8 @@ interface CloudAccountMenuProps {
   syncError: string | null;
   activeRole: UserAccessRole;
   workspaceName: string;
+  workspaceOwnerId: string | null;
+  workspaceOwnerLabel: string | null;
   sharedConnection: SharedWorkspaceConnection | null;
   canPushCatalog: boolean;
   canWipeOwnDatabase?: boolean;
@@ -41,6 +49,8 @@ export default function CloudAccountMenu({
   syncError,
   activeRole,
   workspaceName,
+  workspaceOwnerId,
+  workspaceOwnerLabel,
   sharedConnection,
   canPushCatalog,
   canWipeOwnDatabase = false,
@@ -54,13 +64,14 @@ export default function CloudAccountMenu({
   onLeaveSharedWorkspace,
 }: CloudAccountMenuProps) {
   const [open, setOpen] = useState(false);
+  const [copiedWorkspaceId, setCopiedWorkspaceId] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const [panelPos, setPanelPos] = useState<{ top: number; left: number; width: number }>({
     top: 72,
     left: 12,
-    width: 300,
+    width: 316,
   });
 
   useLayoutEffect(() => {
@@ -68,7 +79,7 @@ export default function CloudAccountMenu({
     const updatePosition = () => {
       const vw = window.innerWidth;
       const gutter = 12;
-      const width = Math.min(300, vw - gutter * 2);
+      const width = Math.min(316, vw - gutter * 2);
       const btn = buttonRef.current;
       if (!btn) {
         setPanelPos({ top: 72, left: Math.max(gutter, (vw - width) / 2), width });
@@ -152,6 +163,22 @@ export default function CloudAccountMenu({
         ? 'Co-Owner'
         : 'Assistant';
 
+  const shortWorkspaceId = formatShortWorkspaceId(workspaceOwnerId);
+  const displayOwner =
+    workspaceOwnerLabel ||
+    (sharedConnection ? shortWorkspaceId : user.email || user.displayName || shortWorkspaceId);
+
+  const handleCopyWorkspaceId = async () => {
+    if (!workspaceOwnerId) return;
+    try {
+      await navigator.clipboard.writeText(workspaceOwnerId);
+      setCopiedWorkspaceId(true);
+      window.setTimeout(() => setCopiedWorkspaceId(false), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
   return (
     <div ref={menuRef} className="relative">
       <button
@@ -161,10 +188,8 @@ export default function CloudAccountMenu({
         aria-label="Cloud account and live sync options"
         title={
           sharedConnection
-            ? `Live synced to ${sharedConnection.workspaceName} (${roleLabel})`
-            : user.email
-              ? `Signed in as ${user.email} (${roleLabel})`
-              : 'Cloud Sync Active'
+            ? `Live synced to ${sharedConnection.workspaceName} (${roleLabel}) · Owner: ${displayOwner} · ${shortWorkspaceId}`
+            : `Signed in as ${user.email || 'Google user'} (${roleLabel}) · ${shortWorkspaceId}`
         }
         className="min-h-[40px] px-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] flex items-center gap-1.5 transition-colors"
       >
@@ -221,15 +246,55 @@ export default function CloudAccountMenu({
               </div>
             </div>
 
-            <div className="py-3 text-xs text-[var(--pm-ink-muted)] space-y-1.5 border-b border-[var(--pm-border)]">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-[var(--pm-ink)] truncate">
-                  {sharedConnection ? sharedConnection.workspaceName : workspaceName}
-                </span>
-                <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--pm-accent)] shrink-0">
-                  {roleLabel}
-                </span>
+            <div className="py-3 text-xs text-[var(--pm-ink-muted)] space-y-2 border-b border-[var(--pm-border)]">
+              {/* Active Workspace Identity */}
+              <div className="rounded-xl bg-[var(--pm-surface-muted)]/60 border border-[var(--pm-border)] p-2.5 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-[var(--pm-ink)] truncate">
+                    {sharedConnection ? sharedConnection.workspaceName : workspaceName}
+                  </span>
+                  <span className="text-[10.5px] font-bold uppercase tracking-wider text-[var(--pm-accent)] shrink-0">
+                    {roleLabel}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[var(--pm-ink-muted)] truncate">
+                  Owner:{' '}
+                  <span className="font-medium text-[var(--pm-ink)]">{displayOwner}</span>
+                </p>
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <span
+                    title={workspaceOwnerId || 'Local workspace'}
+                    className="font-mono text-[11px] text-[var(--pm-ink)]"
+                  >
+                    ID: {shortWorkspaceId}
+                  </span>
+                  {workspaceOwnerId && (
+                    <button
+                      type="button"
+                      onClick={handleCopyWorkspaceId}
+                      className="text-[10.5px] font-semibold text-[var(--pm-accent)] hover:underline flex items-center gap-1 shrink-0"
+                    >
+                      {copiedWorkspaceId ? (
+                        <>
+                          <Check className="w-3 h-3" />
+                          Copied UID
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          Copy Full ID
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+                <p className="text-[10.5px] text-[var(--pm-ink-muted)]">
+                  {sharedConnection
+                    ? `Joined Shared Workspace · Sticky across devices (${sharedConnection.inviteCode})`
+                    : 'Your Own Personal Workspace'}
+                </p>
               </div>
+
               <div className="flex items-center gap-2 font-medium text-[var(--pm-ink)]">
                 {syncing ? (
                   <>
@@ -255,7 +320,7 @@ export default function CloudAccountMenu({
               </div>
               <p className="leading-relaxed">
                 {sharedConnection
-                  ? `Connected via invite code ${sharedConnection.inviteCode}. Changes sync live with the shop database.`
+                  ? 'Changes sync live with the shop database. This workspace connection stays pinned to your account across devices until you leave it.'
                   : 'Your inventory, bulk boxes, set mappings, verifications, and custom photos sync automatically.'}
               </p>
             </div>

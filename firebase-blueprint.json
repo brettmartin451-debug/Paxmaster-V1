@@ -47,6 +47,10 @@
           "type": "object",
           "description": "Preserved top-level catalog metadata keys such as _about (max 40 keys)."
         },
+        "activeSharedWorkspace": {
+          "type": "object",
+          "description": "Sticky joined shared workspace connection persisted across sessions and devices (max 8 keys)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -463,6 +467,10 @@
           "type": "string",
           "maxLength": 120
         },
+        "ownerLabel": {
+          "type": "string",
+          "maxLength": 160
+        },
         "schema": {
           "type": "string",
           "maxLength": 64
@@ -555,6 +563,10 @@
         "workspaceName": {
           "type": "string",
           "maxLength": 120
+        },
+        "ownerLabel": {
+          "type": "string",
+          "maxLength": 160
         },
         "role": {
           "type": "string",

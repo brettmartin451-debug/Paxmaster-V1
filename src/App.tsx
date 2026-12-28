@@ -28,8 +28,10 @@ import {
   CloudBatchSyncError,
   ensureUserWorkspaceAndMigrate,
   leaveSharedWorkspace,
+  loadUserActiveSharedWorkspace,
   replaceCloudCatalog,
   resetKnownCloudDocs,
+  saveUserActiveSharedWorkspace,
   subscribeToCloudWorkspace,
   syncCustomPhoto,
   syncSetMappings,
@@ -42,6 +44,7 @@ import {
   verifyMembershipStatus,
   wipeOwnerCloudWorkspace,
   type CloudBatchSyncErrorDetails,
+  type CloudSyncProgress,
   type ReplaceCloudCatalogResult,
 } from './utils/cloudSync';
 import CloudAccountMenu from './components/CloudAccountMenu';
@@ -51,6 +54,7 @@ import WipeDatabaseModal from './components/WipeDatabaseModal';
 import BetaNoticeModal from './components/BetaNoticeModal';
 import ImportVerificationModal, {
   type ImportVerificationReport,
+  type WorkspaceIdentitySummary,
 } from './components/ImportVerificationModal';
 import {
   clearForcedLogoutNotice,
@@ -66,6 +70,7 @@ import {
   type ForcedLogoutNotice,
 } from './utils/appReleases';
 import {
+  formatShortWorkspaceId,
   getPermissionsForRole,
   loadOnboardingState,
   loadSharedWorkspaceConnection,
@@ -253,7 +258,9 @@ export default function App() {
   const [cloudUser, setCloudUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [cloudSyncProgress, setCloudSyncProgress] = useState<CloudSyncProgress | null>(null);
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const [workspaceOwnerLabel, setWorkspaceOwnerLabel] = useState<string | null>(null);
   const [importReport, setImportReport] = useState<ImportVerificationReport | null>(null);
   const [pendingRetryCatalog, setPendingRetryCatalog] = useState<{
     catalog: CardPaxCatalog;
@@ -261,6 +268,7 @@ export default function App() {
   } | null>(null);
   const cloudUidRef = useRef<string | null>(null);
   const cloudReadyRef = useRef(false);
+  const stickyCheckedUidRef = useRef<string | null>(null);
   const wasSignedInRef = useRef(false);
   const localDataOwnerRef = useRef<'blank' | 'offline_user' | string>('blank');
   const applyingRemoteThemeRef = useRef(false);
@@ -274,15 +282,36 @@ export default function App() {
     ? sharedConnection.workspaceName
     : onboardingState.workspaceName;
   const isSelfOwner = Boolean(cloudUser && !sharedConnection);
+  const activeWorkspaceOwnerId = cloudUser
+    ? sharedConnection?.workspaceOwnerId ?? cloudUser.uid
+    : null;
+  const resolvedOwnerLabel = useMemo(() => {
+    if (sharedConnection) {
+      return (
+        workspaceOwnerLabel ||
+        sharedConnection.ownerLabel ||
+        formatShortWorkspaceId(sharedConnection.workspaceOwnerId)
+      );
+    }
+    if (workspaceOwnerLabel) return workspaceOwnerLabel;
+    if (!cloudUser) return null;
+    if (cloudUser.displayName && cloudUser.email) {
+      return `${cloudUser.displayName} (${cloudUser.email})`;
+    }
+    return cloudUser.email || cloudUser.displayName || null;
+  }, [cloudUser, sharedConnection, workspaceOwnerLabel]);
+
   const activeRoleRef = useRef<UserAccessRole>(activeRole);
   const isSelfOwnerRef = useRef<boolean>(isSelfOwner);
   const workspaceNameRef = useRef<string>(workspaceName);
+  const resolvedOwnerLabelRef = useRef<string | null>(resolvedOwnerLabel);
 
   useEffect(() => {
     activeRoleRef.current = activeRole;
     isSelfOwnerRef.current = isSelfOwner;
     workspaceNameRef.current = workspaceName;
-  }, [activeRole, isSelfOwner, workspaceName]);
+    resolvedOwnerLabelRef.current = resolvedOwnerLabel;
+  }, [activeRole, isSelfOwner, workspaceName, resolvedOwnerLabel]);
 
   useEffect(() => {
     if (!permissions.canViewReports && activeView === 'reports') {
@@ -517,9 +546,12 @@ export default function App() {
       if (!user) {
         cloudUidRef.current = null;
         cloudReadyRef.current = false;
+        stickyCheckedUidRef.current = null;
         resetKnownCloudDocs(null);
         setCloudSyncing(false);
+        setCloudSyncProgress(null);
         setCloudSyncError(null);
+        setWorkspaceOwnerLabel(null);
         setLiveRelease(null);
         setWhatsNewRelease(null);
         lastBetaNoticeUidRef.current = null;
@@ -610,7 +642,40 @@ export default function App() {
       resetKnownCloudDocs(targetWorkspaceUid);
 
       try {
+        // Restore sticky invite-code connection from Firestore on fresh browsers/devices
+        // before defaulting into the user's personal workspace.
+        if (!sharedConnection && stickyCheckedUidRef.current !== cloudUser!.uid) {
+          stickyCheckedUidRef.current = cloudUser!.uid;
+          const stickyConn = await loadUserActiveSharedWorkspace(cloudUser!.uid);
+          if (cancelled) return;
+          if (stickyConn && stickyConn.workspaceOwnerId !== cloudUser!.uid) {
+            const stickyMembership = await verifyMembershipStatus(
+              stickyConn.workspaceOwnerId,
+              cloudUser!.uid
+            );
+            if (cancelled) return;
+            if (stickyMembership && stickyMembership.active) {
+              const restoredConn: SharedWorkspaceConnection = {
+                ...stickyConn,
+                role: stickyMembership.role,
+              };
+              saveSharedWorkspaceConnection(restoredConn);
+              setWorkspaceOwnerLabel(restoredConn.ownerLabel ?? null);
+              setSharedConnection(restoredConn);
+              updateOnboarding({
+                selectedRole: restoredConn.role,
+                workspaceName: restoredConn.workspaceName,
+              });
+              return;
+            }
+            // Membership was revoked or removed; clear stale sticky link in Firestore
+            await saveUserActiveSharedWorkspace(cloudUser!, null);
+            if (cancelled) return;
+          }
+        }
+
         if (sharedConnection) {
+          stickyCheckedUidRef.current = cloudUser!.uid;
           const membership = await verifyMembershipStatus(
             sharedConnection.workspaceOwnerId,
             cloudUser!.uid
@@ -618,6 +683,9 @@ export default function App() {
           if (cancelled) return;
           if (!membership || !membership.active) {
             saveSharedWorkspaceConnection(null);
+            await saveUserActiveSharedWorkspace(cloudUser!, null);
+            if (cancelled) return;
+            setWorkspaceOwnerLabel(null);
             setSharedConnection(null);
             showToast(
               'Shared database access is no longer active. Reconnecting to your own workspace.',
@@ -625,17 +693,20 @@ export default function App() {
             );
             return;
           }
+          const effectiveConn: SharedWorkspaceConnection =
+            membership.role !== sharedConnection.role
+              ? { ...sharedConnection, role: membership.role }
+              : sharedConnection;
           if (membership.role !== sharedConnection.role) {
-            const updatedConn: SharedWorkspaceConnection = {
-              ...sharedConnection,
-              role: membership.role,
-            };
-            saveSharedWorkspaceConnection(updatedConn);
-            setSharedConnection(updatedConn);
+            saveSharedWorkspaceConnection(effectiveConn);
+            setSharedConnection(effectiveConn);
           }
+          // Ensure sticky Firestore profile pointer stays synced across devices
+          void saveUserActiveSharedWorkspace(cloudUser!, effectiveConn);
+          setWorkspaceOwnerLabel(effectiveConn.ownerLabel ?? null);
           cloudUidRef.current = targetWorkspaceUid;
           cloudReadyRef.current = true;
-          setSourceFilename(`Live Shared DB (${sharedConnection.workspaceName})`);
+          setSourceFilename(`Live Shared DB (${effectiveConn.workspaceName})`);
         } else {
           const hasOfflineUserCards =
             localDataOwnerRef.current === 'offline_user' &&
@@ -686,6 +757,11 @@ export default function App() {
           cloudUidRef.current = targetWorkspaceUid;
           cloudReadyRef.current = true;
           localDataOwnerRef.current = targetWorkspaceUid;
+          setWorkspaceOwnerLabel(
+            cloudUser!.displayName && cloudUser!.email
+              ? `${cloudUser!.displayName} (${cloudUser!.email})`
+              : cloudUser!.email || cloudUser!.displayName || null
+          );
           setSourceFilename(`Cloud Sync (${cloudUser!.email || 'Google'})`);
 
           if (migrated && migratedCardsCount > 0) {
@@ -699,6 +775,18 @@ export default function App() {
           targetWorkspaceUid,
           {
             onProfile: (profile) => {
+              if (profile.ownerLabel) {
+                setWorkspaceOwnerLabel(profile.ownerLabel);
+                if (sharedConnection && sharedConnection.ownerLabel !== profile.ownerLabel) {
+                  const enriched: SharedWorkspaceConnection = {
+                    ...sharedConnection,
+                    ownerLabel: profile.ownerLabel,
+                  };
+                  saveSharedWorkspaceConnection(enriched);
+                  void saveUserActiveSharedWorkspace(cloudUser!, enriched);
+                }
+              }
+
               setCatalog((prev) => {
                 const base: CardPaxCatalog = prev ?? {
                   schema: profile.schema,
@@ -829,7 +917,7 @@ export default function App() {
         unsubscribeWorkspace();
       }
     };
-  }, [authReady, cloudUser, loading, sharedConnection, persistCatalog, showToast]);
+  }, [authReady, cloudUser, loading, sharedConnection, persistCatalog, showToast, updateOnboarding]);
 
   const handleCloudSignIn = useCallback(async () => {
     try {
@@ -865,16 +953,22 @@ export default function App() {
   const handleConnectedSharedWorkspace = useCallback(
     (conn: SharedWorkspaceConnection) => {
       saveSharedWorkspaceConnection(conn);
+      setWorkspaceOwnerLabel(conn.ownerLabel ?? null);
       setSharedConnection(conn);
+      if (cloudUser) {
+        stickyCheckedUidRef.current = cloudUser.uid;
+        void saveUserActiveSharedWorkspace(cloudUser, conn);
+      }
       updateOnboarding({
         selectedRole: conn.role,
         workspaceName: conn.workspaceName,
       });
+      const ownerTag = conn.ownerLabel ? ` · Owner: ${conn.ownerLabel}` : '';
       showToast(
-        `Connected live to ${conn.workspaceName} (${conn.role === 'co_owner' ? 'Co-Owner' : 'Assistant'})`
+        `Connected live to ${conn.workspaceName} (${conn.role === 'co_owner' ? 'Co-Owner' : 'Assistant'}${ownerTag})`
       );
     },
-    [updateOnboarding, showToast]
+    [cloudUser, updateOnboarding, showToast]
   );
 
   const handleLeaveSharedWorkspace = useCallback(async () => {
@@ -885,25 +979,46 @@ export default function App() {
         // Proceed with local disconnect even if already removed by owner
       }
     }
+    if (cloudUser) {
+      await saveUserActiveSharedWorkspace(cloudUser, null);
+    }
     saveSharedWorkspaceConnection(null);
+    setWorkspaceOwnerLabel(null);
     setSharedConnection(null);
     updateOnboarding({ selectedRole: 'owner' });
     showToast('Left shared database — reconnected to your own workspace');
   }, [sharedConnection, cloudUser, updateOnboarding, showToast]);
 
+  const buildWorkspaceIdentitySummary = useCallback((): WorkspaceIdentitySummary => {
+    const role = activeRoleRef.current;
+    const roleLabel = role === 'owner' ? 'Owner' : role === 'co_owner' ? 'Co-Owner' : 'Assistant';
+    return {
+      workspaceName: workspaceNameRef.current,
+      workspaceOwnerId: cloudUidRef.current,
+      ownerLabel: resolvedOwnerLabelRef.current,
+      roleLabel,
+      isShared: !isSelfOwnerRef.current && Boolean(cloudUidRef.current),
+    };
+  }, []);
+
   const formatCloudSyncError = useCallback(
-    (err: unknown, fallbackPath: string): CloudBatchSyncErrorDetails => {
+    (err: unknown, fallbackPath: string, targetWorkspaceOwnerId?: string): CloudBatchSyncErrorDetails => {
       if (err instanceof CloudBatchSyncError) {
         return {
           code: err.code,
           firestoreMessage: err.firestoreMessage,
           phase: err.phase,
           path: err.path,
+          targetWorkspaceOwnerId: err.targetWorkspaceOwnerId ?? targetWorkspaceOwnerId,
           chunkIndex: err.chunkIndex,
           totalChunks: err.totalChunks,
           chunkDocIds: err.chunkDocIds,
           failedDocId: err.failedDocId,
           failedDocDetails: err.failedDocDetails,
+          actuallyWrittenCards: err.actuallyWrittenCards,
+          actuallyWrittenBoxes: err.actuallyWrittenBoxes,
+          serverCardCountAtFailure: err.serverCardCountAtFailure,
+          diagnosticSnapshot: err.diagnosticSnapshot,
           abortedBeforeDeletes: err.abortedBeforeDeletes,
         };
       }
@@ -913,6 +1028,9 @@ export default function App() {
         firestoreMessage: parsed.message,
         phase: 'write_cards',
         path: parsed.path || fallbackPath,
+        targetWorkspaceOwnerId,
+        actuallyWrittenCards: 0,
+        actuallyWrittenBoxes: 0,
         abortedBeforeDeletes: true,
       };
     },
@@ -923,12 +1041,15 @@ export default function App() {
     const uid = cloudUidRef.current;
     if (!uid || !catalog || !permissions.canImportReplaceDatabase) return;
     setCloudSyncing(true);
+    setCloudSyncProgress(null);
     setCloudSyncError(null);
     const metrics = computeCatalogVerificationMetrics(catalog);
+    const workspaceIdentity = buildWorkspaceIdentitySummary();
     try {
       const result: ReplaceCloudCatalogResult = await replaceCloudCatalog(uid, catalog, {
         isSelfOwner: isSelfOwnerRef.current,
         role: activeRoleRef.current,
+        onProgress: setCloudSyncProgress,
       });
       setCloudSyncError(null);
       setPendingRetryCatalog(null);
@@ -936,13 +1057,16 @@ export default function App() {
         filename: 'Cloud Re-Sync (Current Catalog)',
         importedAt: new Date().toISOString(),
         metrics,
+        workspaceIdentity,
         cloudMode: 'synced',
         cloudResult: result,
       });
-      showToast(`Synced ${result.writtenCards.toLocaleString()} cards to cloud`);
+      showToast(
+        `Verified ${result.verifiedServerCardCount.toLocaleString()} cards on Firestore server (${formatShortWorkspaceId(uid)})`
+      );
     } catch (err) {
       console.error('Manual cloud push error:', err);
-      const errDetail = formatCloudSyncError(err, `users/${uid}/cards`);
+      const errDetail = formatCloudSyncError(err, `users/${uid}/cards`, uid);
       const summary = `[${errDetail.code}] ${errDetail.phase}${
         errDetail.failedDocId ? ` (${errDetail.failedDocId})` : ''
       }: ${errDetail.firestoreMessage}`;
@@ -952,14 +1076,22 @@ export default function App() {
         filename: 'Cloud Re-Sync (Current Catalog)',
         importedAt: new Date().toISOString(),
         metrics,
+        workspaceIdentity,
         cloudMode: 'failed',
         cloudError: errDetail,
       });
       showToast(`Cloud sync failed: ${summary}`, 'error');
     } finally {
+      setCloudSyncProgress(null);
       setCloudSyncing(false);
     }
-  }, [catalog, formatCloudSyncError, permissions.canImportReplaceDatabase, showToast]);
+  }, [
+    buildWorkspaceIdentitySummary,
+    catalog,
+    formatCloudSyncError,
+    permissions.canImportReplaceDatabase,
+    showToast,
+  ]);
 
   const updateCatalog = useCallback(
     (updater: (prev: CardPaxCatalog) => CardPaxCatalog) => {
@@ -1039,15 +1171,18 @@ export default function App() {
       const metrics = computeCatalogVerificationMetrics(validated.catalog);
       const count = validated.catalog.cards.length;
       const isCloudActive = Boolean(cloudUidRef.current && cloudReadyRef.current);
+      const workspaceIdentity = buildWorkspaceIdentitySummary();
 
       if (isCloudActive && cloudUidRef.current) {
         const targetUid = cloudUidRef.current;
         setCloudSyncing(true);
+        setCloudSyncProgress(null);
         setCloudSyncError(null);
         try {
           const cloudResult = await replaceCloudCatalog(targetUid, validated.catalog, {
             isSelfOwner: isSelfOwnerRef.current,
             role: activeRoleRef.current,
+            onProgress: setCloudSyncProgress,
           });
           setCatalog(validated.catalog);
           persistCatalog(validated.catalog);
@@ -1060,24 +1195,25 @@ export default function App() {
             filename: file.name,
             importedAt: new Date().toISOString(),
             metrics,
+            workspaceIdentity,
             cloudMode: 'synced',
             cloudResult,
           });
-          const msg = `Rolled in ${count.toLocaleString()} cards from ${file.name} & synced live to cloud (${cloudResult.writtenCards.toLocaleString()} written).`;
+          const msg = `Verified ${cloudResult.verifiedServerCardCount.toLocaleString()} cards on Firestore server (${formatShortWorkspaceId(targetUid)}) from ${file.name}.`;
           showToast(msg);
           pushNotification({
             type: 'success',
-            title: 'Catalog Imported & Synced',
-            message: `Verified ${count.toLocaleString()} cards (${metrics.inStockCount.toLocaleString()} in stock) synced live from ${file.name}.`,
+            title: 'Catalog Imported & Verified',
+            message: `Server read-back confirmed ${cloudResult.verifiedServerCardCount.toLocaleString()} cards (${metrics.inStockCount.toLocaleString()} in stock) in ${workspaceIdentity.workspaceName} (${formatShortWorkspaceId(targetUid)}).`,
             actionView: 'catalog',
           });
           return { ok: true, message: msg, count };
         } catch (err) {
           console.error('Import cloud sync error:', err);
-          const errDetail = formatCloudSyncError(err, `users/${targetUid}/cards`);
+          const errDetail = formatCloudSyncError(err, `users/${targetUid}/cards`, targetUid);
           const summary = `[${errDetail.code}] ${errDetail.phase}${
             errDetail.chunkIndex !== undefined && errDetail.totalChunks !== undefined
-              ? ` chunk ${errDetail.chunkIndex + 1}/${errDetail.totalChunks}`
+              ? ` item ${errDetail.chunkIndex + 1}/${errDetail.totalChunks}`
               : ''
           }${errDetail.failedDocId ? ` (${errDetail.failedDocId})` : ''}: ${errDetail.firestoreMessage}`;
           setCloudSyncError(summary);
@@ -1086,6 +1222,7 @@ export default function App() {
             filename: file.name,
             importedAt: new Date().toISOString(),
             metrics,
+            workspaceIdentity,
             cloudMode: 'failed',
             cloudError: errDetail,
           });
@@ -1099,6 +1236,7 @@ export default function App() {
           });
           return { ok: false, message: failMsg, count };
         } finally {
+          setCloudSyncProgress(null);
           setCloudSyncing(false);
         }
       }
@@ -1114,6 +1252,7 @@ export default function App() {
         filename: file.name,
         importedAt: new Date().toISOString(),
         metrics,
+        workspaceIdentity,
         cloudMode: 'local_only',
       });
       const localMsg = `Loaded ${count.toLocaleString()} cards from ${file.name} (local browser session).`;
@@ -1127,6 +1266,7 @@ export default function App() {
       return { ok: true, message: localMsg, count };
     },
     [
+      buildWorkspaceIdentitySummary,
       formatCloudSyncError,
       permissions.canImportReplaceDatabase,
       persistCatalog,
@@ -1140,12 +1280,15 @@ export default function App() {
     if (!uid || !cloudReadyRef.current || !pendingRetryCatalog) return;
     const { catalog: pendingCat, filename } = pendingRetryCatalog;
     const metrics = computeCatalogVerificationMetrics(pendingCat);
+    const workspaceIdentity = buildWorkspaceIdentitySummary();
     setCloudSyncing(true);
+    setCloudSyncProgress(null);
     setCloudSyncError(null);
     try {
       const cloudResult = await replaceCloudCatalog(uid, pendingCat, {
         isSelfOwner: isSelfOwnerRef.current,
         role: activeRoleRef.current,
+        onProgress: setCloudSyncProgress,
       });
       setCatalog(pendingCat);
       persistCatalog(pendingCat);
@@ -1158,15 +1301,16 @@ export default function App() {
         filename,
         importedAt: new Date().toISOString(),
         metrics,
+        workspaceIdentity,
         cloudMode: 'synced',
         cloudResult,
       });
       showToast(
-        `Synced ${cloudResult.writtenCards.toLocaleString()} cards from ${filename} to cloud.`
+        `Verified ${cloudResult.verifiedServerCardCount.toLocaleString()} cards from ${filename} on Firestore server (${formatShortWorkspaceId(uid)}).`
       );
     } catch (err) {
       console.error('Retry cloud import error:', err);
-      const errDetail = formatCloudSyncError(err, `users/${uid}/cards`);
+      const errDetail = formatCloudSyncError(err, `users/${uid}/cards`, uid);
       const summary = `[${errDetail.code}] ${errDetail.phase}${
         errDetail.failedDocId ? ` (${errDetail.failedDocId})` : ''
       }: ${errDetail.firestoreMessage}`;
@@ -1175,14 +1319,22 @@ export default function App() {
         filename,
         importedAt: new Date().toISOString(),
         metrics,
+        workspaceIdentity,
         cloudMode: 'failed',
         cloudError: errDetail,
       });
       showToast(`Cloud sync retry failed: ${summary}`, 'error');
     } finally {
+      setCloudSyncProgress(null);
       setCloudSyncing(false);
     }
-  }, [formatCloudSyncError, pendingRetryCatalog, persistCatalog, showToast]);
+  }, [
+    buildWorkspaceIdentitySummary,
+    formatCloudSyncError,
+    pendingRetryCatalog,
+    persistCatalog,
+    showToast,
+  ]);
 
   const handleStartBlankDatabase = useCallback(async () => {
     if (!permissions.canImportReplaceDatabase) return;
@@ -2486,6 +2638,8 @@ export default function App() {
               syncError={cloudSyncError}
               activeRole={activeRole}
               workspaceName={workspaceName}
+              workspaceOwnerId={activeWorkspaceOwnerId}
+              workspaceOwnerLabel={resolvedOwnerLabel}
               sharedConnection={sharedConnection}
               canPushCatalog={permissions.canImportReplaceDatabase}
               canWipeOwnDatabase={!sharedConnection && activeRole === 'owner'}
@@ -2598,21 +2752,56 @@ export default function App() {
           </div>
         )}
 
-        {/* Quiet Live Shared Workspace / Assistant Role Context Bar */}
-        {!loading && (sharedConnection || activeRole === 'assistant') && (
+        {/* Active Workspace Identity & Role Context Bar (visible whenever signed in or in Assistant view) */}
+        {!loading && (cloudUser || sharedConnection || activeRole === 'assistant') && (
           <div className="mb-4 pm-card border border-[var(--pm-border)] rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
-            <div className="flex items-center gap-2 text-[var(--pm-ink)] min-w-0">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[var(--pm-ink)] min-w-0">
               <Shield className="w-3.5 h-3.5 text-[var(--pm-accent)] shrink-0" />
               <span className="font-semibold truncate">
                 {sharedConnection
-                  ? `Live Shared Database: ${sharedConnection.workspaceName}`
-                  : `${workspaceName} (Assistant View)`}
+                  ? `Shared DB: ${sharedConnection.workspaceName}`
+                  : workspaceName}
               </span>
               <span className="text-[var(--pm-ink-muted)]">·</span>
               <span className="text-[var(--pm-ink-muted)]">
-                {permissions.shortLabel} access
+                {permissions.shortLabel}
                 {!permissions.canViewCostBasis ? ' (Cost Basis & Reports hidden)' : ''}
               </span>
+              {resolvedOwnerLabel && (
+                <>
+                  <span className="text-[var(--pm-ink-muted)]">·</span>
+                  <span className="text-[var(--pm-ink-muted)] truncate">
+                    Owner: <span className="font-medium text-[var(--pm-ink)]">{resolvedOwnerLabel}</span>
+                  </span>
+                </>
+              )}
+              {activeWorkspaceOwnerId && (
+                <>
+                  <span className="text-[var(--pm-ink-muted)]">·</span>
+                  <span
+                    title={`Workspace Owner UID: ${activeWorkspaceOwnerId}`}
+                    className="font-mono text-[11px] text-[var(--pm-ink-muted)]"
+                  >
+                    {formatShortWorkspaceId(activeWorkspaceOwnerId)}
+                  </span>
+                </>
+              )}
+              {cloudSyncProgress && (
+                <>
+                  <span className="text-[var(--pm-ink-muted)]">·</span>
+                  <span className="font-mono text-[11px] font-semibold text-[var(--pm-accent)]">
+                    {cloudSyncProgress.phase === 'verify_readback'
+                      ? 'Verifying on Firestore server...'
+                      : cloudSyncProgress.phase === 'delete_stale'
+                        ? `Cleaning stale docs ${cloudSyncProgress.done.toLocaleString()}/${cloudSyncProgress.total.toLocaleString()}`
+                        : cloudSyncProgress.phase === 'write_boxes'
+                          ? `Writing boxes ${cloudSyncProgress.done.toLocaleString()}/${cloudSyncProgress.total.toLocaleString()}`
+                          : cloudSyncProgress.phase === 'write_cards'
+                            ? `Syncing cards ${cloudSyncProgress.done.toLocaleString()}/${cloudSyncProgress.total.toLocaleString()}`
+                            : 'Preparing cloud sync...'}
+                  </span>
+                </>
+              )}
             </div>
             <button
               type="button"
@@ -2794,7 +2983,11 @@ export default function App() {
               </span>
             </div>
             <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
-              {cloudUser ? 'Private Cloud Session' : 'Local Session'}
+              {cloudUser
+                ? `${sharedConnection ? 'Shared' : 'Own'} Workspace · ${formatShortWorkspaceId(activeWorkspaceOwnerId)}${
+                    resolvedOwnerLabel ? ` · ${resolvedOwnerLabel}` : ''
+                  }`
+                : 'Local Session'}
             </span>
           </div>
         </footer>

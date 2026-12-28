@@ -20,9 +20,17 @@ export interface RolePermissions {
 export interface SharedWorkspaceConnection {
   workspaceOwnerId: string;
   workspaceName: string;
+  ownerLabel?: string | null;
   role: 'assistant' | 'co_owner';
   inviteCode: string;
   joinedAt: string;
+}
+
+export function formatShortWorkspaceId(workspaceOwnerId: string | null | undefined): string {
+  if (!workspaceOwnerId || typeof workspaceOwnerId !== 'string') return 'LOCAL';
+  const clean = workspaceOwnerId.trim();
+  if (!clean) return 'LOCAL';
+  return `WS-${clean.slice(0, 8)}`;
 }
 
 export interface OnboardingState {
@@ -162,6 +170,10 @@ export function loadSharedWorkspaceConnection(): SharedWorkspaceConnection | nul
         typeof parsed.workspaceName === 'string' && parsed.workspaceName.trim()
           ? parsed.workspaceName.trim().slice(0, 120)
           : 'Shared Shop Database',
+      ownerLabel:
+        typeof parsed.ownerLabel === 'string' && parsed.ownerLabel.trim()
+          ? parsed.ownerLabel.trim().slice(0, 160)
+          : null,
       role,
       inviteCode: parsed.inviteCode.trim().toUpperCase(),
       joinedAt: typeof parsed.joinedAt === 'string' ? parsed.joinedAt : new Date().toISOString(),

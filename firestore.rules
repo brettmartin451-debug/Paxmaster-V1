@@ -64,12 +64,24 @@ service cloud.firestore {
       return isOwner(userId) || isCoOwner(userId);
     }
 
+    function isNullOrStr(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isNullOrNum(val, minVal, maxVal) {
+      return val == null || (val is number && val >= minVal && val <= maxVal);
+    }
+
+    function isNullOrMap(val, maxSize) {
+      return val == null || (val is map && val.size() <= maxSize);
+    }
+
     function optStr(data, field, maxLen) {
-      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+      return !(field in data) || isNullOrStr(data[field], maxLen);
     }
 
     function optNum(data, field, minVal, maxVal) {
-      return !(field in data) || data[field] == null || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+      return !(field in data) || isNullOrNum(data[field], minVal, maxVal);
     }
 
     function optBool(data, field) {
@@ -77,7 +89,7 @@ service cloud.firestore {
     }
 
     function optMap(data, field, maxSize) {
-      return !(field in data) || data[field] == null || (data[field] is map && data[field].size() <= maxSize);
+      return !(field in data) || isNullOrMap(data[field], maxSize);
     }
 
     // ---- Validation Blueprints ----
@@ -96,7 +108,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'displayName', 'email', 'schema', 'counters',
           'themeScheme', 'themeWallpaper', 'lastDailyAuditAt',
-          'extra_counters', 'extra_meta', 'createdAt', 'updatedAt'
+          'extra_counters', 'extra_meta', 'activeSharedWorkspace', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId
         && isValidId(data.ownerId)
@@ -109,6 +121,7 @@ service cloud.firestore {
         && optStr(data, 'lastDailyAuditAt', 40)
         && optMap(data, 'extra_counters', 30)
         && optMap(data, 'extra_meta', 40)
+        && optMap(data, 'activeSharedWorkspace', 8)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -116,11 +129,12 @@ service cloud.firestore {
     function isValidSharedWorkspaceMeta(data, userId) {
       return data.keys().hasAll(['ownerId', 'workspaceName', 'schema', 'counters', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
-          'ownerId', 'workspaceName', 'schema', 'counters', 'lastDailyAuditAt',
+          'ownerId', 'workspaceName', 'ownerLabel', 'schema', 'counters', 'lastDailyAuditAt',
           'extra_counters', 'extra_meta', 'createdAt', 'updatedAt'
         ])
-        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.ownerId is string && data.ownerId == userId
         && data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 120
+        && optStr(data, 'ownerLabel', 160)
         && data.schema is string && data.schema.size() >= 1 && data.schema.size() <= 64
         && isValidCounters(data.counters)
         && optStr(data, 'lastDailyAuditAt', 40)
@@ -149,7 +163,7 @@ service cloud.firestore {
     function isValidWorkspaceInvite(data, inviteCode) {
       return data.keys().hasAll(['inviteCode', 'workspaceOwnerId', 'workspaceName', 'role', 'active', 'createdBy', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
-          'inviteCode', 'workspaceOwnerId', 'workspaceName', 'role', 'active', 'createdBy', 'createdAt', 'updatedAt'
+          'inviteCode', 'workspaceOwnerId', 'workspaceName', 'ownerLabel', 'role', 'active', 'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.inviteCode is string && data.inviteCode == inviteCode
         && data.inviteCode.size() >= 6 && data.inviteCode.size() <= 32
@@ -157,6 +171,7 @@ service cloud.firestore {
         && data.workspaceOwnerId is string && data.workspaceOwnerId == request.auth.uid && isValidId(data.workspaceOwnerId)
         && data.createdBy is string && data.createdBy == request.auth.uid && isValidId(data.createdBy)
         && data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 120
+        && optStr(data, 'ownerLabel', 160)
         && data.role is string && data.role in ['assistant', 'co_owner']
         && data.active is bool
         && data.createdAt is timestamp
@@ -183,8 +198,7 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == userId
-        && isValidId(data.ownerId)
-        && data.id is string && data.id == cardId && isValidId(data.id) && data.id.size() <= 64
+        && data.id is string && data.id == cardId && data.id.size() <= 64
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 300
         && data.set is string && data.set.size() <= 300
         && data.condition is string && data.condition.size() <= 40
@@ -475,6 +489,8 @@ service cloud.firestore {
           ])
           // Action: Update theme & wallpaper preferences
           || incoming().diff(existing()).affectedKeys().hasOnly(['themeScheme', 'themeWallpaper', 'updatedAt'])
+          // Action: Persist or clear sticky joined shared workspace across sessions & devices
+          || incoming().diff(existing()).affectedKeys().hasOnly(['activeSharedWorkspace', 'updatedAt'])
         );
       allow delete: if false;
 
@@ -497,9 +513,9 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Tier 1: Owner / Co-Owner can update workspace name, counters, schema, lossless meta, and audit timestamp
+            // Tier 1: Owner / Co-Owner can update workspace name, ownerLabel, counters, schema, lossless meta, and audit timestamp
             (hasOwnerPrivilege(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
-              'workspaceName', 'counters', 'schema', 'lastDailyAuditAt',
+              'workspaceName', 'ownerLabel', 'counters', 'schema', 'lastDailyAuditAt',
               'extra_counters', 'extra_meta', 'updatedAt'
             ]))
             // Tier 2: Assistant can only increment sequence counters and audit timestamp

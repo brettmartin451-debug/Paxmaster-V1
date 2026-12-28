@@ -18,12 +18,22 @@ import type {
   CloudBatchSyncErrorDetails,
   ReplaceCloudCatalogResult,
 } from '../utils/cloudSync';
+import { formatShortWorkspaceId } from '../utils/workspaceAccess';
+
+export interface WorkspaceIdentitySummary {
+  workspaceName: string;
+  workspaceOwnerId: string | null;
+  ownerLabel: string | null;
+  roleLabel: string;
+  isShared: boolean;
+}
 
 export interface ImportVerificationReport {
   filename: string;
   importedAt: string;
   metrics: CatalogVerificationMetrics;
   cloudMode: 'synced' | 'failed' | 'local_only';
+  workspaceIdentity?: WorkspaceIdentitySummary | null;
   cloudResult?: ReplaceCloudCatalogResult | null;
   cloudError?: CloudBatchSyncErrorDetails | null;
 }
@@ -46,14 +56,32 @@ export default function ImportVerificationModal({
 
   if (!report) return null;
 
-  const { metrics, cloudMode, cloudResult, cloudError } = report;
+  const { metrics, cloudMode, cloudResult, cloudError, workspaceIdentity } = report;
   const isFailure = cloudMode === 'failed';
   const extraCounterEntries = Object.entries(metrics.counters.extras);
+  const effectiveTargetUid =
+    cloudResult?.targetWorkspaceOwnerId ||
+    cloudError?.targetWorkspaceOwnerId ||
+    workspaceIdentity?.workspaceOwnerId ||
+    null;
 
   const buildPlainTextSummary = (): string => {
     const lines = [
       `PaxMaster Import Verification — ${report.filename}`,
       `Schema: ${metrics.schema}`,
+    ];
+    if (workspaceIdentity || effectiveTargetUid) {
+      lines.push(
+        `Target workspace: ${workspaceIdentity?.workspaceName || 'Workspace'} (${
+          workspaceIdentity?.isShared ? 'Shared' : 'Own Workspace'
+        }, Role: ${workspaceIdentity?.roleLabel || 'Owner'}) | Owner: ${
+          workspaceIdentity?.ownerLabel || 'Unknown'
+        } | ID: ${formatShortWorkspaceId(effectiveTargetUid)}${
+          effectiveTargetUid ? ` (${effectiveTargetUid})` : ''
+        }`
+      );
+    }
+    lines.push(
       `Cards loaded: ${metrics.totalCards.toLocaleString()} (Located: ${metrics.locatedCards.toLocaleString()}${
         metrics.unlocatedCards > 0 ? `, Unlocated: ${metrics.unlocatedCards.toLocaleString()}` : ''
       })`,
@@ -63,15 +91,19 @@ export default function ImportVerificationModal({
       `Counters: card_seq=${metrics.counters.card_seq}, bin_seq=${metrics.counters.bin_seq}, slab_seq=${metrics.counters.slab_seq}`,
       `Bulk boxes: ${metrics.bulkBoxCount}`,
       cloudMode === 'synced' && cloudResult
-        ? `Cloud sync: VERIFIED (${cloudResult.writtenCards.toLocaleString()} cards written, ${cloudResult.deletedCards.toLocaleString()} stale removed, ${cloudResult.writtenBoxes} boxes, ${cloudResult.chunksCommitted} batches in ${(cloudResult.durationMs / 1000).toFixed(1)}s)`
+        ? `Cloud sync: SERVER READ-BACK VERIFIED (${cloudResult.verifiedServerCardCount.toLocaleString()} cards & ${cloudResult.verifiedServerBoxCount.toLocaleString()} boxes confirmed on Firestore server; ${cloudResult.writtenCards.toLocaleString()} written, ${cloudResult.deletedCards.toLocaleString()} stale removed in ${(cloudResult.durationMs / 1000).toFixed(1)}s; spot-checked: ${cloudResult.verifiedSampleDocIds.join(', ') || 'none'})`
         : cloudMode === 'failed' && cloudError
           ? `Cloud sync: FAILED [${cloudError.code}] phase=${cloudError.phase}${
               cloudError.chunkIndex !== undefined && cloudError.totalChunks !== undefined
-                ? ` chunk=${cloudError.chunkIndex + 1}/${cloudError.totalChunks}`
+                ? ` item=${cloudError.chunkIndex + 1}/${cloudError.totalChunks}`
                 : ''
-            }${cloudError.failedDocId ? ` doc=${cloudError.failedDocId}` : ''} — ${cloudError.firestoreMessage}`
-          : 'Cloud sync: Local session only (not signed in)',
-    ];
+            }${cloudError.failedDocId ? ` doc=${cloudError.failedDocId}` : ''} | Actually written: ${
+              cloudError.actuallyWrittenCards ?? 0
+            } cards, ${cloudError.actuallyWrittenBoxes ?? 0} boxes | Server count: ${
+              cloudError.serverCardCountAtFailure ?? 'unknown'
+            } — ${cloudError.firestoreMessage}`
+          : 'Cloud sync: Local session only (not signed in)'
+    );
     return lines.join('\n');
   };
 
@@ -88,7 +120,16 @@ export default function ImportVerificationModal({
   const handleCopyError = async () => {
     if (!cloudError) return;
     try {
-      await navigator.clipboard.writeText(JSON.stringify(cloudError, null, 2));
+      await navigator.clipboard.writeText(
+        JSON.stringify(
+          {
+            workspaceIdentity: workspaceIdentity ?? null,
+            ...cloudError,
+          },
+          null,
+          2
+        )
+      );
       setCopiedError(true);
       window.setTimeout(() => setCopiedError(false), 2000);
     } catch {
@@ -153,23 +194,66 @@ export default function ImportVerificationModal({
 
         {/* Body */}
         <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
+          {/* Target Workspace Identity */}
+          {(workspaceIdentity || effectiveTargetUid) && (
+            <div className="rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)]/45 px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <p className="font-bold text-[var(--pm-ink)] truncate">
+                  Target Workspace: {workspaceIdentity?.workspaceName || 'Cloud Workspace'}{' '}
+                  <span className="font-semibold text-[var(--pm-accent)]">
+                    ({workspaceIdentity?.roleLabel || 'Owner'})
+                  </span>
+                </p>
+                <p className="text-[var(--pm-ink-muted)] truncate">
+                  Owner:{' '}
+                  <span className="font-medium text-[var(--pm-ink)]">
+                    {workspaceIdentity?.ownerLabel || 'Unknown'}
+                  </span>
+                  {' · '}
+                  {workspaceIdentity?.isShared ? 'Joined Shared Database' : 'Own Workspace'}
+                </p>
+              </div>
+              {effectiveTargetUid && (
+                <div
+                  title={`Full Workspace Owner UID: ${effectiveTargetUid}`}
+                  className="font-mono text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[var(--pm-ink)] shrink-0"
+                >
+                  {formatShortWorkspaceId(effectiveTargetUid)}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Cloud Sync Banner */}
           {cloudMode === 'synced' && cloudResult && (
             <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 flex items-start gap-3">
               <Cloud className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
               <div className="text-xs text-[var(--pm-ink)] space-y-1">
                 <p className="font-bold text-emerald-700 dark:text-emerald-400">
-                  Cloud Sync Verified — {cloudResult.writtenCards.toLocaleString()} cards &{' '}
-                  {cloudResult.writtenBoxes.toLocaleString()} bulk boxes committed to Firestore
+                  Server Read-Back Verified — {cloudResult.verifiedServerCardCount.toLocaleString()}{' '}
+                  cards &amp; {cloudResult.verifiedServerBoxCount.toLocaleString()} bulk boxes
+                  confirmed on Firestore server
                 </p>
                 <p className="text-[var(--pm-ink-muted)]">
-                  {cloudResult.chunksCommitted.toLocaleString()} batch commits completed in{' '}
+                  {cloudResult.writtenCards.toLocaleString()} card writes &amp;{' '}
+                  {cloudResult.writtenBoxes.toLocaleString()} box writes completed in{' '}
                   {(cloudResult.durationMs / 1000).toFixed(1)}s
                   {cloudResult.deletedCards > 0
-                    ? ` · ${cloudResult.deletedCards.toLocaleString()} stale cards cleaned up after writes verified`
+                    ? ` · ${cloudResult.deletedCards.toLocaleString()} stale cards removed after server verification`
                     : ''}
                   .
                 </p>
+                {(cloudResult.verifiedSampleDocIds.length > 0 || cloudResult.verifiedCounters) && (
+                  <p className="font-mono text-[11px] text-[var(--pm-ink-muted)] break-all">
+                    Read-back check:{' '}
+                    {cloudResult.verifiedSampleDocIds.length > 0
+                      ? `docs [${cloudResult.verifiedSampleDocIds.join(', ')}]`
+                      : 'empty catalog'}
+                    {cloudResult.verifiedCounters
+                      ? ` · counters CPX ${cloudResult.verifiedCounters.card_seq} / BIN ${cloudResult.verifiedCounters.bin_seq} / SLB ${cloudResult.verifiedCounters.slab_seq}`
+                      : ''}
+                  </p>
+                )}
               </div>
             </div>
           )}
@@ -207,14 +291,21 @@ export default function ImportVerificationModal({
                   className="px-2.5 py-1 rounded-lg border border-red-500/30 bg-[var(--pm-surface)] text-[11px] font-semibold text-red-700 dark:text-red-400 hover:opacity-90 flex items-center gap-1 shrink-0"
                 >
                   {copiedError ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                  {copiedError ? 'Copied' : 'Copy Error'}
+                  {copiedError ? 'Copied Diagnostic' : 'Copy Error'}
                 </button>
               </div>
 
               <div className="rounded-lg bg-[var(--pm-surface)] border border-[var(--pm-border)] p-2.5 font-mono text-[11px] text-[var(--pm-ink)] space-y-1 break-all">
+                {cloudError.targetWorkspaceOwnerId && (
+                  <p>
+                    <span className="text-[var(--pm-ink-muted)]">Target Workspace:</span>{' '}
+                    {formatShortWorkspaceId(cloudError.targetWorkspaceOwnerId)} (
+                    {cloudError.targetWorkspaceOwnerId})
+                  </p>
+                )}
                 {cloudError.chunkIndex !== undefined && cloudError.totalChunks !== undefined && (
                   <p>
-                    <span className="text-[var(--pm-ink-muted)]">Chunk:</span>{' '}
+                    <span className="text-[var(--pm-ink-muted)]">Write Step:</span>{' '}
                     {cloudError.chunkIndex + 1} / {cloudError.totalChunks}
                   </p>
                 )}
@@ -224,12 +315,14 @@ export default function ImportVerificationModal({
                     {cloudError.failedDocId}
                   </p>
                 )}
-                {cloudError.chunkDocIds && cloudError.chunkDocIds.length > 0 && (
-                  <p>
-                    <span className="text-[var(--pm-ink-muted)]">Chunk IDs:</span>{' '}
-                    {cloudError.chunkDocIds.join(', ')}
-                  </p>
-                )}
+                <p>
+                  <span className="text-[var(--pm-ink-muted)]">Actually Committed:</span>{' '}
+                  {(cloudError.actuallyWrittenCards ?? 0).toLocaleString()} cards,{' '}
+                  {(cloudError.actuallyWrittenBoxes ?? 0).toLocaleString()} boxes
+                  {typeof cloudError.serverCardCountAtFailure === 'number'
+                    ? ` (Firestore server count now: ${cloudError.serverCardCountAtFailure.toLocaleString()})`
+                    : ''}
+                </p>
                 <p>
                   <span className="text-[var(--pm-ink-muted)]">Path:</span> {cloudError.path}
                 </p>
@@ -352,7 +445,9 @@ export default function ImportVerificationModal({
           {(metrics.duplicateIds.length > 0 ||
             metrics.nullCostBasisCount > 0 ||
             (cloudResult &&
-              (cloudResult.skippedCardIds.length > 0 || cloudResult.skippedBoxIds.length > 0))) && (
+              (cloudResult.skippedCardIds.length > 0 ||
+                cloudResult.skippedBoxIds.length > 0 ||
+                cloudResult.duplicateCardIds.length > 0))) && (
             <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs space-y-1.5">
               <div className="flex items-center gap-2 font-bold text-amber-800 dark:text-amber-300">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -362,6 +457,15 @@ export default function ImportVerificationModal({
                 <p className="text-[var(--pm-ink)]">
                   <span className="font-semibold">{metrics.duplicateIds.length} duplicate card ID(s)</span>{' '}
                   found in file: <span className="font-mono">{metrics.duplicateIds.slice(0, 10).join(', ')}</span>
+                </p>
+              )}
+              {cloudResult && cloudResult.duplicateCardIds.length > 0 && metrics.duplicateIds.length === 0 && (
+                <p className="text-[var(--pm-ink)]">
+                  <span className="font-semibold">
+                    {cloudResult.duplicateCardIds.length} duplicate card ID(s)
+                  </span>{' '}
+                  deduplicated during cloud write:{' '}
+                  <span className="font-mono">{cloudResult.duplicateCardIds.slice(0, 10).join(', ')}</span>
                 </p>
               )}
               {metrics.nullCostBasisCount > 0 && (
