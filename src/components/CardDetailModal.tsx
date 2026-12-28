@@ -25,6 +25,15 @@ import {
 } from '../utils/catalogUtils';
 import { statusTextClass } from './CatalogView';
 import PriceHistoryChart from './PriceHistoryChart';
+import {
+  formatMarginLabel,
+  formatSignedCurrency,
+  formatSignedPercent,
+  getCardMarginMetrics,
+  getMarginTextClass,
+  getMarketComparison,
+  getMarketDeltaTextClass,
+} from '../utils/pricingAnalytics';
 
 interface CardDetailModalProps {
   card: CardRecord;
@@ -155,6 +164,61 @@ export default function CardDetailModal({
   const extraFields = useMemo(() => {
     return Object.entries(card).filter(([key]) => !CORE_CARD_KEYS.has(key));
   }, [card]);
+
+  const marketComparison = useMemo(() => getMarketComparison(card), [card]);
+  const marginMetrics = useMemo(() => getCardMarginMetrics(card), [card]);
+
+  const liveSalePreview = useMemo(() => {
+    const parsed = parseFloat(sellPrice);
+    if (!Number.isFinite(parsed) || parsed < 0) return null;
+    const m = getCardMarginMetrics(card, parsed);
+    const mkt = typeof card.market === 'number' && card.market > 0 ? card.market : null;
+    const vsMarketPct = mkt ? ((parsed - mkt) / mkt) * 100 : null;
+    return {
+      price: parsed,
+      profit: m.profit,
+      marginPct: m.marginPct,
+      health: m.health,
+      vsMarketPct,
+    };
+  }, [card, sellPrice]);
+
+  const markdownOptions = useMemo(() => {
+    if (card.status === 'sold' || card.status === 'written_off') return [];
+    const baseAsk =
+      typeof card.asking_price === 'number' && Number.isFinite(card.asking_price)
+        ? card.asking_price
+        : null;
+    if (baseAsk === null || baseAsk <= 0.5) return [];
+
+    return [10, 20, 30]
+      .map((pct) => {
+        const nextPrice = Math.max(0.5, Math.round(baseAsk * (1 - pct / 100) * 100) / 100);
+        if (nextPrice >= baseAsk) return null;
+        const m = getCardMarginMetrics(card, nextPrice);
+        return {
+          pct,
+          nextPrice,
+          profit: m.profit,
+          marginPct: m.marginPct,
+          health: m.health,
+        };
+      })
+      .filter((opt): opt is NonNullable<typeof opt> => opt !== null);
+  }, [card]);
+
+  const handleQuickMarkdown = (nextPrice: number, pct: number) => {
+    const updated: CardRecord = {
+      ...card,
+      asking_price: nextPrice,
+      label_status: 'pending',
+      label_batch: null,
+    };
+    onUpdateCard(
+      updated,
+      `Marked ${card.id} down ${pct}% to ${formatCurrency(nextPrice)} & queued label reprint`
+    );
+  };
 
   const handleConfirmSale = (e: React.FormEvent) => {
     e.preventDefault();
@@ -341,7 +405,7 @@ export default function CardDetailModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-[#14213D]/45 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-label={`Card details for ${card.name}`}
@@ -349,23 +413,23 @@ export default function CardDetailModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-2xl bg-[#FAF6EE] h-full flex flex-col shadow-2xl border-l border-[#E6DEC8]">
+      <div className="w-full max-w-2xl bg-[var(--pm-bg)] h-full flex flex-col shadow-2xl border-l border-[var(--pm-border)]">
         {/* Sticky Drawer Header */}
-        <div className="sticky top-0 z-10 bg-white border-b border-[#E6DEC8] px-5 py-4 flex items-start justify-between gap-4">
+        <div className="sticky top-0 z-10 bg-[var(--pm-surface)] border-b border-[var(--pm-border)] px-5 py-4 flex items-start justify-between gap-4">
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#51607A]">
-              <span className="font-mono font-bold text-[#14213D]">{card.id}</span>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--pm-ink-muted)]">
+              <span className="font-mono font-bold text-[var(--pm-ink)]">{card.id}</span>
               <span aria-hidden="true">·</span>
               <span className={statusTextClass(card.status)}>{formatStatus(card.status)}</span>
               <span aria-hidden="true">·</span>
               <span>{formatPlacement(card.placement)}</span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono font-semibold text-[#14213D]">{card.condition}</span>
+              <span className="font-mono font-semibold text-[var(--pm-ink)]">{card.condition}</span>
             </div>
-            <h2 className="mt-1 font-display text-xl sm:text-2xl font-bold text-[#14213D] truncate">
+            <h2 className="mt-1 font-display text-xl sm:text-2xl font-bold text-[var(--pm-ink)] truncate">
               {card.name}
               {card.name_jp && (
-                <span className="ml-2 text-base font-normal text-[#6B7A94]">
+                <span className="ml-2 text-base font-normal text-[var(--pm-ink-subtle)]">
                   {card.name_jp}
                 </span>
               )}
@@ -376,7 +440,7 @@ export default function CardDetailModal({
             type="button"
             onClick={onClose}
             aria-label="Close card detail"
-            className="min-h-[44px] min-w-[44px] rounded-xl border border-[#E6DEC8] bg-[#FAF6EE] hover:bg-[#EFE8D8] text-[#14213D] flex items-center justify-center shrink-0 transition-colors"
+            className="min-h-[44px] min-w-[44px] rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-hover)] text-[var(--pm-ink)] flex items-center justify-center shrink-0 transition-colors"
           >
             <X className="w-5 h-5" />
           </button>
@@ -391,7 +455,7 @@ export default function CardDetailModal({
                 <button
                   type="button"
                   onClick={() => setPanel(panel === 'sell' ? 'none' : 'sell')}
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#E04F26] hover:bg-[#C33E18] text-white text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
                 >
                   <Tag className="w-4 h-4" />
                   Mark Sold
@@ -399,7 +463,7 @@ export default function CardDetailModal({
                 <button
                   type="button"
                   onClick={() => setPanel(panel === 'hold' ? 'none' : 'hold')}
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-[#14213D] text-[#14213D] hover:bg-[#14213D] hover:text-white text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-primary)] text-[var(--pm-ink)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
                 >
                   <PauseCircle className="w-4 h-4" />
                   Place Hold
@@ -408,7 +472,7 @@ export default function CardDetailModal({
                   <button
                     type="button"
                     onClick={() => setPanel(panel === 'writeoff' ? 'none' : 'writeoff')}
-                    className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-[#DFD5BC] text-[#B91C1C] hover:bg-[#FEF2F2] text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap"
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[#B91C1C] dark:text-[#F87171] hover:bg-red-500/10 text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap"
                   >
                     <Trash2 className="w-4 h-4" />
                     Write Off
@@ -422,7 +486,7 @@ export default function CardDetailModal({
                 <button
                   type="button"
                   onClick={handleReleaseHold}
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#14213D] hover:bg-[#24365C] text-white text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
                 >
                   <PlayCircle className="w-4 h-4" />
                   Release Hold
@@ -431,7 +495,7 @@ export default function CardDetailModal({
                   <button
                     type="button"
                     onClick={() => setPanel(panel === 'writeoff' ? 'none' : 'writeoff')}
-                    className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-[#DFD5BC] text-[#B91C1C] hover:bg-[#FEF2F2] text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap"
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[#B91C1C] dark:text-[#F87171] hover:bg-red-500/10 text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap"
                   >
                     <Trash2 className="w-4 h-4" />
                     Write Off
@@ -444,7 +508,7 @@ export default function CardDetailModal({
               <button
                 type="button"
                 onClick={handleReturnToStock}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-[#14213D] text-[#14213D] hover:bg-[#14213D] hover:text-white text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-primary)] text-[var(--pm-ink)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
               >
                 <RotateCcw className="w-4 h-4" />
                 Return to Stock
@@ -455,18 +519,18 @@ export default function CardDetailModal({
               <button
                 type="button"
                 onClick={() => onPreviewCard(card)}
-                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white border border-[#DFD5BC] text-[#14213D] hover:bg-[#EFE8D8] text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
+                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)] text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
               >
-                <Eye className="w-4 h-4 text-[#14213D]" />
+                <Eye className="w-4 h-4 text-[var(--pm-ink-muted)]" />
                 View Card
               </button>
 
               <button
                 type="button"
                 onClick={() => onRefreshPrice(card)}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-[#DFD5BC] text-[#14213D] hover:bg-[#EFE8D8] text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)] text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
               >
-                <RefreshCw className="w-4 h-4 text-[#E04F26]" />
+                <RefreshCw className="w-4 h-4 text-[var(--pm-accent)]" />
                 Refresh Price
               </button>
 
@@ -475,8 +539,8 @@ export default function CardDetailModal({
                 onClick={() => setPanel(panel === 'edit' ? 'none' : 'edit')}
                 className={`min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap ${
                   panel === 'edit'
-                    ? 'bg-[#14213D] text-white'
-                    : 'bg-white border border-[#DFD5BC] text-[#14213D] hover:bg-[#EFE8D8]'
+                    ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)]'
+                    : 'bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)]'
                 }`}
               >
                 <Edit3 className="w-4 h-4" />
@@ -487,11 +551,13 @@ export default function CardDetailModal({
 
           {/* On-Hold Status Banner */}
           {card.status === 'on_hold' && (
-            <div className="bg-[#FEF7E6] border border-[#E8C97A] rounded-2xl p-4 flex items-start gap-3">
-              <AlertTriangle className="w-5 h-5 text-[#B45309] shrink-0 mt-0.5" />
+            <div className="bg-amber-500/10 border border-amber-500/35 rounded-2xl p-4 flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
               <div className="text-sm">
-                <p className="font-semibold text-[#92400E]">Card is currently on hold</p>
-                <p className="mt-0.5 text-[#78350F]">
+                <p className="font-semibold text-amber-800 dark:text-amber-300">
+                  Card is currently on hold
+                </p>
+                <p className="mt-0.5 text-[var(--pm-ink-secondary)]">
                   {[
                     card.hold_for ? `Held for: ${card.hold_for}` : null,
                     card.hold_until ? `Until: ${card.hold_until}` : null,
@@ -508,12 +574,49 @@ export default function CardDetailModal({
           {panel === 'sell' && (
             <form
               onSubmit={handleConfirmSale}
-              className="bg-white border border-[#E04F26]/40 rounded-2xl p-4 sm:p-5 space-y-4"
+              className="pm-card border border-[var(--pm-accent)]/50 rounded-2xl p-4 sm:p-5 space-y-4"
             >
-              <h3 className="font-display text-base font-bold text-[#14213D]">Record Sale</h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-display text-base font-bold text-[var(--pm-ink)]">
+                  Record Sale
+                </h3>
+                {liveSalePreview && (
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums">
+                    {liveSalePreview.vsMarketPct !== null && (
+                      <span
+                        className={getMarketDeltaTextClass(
+                          liveSalePreview.vsMarketPct > 2
+                            ? 'above'
+                            : liveSalePreview.vsMarketPct < -2
+                              ? 'below'
+                              : 'at',
+                          'seller'
+                        )}
+                      >
+                        {formatSignedPercent(liveSalePreview.vsMarketPct, 1)} vs mkt
+                      </span>
+                    )}
+                    {canViewCostBasis &&
+                      liveSalePreview.profit !== null &&
+                      liveSalePreview.marginPct !== null && (
+                        <>
+                          <span className="text-[var(--pm-ink-subtle)]">·</span>
+                          <span
+                            className={`font-semibold ${getMarginTextClass(liveSalePreview.health)}`}
+                          >
+                            Net {formatSignedCurrency(liveSalePreview.profit)} (
+                            {liveSalePreview.marginPct.toFixed(0)}% mgn)
+                          </span>
+                        </>
+                      )}
+                  </div>
+                )}
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">Sold Price (USD)</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                    Sold Price (USD)
+                  </span>
                   <input
                     type="number"
                     step="0.01"
@@ -521,21 +624,21 @@ export default function CardDetailModal({
                     required
                     value={sellPrice}
                     onChange={(e) => setSellPrice(e.target.value)}
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm font-semibold text-[#14213D] focus:outline-none focus:border-[#E04F26]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm font-semibold text-[var(--pm-ink)] focus:outline-none focus:border-[var(--pm-accent)]"
                   />
                 </label>
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">Sold Date</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">Sold Date</span>
                   <input
                     type="date"
                     required
                     value={sellDate}
                     onChange={(e) => setSellDate(e.target.value)}
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D] focus:outline-none focus:border-[#E04F26]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)] focus:outline-none focus:border-[var(--pm-accent)]"
                   />
                 </label>
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
                     Transaction ID (optional)
                   </span>
                   <input
@@ -543,24 +646,26 @@ export default function CardDetailModal({
                     value={sellTxn}
                     onChange={(e) => setSellTxn(e.target.value)}
                     placeholder="e.g. TXN-2026-015"
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D] focus:outline-none focus:border-[#E04F26]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)] focus:outline-none focus:border-[var(--pm-accent)]"
                   />
                 </label>
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">Sale Note (optional)</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                    Sale Note (optional)
+                  </span>
                   <input
                     type="text"
                     value={sellNote}
                     onChange={(e) => setSellNote(e.target.value)}
                     placeholder="Cash at table, Square, trade credit..."
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D] focus:outline-none focus:border-[#E04F26]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)] focus:outline-none focus:border-[var(--pm-accent)]"
                   />
                 </label>
               </div>
               <div className="flex items-center gap-2.5">
                 <button
                   type="submit"
-                  className="min-h-[44px] px-5 rounded-xl bg-[#E04F26] hover:bg-[#C33E18] text-white text-sm font-semibold flex items-center gap-2"
+                  className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-sm font-semibold flex items-center gap-2"
                 >
                   <Check className="w-4 h-4" />
                   Confirm Sold
@@ -568,7 +673,7 @@ export default function CardDetailModal({
                 <button
                   type="button"
                   onClick={() => setPanel('none')}
-                  className="min-h-[44px] px-4 rounded-xl text-sm font-medium text-[#51607A] hover:text-[#14213D]"
+                  className="min-h-[44px] px-4 rounded-xl text-sm font-medium text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)]"
                 >
                   Cancel
                 </button>
@@ -580,51 +685,59 @@ export default function CardDetailModal({
           {panel === 'hold' && (
             <form
               onSubmit={handleConfirmHold}
-              className="bg-white border border-[#E8C97A] rounded-2xl p-4 sm:p-5 space-y-4"
+              className="pm-card border border-amber-500/40 rounded-2xl p-4 sm:p-5 space-y-4"
             >
-              <h3 className="font-display text-base font-bold text-[#14213D]">Place Card on Hold</h3>
+              <h3 className="font-display text-base font-bold text-[var(--pm-ink)]">
+                Place Card on Hold
+              </h3>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">Held For (optional)</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                    Held For (optional)
+                  </span>
                   <input
                     type="text"
                     value={holdFor}
                     onChange={(e) => setHoldFor(e.target.value)}
                     placeholder="Customer name or handle"
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
                   />
                 </label>
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">Hold Until (optional)</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                    Hold Until (optional)
+                  </span>
                   <input
                     type="date"
                     value={holdUntil}
                     onChange={(e) => setHoldUntil(e.target.value)}
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                   />
                 </label>
                 <label className="block sm:col-span-2">
-                  <span className="text-xs font-medium text-[#51607A]">Hold Note (optional)</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                    Hold Note (optional)
+                  </span>
                   <input
                     type="text"
                     value={holdNote}
                     onChange={(e) => setHoldNote(e.target.value)}
                     placeholder="Deposit paid, pickup at Sunday show..."
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
                   />
                 </label>
               </div>
               <div className="flex items-center gap-2.5">
                 <button
                   type="submit"
-                  className="min-h-[44px] px-5 rounded-xl bg-[#14213D] hover:bg-[#24365C] text-white text-sm font-semibold"
+                  className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-sm font-semibold"
                 >
                   Confirm Hold
                 </button>
                 <button
                   type="button"
                   onClick={() => setPanel('none')}
-                  className="min-h-[44px] px-4 rounded-xl text-sm font-medium text-[#51607A]"
+                  className="min-h-[44px] px-4 rounded-xl text-sm font-medium text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)]"
                 >
                   Cancel
                 </button>
@@ -636,22 +749,25 @@ export default function CardDetailModal({
           {panel === 'writeoff' && (
             <form
               onSubmit={handleConfirmWriteOff}
-              className="bg-white border border-[#FCA5A5] rounded-2xl p-4 sm:p-5 space-y-4"
+              className="pm-card border border-red-500/40 rounded-2xl p-4 sm:p-5 space-y-4"
             >
-              <h3 className="font-display text-base font-bold text-[#991B1B]">
+              <h3 className="font-display text-base font-bold text-[#B91C1C] dark:text-[#F87171]">
                 Write Off {card.id}
               </h3>
-              <p className="text-xs text-[#51607A]">
-                Removes this card from active stock counts while keeping its permanent record and ID.
+              <p className="text-xs text-[var(--pm-ink-muted)]">
+                Removes this card from active stock counts while keeping its permanent record and
+                ID.
               </p>
               <label className="block">
-                <span className="text-xs font-medium text-[#51607A]">Reason (optional)</span>
+                <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                  Reason (optional)
+                </span>
                 <input
                   type="text"
                   value={writeOffNote}
                   onChange={(e) => setWriteOffNote(e.target.value)}
                   placeholder="Damaged, gifted, lost at show..."
-                  className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D]"
+                  className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
                 />
               </label>
               <div className="flex items-center gap-2.5">
@@ -664,7 +780,7 @@ export default function CardDetailModal({
                 <button
                   type="button"
                   onClick={() => setPanel('none')}
-                  className="min-h-[44px] px-4 rounded-xl text-sm font-medium text-[#51607A]"
+                  className="min-h-[44px] px-4 rounded-xl text-sm font-medium text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)]"
                 >
                   Cancel
                 </button>
@@ -676,83 +792,91 @@ export default function CardDetailModal({
           {panel === 'edit' && (
             <form
               onSubmit={handleSaveEdit}
-              className="bg-white border border-[#E6DEC8] rounded-2xl p-4 sm:p-5 space-y-4"
+              className="pm-card border rounded-2xl p-4 sm:p-5 space-y-4"
             >
               <div className="flex items-center justify-between">
-                <h3 className="font-display text-base font-bold text-[#14213D]">
+                <h3 className="font-display text-base font-bold text-[var(--pm-ink)]">
                   Edit Card Details
                 </h3>
-                <span className="text-xs text-[#51607A]">Extra fields preserved automatically</span>
+                <span className="text-xs text-[var(--pm-ink-muted)]">
+                  Extra fields preserved automatically
+                </span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="block sm:col-span-2">
-                  <span className="text-xs font-medium text-[#51607A]">Card Name</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">Card Name</span>
                   <input
                     type="text"
                     required
                     value={editDraft.name}
                     onChange={(e) => setEditDraft({ ...editDraft, name: e.target.value })}
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
                   />
                 </label>
 
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">Set</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">Set</span>
                   <input
                     type="text"
                     value={editDraft.set}
                     onChange={(e) => setEditDraft({ ...editDraft, set: e.target.value })}
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
                   />
                 </label>
 
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">Set Code</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">Set Code</span>
                   <input
                     type="text"
                     value={editDraft.set_code}
                     onChange={(e) => setEditDraft({ ...editDraft, set_code: e.target.value })}
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                   />
                 </label>
 
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">Card Number</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                    Card Number
+                  </span>
                   <input
                     type="text"
                     value={editDraft.number}
                     onChange={(e) => setEditDraft({ ...editDraft, number: e.target.value })}
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                   />
                 </label>
 
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">Condition / Grade</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                    Condition / Grade
+                  </span>
                   <input
                     type="text"
                     value={editDraft.condition}
                     onChange={(e) => setEditDraft({ ...editDraft, condition: e.target.value })}
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                   />
                 </label>
 
                 <label className="block sm:col-span-2">
-                  <span className="text-xs font-medium text-[#51607A]">Variant / Finish</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                    Variant / Finish
+                  </span>
                   <input
                     type="text"
                     value={editDraft.variant}
                     onChange={(e) => setEditDraft({ ...editDraft, variant: e.target.value })}
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
                   />
                 </label>
 
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">Placement</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">Placement</span>
                   <select
                     value={editDraft.placement}
                     onChange={(e) => setEditDraft({ ...editDraft, placement: e.target.value })}
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
                   >
                     <option value="display_case">Display Case</option>
                     <option value="binder">Binder</option>
@@ -761,11 +885,13 @@ export default function CardDetailModal({
                 </label>
 
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">Label Status</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                    Label Status
+                  </span>
                   <select
                     value={editDraft.label_status}
                     onChange={(e) => setEditDraft({ ...editDraft, label_status: e.target.value })}
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
                   >
                     <option value="pending">Pending</option>
                     <option value="batched">Batched</option>
@@ -775,7 +901,7 @@ export default function CardDetailModal({
                 </label>
 
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
                     Market (USD) — appends history
                   </span>
                   <input
@@ -784,25 +910,27 @@ export default function CardDetailModal({
                     min="0"
                     value={editDraft.market}
                     onChange={(e) => setEditDraft({ ...editDraft, market: e.target.value })}
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                   />
                 </label>
 
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">Asking Price (USD)</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                    Asking Price (USD)
+                  </span>
                   <input
                     type="number"
                     step="0.01"
                     min="0"
                     value={editDraft.asking_price}
                     onChange={(e) => setEditDraft({ ...editDraft, asking_price: e.target.value })}
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                   />
                 </label>
 
                 {canViewCostBasis && (
                   <label className="block">
-                    <span className="text-xs font-medium text-[#51607A]">
+                    <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
                       Cost Basis (blank = null)
                     </span>
                     <input
@@ -811,61 +939,75 @@ export default function CardDetailModal({
                       min="0"
                       value={editDraft.cost_basis}
                       onChange={(e) => setEditDraft({ ...editDraft, cost_basis: e.target.value })}
-                      className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                      className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                     />
                   </label>
                 )}
 
                 <label className="block">
-                  <span className="text-xs font-medium text-[#51607A]">Label Batch</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                    Label Batch
+                  </span>
                   <input
                     type="text"
                     value={editDraft.label_batch}
                     onChange={(e) => setEditDraft({ ...editDraft, label_batch: e.target.value })}
                     placeholder="e.g. BATCH-004"
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                   />
                 </label>
 
                 <label className="block sm:col-span-2">
-                  <span className="text-xs font-medium text-[#51607A]">Market Source</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                    Market Source
+                  </span>
                   <input
                     type="text"
                     value={editDraft.market_source}
                     onChange={(e) => setEditDraft({ ...editDraft, market_source: e.target.value })}
-                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D]"
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
                   />
                 </label>
 
                 {canViewCostBasis && (
                   <>
                     <label className="block sm:col-span-2">
-                      <span className="text-xs font-medium text-[#51607A]">Basis Note</span>
+                      <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                        Basis Note
+                      </span>
                       <input
                         type="text"
                         value={editDraft.basis_note}
                         onChange={(e) => setEditDraft({ ...editDraft, basis_note: e.target.value })}
-                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D]"
+                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
                       />
                     </label>
 
                     <label className="block">
-                      <span className="text-xs font-medium text-[#51607A]">Source Offer</span>
+                      <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                        Source Offer
+                      </span>
                       <input
                         type="text"
                         value={editDraft.source_offer}
-                        onChange={(e) => setEditDraft({ ...editDraft, source_offer: e.target.value })}
-                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                        onChange={(e) =>
+                          setEditDraft({ ...editDraft, source_offer: e.target.value })
+                        }
+                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                       />
                     </label>
 
                     <label className="block">
-                      <span className="text-xs font-medium text-[#51607A]">Source Quote</span>
+                      <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                        Source Quote
+                      </span>
                       <input
                         type="text"
                         value={editDraft.source_quote}
-                        onChange={(e) => setEditDraft({ ...editDraft, source_quote: e.target.value })}
-                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                        onChange={(e) =>
+                          setEditDraft({ ...editDraft, source_quote: e.target.value })
+                        }
+                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                       />
                     </label>
                   </>
@@ -874,21 +1016,21 @@ export default function CardDetailModal({
                 {(card.id.startsWith('SLB-') || card.grader || card.cert) && (
                   <>
                     <label className="block">
-                      <span className="text-xs font-medium text-[#51607A]">Grader</span>
+                      <span className="text-xs font-medium text-[var(--pm-ink-muted)]">Grader</span>
                       <input
                         type="text"
                         value={editDraft.grader}
                         onChange={(e) => setEditDraft({ ...editDraft, grader: e.target.value })}
-                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D]"
+                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
                       />
                     </label>
                     <label className="block">
-                      <span className="text-xs font-medium text-[#51607A]">Cert #</span>
+                      <span className="text-xs font-medium text-[var(--pm-ink-muted)]">Cert #</span>
                       <input
                         type="text"
                         value={editDraft.cert}
                         onChange={(e) => setEditDraft({ ...editDraft, cert: e.target.value })}
-                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                       />
                     </label>
                   </>
@@ -897,52 +1039,60 @@ export default function CardDetailModal({
                 {card.status === 'sold' && (
                   <>
                     <label className="block">
-                      <span className="text-xs font-medium text-[#51607A]">Sold Price</span>
+                      <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                        Sold Price
+                      </span>
                       <input
                         type="number"
                         step="0.01"
                         value={editDraft.sold_price}
                         onChange={(e) => setEditDraft({ ...editDraft, sold_price: e.target.value })}
-                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                       />
                     </label>
                     <label className="block">
-                      <span className="text-xs font-medium text-[#51607A]">Sold Date</span>
+                      <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                        Sold Date
+                      </span>
                       <input
                         type="date"
                         value={editDraft.sold_date}
                         onChange={(e) => setEditDraft({ ...editDraft, sold_date: e.target.value })}
-                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                       />
                     </label>
                     <label className="block">
-                      <span className="text-xs font-medium text-[#51607A]">Sold Txn</span>
+                      <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                        Sold Txn
+                      </span>
                       <input
                         type="text"
                         value={editDraft.sold_txn}
                         onChange={(e) => setEditDraft({ ...editDraft, sold_txn: e.target.value })}
-                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                       />
                     </label>
                     <label className="block">
-                      <span className="text-xs font-medium text-[#51607A]">Sold Note</span>
+                      <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                        Sold Note
+                      </span>
                       <input
                         type="text"
                         value={editDraft.sold_note}
                         onChange={(e) => setEditDraft({ ...editDraft, sold_note: e.target.value })}
-                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D]"
+                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
                       />
                     </label>
                   </>
                 )}
 
                 <label className="block sm:col-span-2">
-                  <span className="text-xs font-medium text-[#51607A]">Notes</span>
+                  <span className="text-xs font-medium text-[var(--pm-ink-muted)]">Notes</span>
                   <textarea
                     rows={3}
                     value={editDraft.notes}
                     onChange={(e) => setEditDraft({ ...editDraft, notes: e.target.value })}
-                    className="mt-1 w-full p-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D]"
+                    className="mt-1 w-full p-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
                   />
                 </label>
               </div>
@@ -950,14 +1100,14 @@ export default function CardDetailModal({
               <div className="flex items-center gap-2.5 pt-1">
                 <button
                   type="submit"
-                  className="min-h-[44px] px-5 rounded-xl bg-[#14213D] hover:bg-[#24365C] text-white text-sm font-semibold"
+                  className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-sm font-semibold"
                 >
                   Save Changes
                 </button>
                 <button
                   type="button"
                   onClick={() => setPanel('none')}
-                  className="min-h-[44px] px-4 rounded-xl text-sm font-medium text-[#51607A]"
+                  className="min-h-[44px] px-4 rounded-xl text-sm font-medium text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)]"
                 >
                   Cancel
                 </button>
@@ -967,43 +1117,196 @@ export default function CardDetailModal({
 
           {/* Primary Financial Summary */}
           <div
-            className={`bg-white border border-[#E6DEC8] rounded-2xl grid grid-cols-2 ${
+            className={`pm-card border rounded-2xl grid grid-cols-2 ${
               canViewCostBasis ? 'sm:grid-cols-4' : 'sm:grid-cols-3'
-            } divide-y sm:divide-y-0 divide-x divide-[#F2EBDC]`}
+            } divide-y sm:divide-y-0 divide-x divide-[var(--pm-border-subtle)]`}
           >
             <div className="p-4">
-              <p className="text-xs text-[#51607A]">Market</p>
-              <p className="mt-1 font-mono text-lg font-bold text-[#14213D] tabular-nums">
+              <p className="text-xs text-[var(--pm-ink-muted)]">Market</p>
+              <p className="mt-1 font-mono text-lg font-bold text-[var(--pm-ink)] tabular-nums">
                 {formatCurrency(card.market)}
               </p>
             </div>
             <div className="p-4">
-              <p className="text-xs text-[#51607A]">Asking</p>
-              <p className="mt-1 font-mono text-lg font-bold text-[#E04F26] tabular-nums">
+              <p className="text-xs text-[var(--pm-ink-muted)]">Asking</p>
+              <p className="mt-1 font-mono text-lg font-bold text-[var(--pm-accent)] tabular-nums">
                 {formatCurrency(card.asking_price)}
               </p>
+              {card.asking_price === null || card.asking_price === undefined ? (
+                <p className="mt-0.5 text-[11px] text-[var(--pm-ink-subtle)]">
+                  {card.status === 'sold' ? 'Not set (sold)' : 'Not set'}
+                </p>
+              ) : null}
             </div>
             {canViewCostBasis && (
               <div className="p-4">
-                <p className="text-xs text-[#51607A]">Cost Basis</p>
-                <p className="mt-1 font-mono text-lg font-bold text-[#14213D] tabular-nums">
+                <p className="text-xs text-[var(--pm-ink-muted)]">Cost Basis</p>
+                <p className="mt-1 font-mono text-lg font-bold text-[var(--pm-ink)] tabular-nums">
                   {formatCurrency(card.cost_basis)}
                 </p>
               </div>
             )}
             <div className="p-4">
-              <p className="text-xs text-[#51607A]">Sold Price</p>
-              <p className="mt-1 font-mono text-lg font-bold text-[#1D4ED8] tabular-nums">
+              <p className="text-xs text-[var(--pm-ink-muted)]">Sold Price</p>
+              <p className="mt-1 font-mono text-lg font-bold text-[#1D4ED8] dark:text-[#60A5FA] tabular-nums">
                 {formatCurrency(card.sold_price)}
               </p>
             </div>
           </div>
 
+          {/* Pricing Position & Margin Breakdown */}
+          <section className="pm-card border rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display text-base font-bold text-[var(--pm-ink)]">
+                Pricing &amp; Margin Analysis
+              </h3>
+              <span className="text-xs text-[var(--pm-ink-muted)]">
+                {card.status === 'sold' ? 'Realized sale metrics' : 'Active listing metrics'}
+              </span>
+            </div>
+
+            <div
+              className={`grid grid-cols-1 ${
+                canViewCostBasis ? 'sm:grid-cols-3' : 'sm:grid-cols-1'
+              } gap-3`}
+            >
+              {/* vs. Market */}
+              <div className="rounded-xl bg-[var(--pm-surface-muted)] p-3.5">
+                <p className="text-xs text-[var(--pm-ink-muted)]">
+                  {card.status === 'sold' ? 'Sold vs. Market' : 'Asking vs. Market'}
+                </p>
+                {marketComparison.position !== 'none' ? (
+                  <>
+                    <p
+                      className={`mt-1 font-mono text-base font-bold tabular-nums ${getMarketDeltaTextClass(
+                        marketComparison.position,
+                        'seller'
+                      )}`}
+                    >
+                      {formatSignedCurrency(marketComparison.dollarDiff)}{' '}
+                      <span className="text-xs font-semibold">
+                        ({marketComparison.shortLabel})
+                      </span>
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-[var(--pm-ink-muted)]">
+                      {marketComparison.fullLabel}
+                    </p>
+                  </>
+                ) : (
+                  <p className="mt-1 text-xs text-[var(--pm-ink-subtle)]">
+                    Set asking or market price to compare.
+                  </p>
+                )}
+              </div>
+
+              {/* Sale / Ask vs Cost Basis */}
+              {canViewCostBasis && (
+                <>
+                  <div className="rounded-xl bg-[var(--pm-surface-muted)] p-3.5">
+                    <p className="text-xs text-[var(--pm-ink-muted)]">
+                      {card.status === 'sold' ? 'Realized Gain / Loss' : 'Projected Gain / Loss'}
+                    </p>
+                    {marginMetrics.profit !== null ? (
+                      <>
+                        <p
+                          className={`mt-1 font-mono text-base font-bold tabular-nums ${getMarginTextClass(
+                            marginMetrics.health
+                          )}`}
+                        >
+                          {formatSignedCurrency(marginMetrics.profit)}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-[var(--pm-ink-muted)]">
+                          {formatMarginLabel(marginMetrics.health)}
+                          {marginMetrics.roiPct !== null
+                            ? ` · ${formatSignedPercent(marginMetrics.roiPct, 0)} ROI`
+                            : ''}
+                        </p>
+                      </>
+                    ) : (
+                      <div className="mt-1 flex items-center justify-between gap-2">
+                        <span className="text-xs text-[var(--pm-ink-subtle)]">Cost not set</span>
+                        <button
+                          type="button"
+                          onClick={() => setPanel('edit')}
+                          className="text-xs font-semibold text-[var(--pm-accent)] hover:underline"
+                        >
+                          Add Cost
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl bg-[var(--pm-surface-muted)] p-3.5">
+                    <p className="text-xs text-[var(--pm-ink-muted)]">Gross Margin %</p>
+                    {marginMetrics.marginPct !== null ? (
+                      <>
+                        <p
+                          className={`mt-1 font-mono text-base font-bold tabular-nums ${getMarginTextClass(
+                            marginMetrics.health
+                          )}`}
+                        >
+                          {marginMetrics.marginPct.toFixed(1)}%
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-[var(--pm-ink-muted)] font-mono tabular-nums">
+                          {marginMetrics.costBasis !== null
+                            ? `Break-even ${formatCurrency(marginMetrics.costBasis)}`
+                            : ''}
+                        </p>
+                      </>
+                    ) : (
+                      <p className="mt-1 text-xs text-[var(--pm-ink-subtle)]">—</p>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Quick Margin-Safe Markdowns for Active Inventory */}
+            {canViewCostBasis && markdownOptions.length > 0 && (
+              <div className="pt-3 border-t border-[var(--pm-border-subtle)] space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-[var(--pm-ink)]">
+                    Quick Markdown &amp; Label Queue
+                  </span>
+                  {marginMetrics.discountHeadroomDollars !== null && (
+                    <span className="font-mono text-[11px] text-[var(--pm-ink-muted)] tabular-nums">
+                      Discount room: {formatCurrency(marginMetrics.discountHeadroomDollars)} before
+                      cost
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {markdownOptions.map((opt) => (
+                    <button
+                      key={opt.pct}
+                      type="button"
+                      onClick={() => handleQuickMarkdown(opt.nextPrice, opt.pct)}
+                      className="min-h-[38px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-hover)] text-xs font-mono font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 transition-colors tabular-nums"
+                    >
+                      <span>-{opt.pct}%</span>
+                      <span className="text-[var(--pm-ink-subtle)]">→</span>
+                      <span className="text-[var(--pm-accent)]">
+                        {formatCurrency(opt.nextPrice)}
+                      </span>
+                      {opt.marginPct !== null && (
+                        <span className={`text-[11px] ${getMarginTextClass(opt.health)}`}>
+                          ({opt.marginPct.toFixed(0)}% mgn)
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+
           {/* Price History Line Chart + Append-Only Logger */}
-          <section className="bg-white border border-[#E6DEC8] rounded-2xl p-4 sm:p-5 space-y-4">
+          <section className="pm-card border rounded-2xl p-4 sm:p-5 space-y-4">
             <div className="flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-[#14213D]">Price History</h3>
-              <span className="text-xs text-[#51607A]">Append-only ledger</span>
+              <h3 className="font-display text-base font-bold text-[var(--pm-ink)]">
+                Price History
+              </h3>
+              <span className="text-xs text-[var(--pm-ink-muted)]">Append-only ledger</span>
             </div>
 
             <PriceHistoryChart history={card.price_history} />
@@ -1011,7 +1314,7 @@ export default function CardDetailModal({
             {/* Append New Market Price */}
             <form
               onSubmit={handleAppendPrice}
-              className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-[#F2EBDC]"
+              className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-[var(--pm-border-subtle)]"
             >
               <input
                 type="number"
@@ -1021,12 +1324,12 @@ export default function CardDetailModal({
                 value={newPriceInput}
                 onChange={(e) => setNewPriceInput(e.target.value)}
                 placeholder="Log new market $"
-                className="flex-1 h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] font-mono text-sm text-[#14213D]"
+                className="flex-1 h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
               />
               <select
                 value={newPriceSrc}
                 onChange={(e) => setNewPriceSrc(e.target.value)}
-                className="h-11 px-3 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] text-sm text-[#14213D]"
+                className="h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
               >
                 <option value="manual">manual</option>
                 <option value="feed">feed</option>
@@ -1035,7 +1338,7 @@ export default function CardDetailModal({
               </select>
               <button
                 type="submit"
-                className="h-11 px-4 rounded-xl bg-[#14213D] hover:bg-[#24365C] text-white text-sm font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+                className="h-11 px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-sm font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <Plus className="w-4 h-4" />
                 Append Point
@@ -1044,9 +1347,11 @@ export default function CardDetailModal({
           </section>
 
           {/* Complete Core Fields Table */}
-          <section className="bg-white border border-[#E6DEC8] rounded-2xl p-4 sm:p-5 space-y-3">
-            <h3 className="font-display text-base font-bold text-[#14213D]">Card Record Fields</h3>
-            <dl className="divide-y divide-[#F2EBDC] text-sm">
+          <section className="pm-card border rounded-2xl p-4 sm:p-5 space-y-3">
+            <h3 className="font-display text-base font-bold text-[var(--pm-ink)]">
+              Card Record Fields
+            </h3>
+            <dl className="divide-y divide-[var(--pm-border-subtle)] text-sm">
               {[
                 ['ID', card.id, true],
                 ['Set', card.set, false],
@@ -1076,16 +1381,18 @@ export default function CardDetailModal({
                   key={label as string}
                   className="py-2.5 grid grid-cols-1 sm:grid-cols-3 gap-1 sm:gap-4"
                 >
-                  <dt className="text-xs font-medium text-[#51607A]">{label as string}</dt>
+                  <dt className="text-xs font-medium text-[var(--pm-ink-muted)]">
+                    {label as string}
+                  </dt>
                   <dd
-                    className={`sm:col-span-2 text-[#14213D] break-words ${
+                    className={`sm:col-span-2 text-[var(--pm-ink)] break-words ${
                       isMono ? 'font-mono text-xs' : 'text-sm'
                     }`}
                   >
                     {value !== null && value !== undefined && value !== '' ? (
                       String(value)
                     ) : (
-                      <span className="text-[#9AA5B8]">—</span>
+                      <span className="text-[var(--pm-ink-subtle)]">—</span>
                     )}
                   </dd>
                 </div>
@@ -1095,25 +1402,27 @@ export default function CardDetailModal({
 
           {/* Preserved Extra / Custom Fields */}
           {extraFields.length > 0 && (
-            <section className="bg-white border border-[#E6DEC8] rounded-2xl p-4 sm:p-5 space-y-3">
+            <section className="pm-card border rounded-2xl p-4 sm:p-5 space-y-3">
               <div className="flex items-center justify-between">
-                <h3 className="font-display text-base font-bold text-[#14213D]">
+                <h3 className="font-display text-base font-bold text-[var(--pm-ink)]">
                   Additional Preserved Fields
                 </h3>
-                <span className="text-xs text-[#51607A]">Kept verbatim on export</span>
+                <span className="text-xs text-[var(--pm-ink-muted)]">Kept verbatim on export</span>
               </div>
-              <dl className="divide-y divide-[#F2EBDC] text-sm">
+              <dl className="divide-y divide-[var(--pm-border-subtle)] text-sm">
                 {extraFields.map(([key, val]) => (
                   <div
                     key={key}
                     className="py-2.5 grid grid-cols-1 sm:grid-cols-3 gap-1 sm:gap-4"
                   >
-                    <dt className="font-mono text-xs text-[#51607A] break-all">{key}</dt>
-                    <dd className="sm:col-span-2 text-sm text-[#14213D] break-words">
+                    <dt className="font-mono text-xs text-[var(--pm-ink-muted)] break-all">
+                      {key}
+                    </dt>
+                    <dd className="sm:col-span-2 text-sm text-[var(--pm-ink)] break-words">
                       {val === null ? (
-                        <span className="font-mono text-xs text-[#9AA5B8]">null</span>
+                        <span className="font-mono text-xs text-[var(--pm-ink-subtle)]">null</span>
                       ) : typeof val === 'object' ? (
-                        <pre className="font-mono text-xs bg-[#FAF6EE] p-2 rounded-lg overflow-x-auto">
+                        <pre className="font-mono text-xs bg-[var(--pm-surface-muted)] p-2 rounded-lg overflow-x-auto text-[var(--pm-ink)]">
                           {JSON.stringify(val, null, 2)}
                         </pre>
                       ) : (

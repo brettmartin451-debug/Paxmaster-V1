@@ -9,6 +9,14 @@ import {
 } from '../utils/catalogUtils';
 import { daysBetweenISO } from '../utils/workbenchAnalytics';
 import { exportActiveInventoryCsv, exportSoldLedgerCsv } from '../utils/csvExport';
+import {
+  formatSignedCurrency,
+  formatSignedPercent,
+  getCardMarginMetrics,
+  getMarginTextClass,
+  getMarketComparison,
+  getMarketDeltaTextClass,
+} from '../utils/pricingAnalytics';
 
 interface ReportsViewProps {
   cards: CardRecord[];
@@ -32,6 +40,7 @@ export default function ReportsView({
   const [startDate, setStartDate] = useState<string>('2026-10-01');
   const [endDate, setEndDate] = useState<string>(todayISO());
   const [agingThresholdDays, setAgingThresholdDays] = useState<number>(60);
+  const [agingHighMarginOnly, setAgingHighMarginOnly] = useState<boolean>(false);
 
   const locatedCards = useMemo(() => cards.filter(isLocatedCard), [cards]);
 
@@ -39,7 +48,15 @@ export default function ReportsView({
   const placementStats = useMemo(() => {
     const groups = new Map<
       string,
-      { placement: string; count: number; market: number; asking: number; cost: number; knownCostCount: number }
+      {
+        placement: string;
+        count: number;
+        market: number;
+        asking: number;
+        cost: number;
+        knownCostCount: number;
+        knownCostAsking: number;
+      }
     >();
 
     // Ensure standard placements always appear
@@ -51,6 +68,7 @@ export default function ReportsView({
         asking: 0,
         cost: 0,
         knownCostCount: 0,
+        knownCostAsking: 0,
       });
     }
 
@@ -66,13 +84,16 @@ export default function ReportsView({
         asking: 0,
         cost: 0,
         knownCostCount: 0,
+        knownCostAsking: 0,
       };
       entry.count += 1;
       entry.market += card.market ?? 0;
-      entry.asking += card.asking_price ?? 0;
+      const ask = typeof card.asking_price === 'number' && Number.isFinite(card.asking_price) ? card.asking_price : 0;
+      entry.asking += ask;
       if (typeof card.cost_basis === 'number' && Number.isFinite(card.cost_basis)) {
         entry.cost += card.cost_basis;
         entry.knownCostCount += 1;
+        entry.knownCostAsking += ask > 0 ? ask : card.market ?? 0;
       }
       groups.set(key, entry);
       grandMarket += card.market ?? 0;
@@ -102,17 +123,36 @@ export default function ReportsView({
     let revenue = 0;
     let marketAtSale = 0;
     let costBasis = 0;
+    let revenueWithKnownCost = 0;
     let knownCostCount = 0;
 
     for (const c of soldInRange) {
-      revenue += c.sold_price ?? 0;
+      const sp = typeof c.sold_price === 'number' && Number.isFinite(c.sold_price) ? c.sold_price : 0;
+      revenue += sp;
       marketAtSale += c.market_at_sale ?? c.market ?? 0;
       if (typeof c.cost_basis === 'number' && Number.isFinite(c.cost_basis)) {
         costBasis += c.cost_basis;
+        revenueWithKnownCost += sp;
         knownCostCount += 1;
       }
     }
-    return { revenue, marketAtSale, costBasis, knownCostCount };
+    const realizedProfit = knownCostCount > 0 ? revenueWithKnownCost - costBasis : null;
+    const realizedMarginPct =
+      realizedProfit !== null && revenueWithKnownCost > 0
+        ? (realizedProfit / revenueWithKnownCost) * 100
+        : null;
+    const vsMarketPct =
+      marketAtSale > 0 ? ((revenue - marketAtSale) / marketAtSale) * 100 : null;
+
+    return {
+      revenue,
+      marketAtSale,
+      costBasis,
+      knownCostCount,
+      realizedProfit,
+      realizedMarginPct,
+      vsMarketPct,
+    };
   }, [soldInRange]);
 
   // 3. Current Holds
@@ -135,9 +175,18 @@ export default function ReportsView({
   // 5. Aging / Slow-Mover Inventory
   const agingInventory = useMemo(() => {
     const today = todayISO();
-    const items: Array<{ card: CardRecord; daysInStock: number; suggestedDiscountPrice: number }> = [];
+    const items: Array<{
+      card: CardRecord;
+      daysInStock: number;
+      suggestedDiscountPrice: number;
+      marginPct: number | null;
+      profit: number | null;
+      discountedMarginPct: number | null;
+      isHighMargin: boolean;
+    }> = [];
     let capitalTiedUp = 0;
     let marketTiedUp = 0;
+    let highMarginCount = 0;
 
     for (const card of locatedCards) {
       if (card.status !== 'in_stock') continue;
@@ -149,15 +198,30 @@ export default function ReportsView({
         ? 0.5
         : Math.max(1, Math.round(currentAsk * 0.9));
 
-      items.push({ card, daysInStock: days, suggestedDiscountPrice });
+      const margin = getCardMarginMetrics(card);
+      const discountedMargin = getCardMarginMetrics(card, suggestedDiscountPrice);
+      const isHighMargin = margin.marginPct !== null && margin.marginPct >= 35;
+      if (isHighMargin) highMarginCount += 1;
+
+      if (agingHighMarginOnly && !isHighMargin) continue;
+
+      items.push({
+        card,
+        daysInStock: days,
+        suggestedDiscountPrice,
+        marginPct: margin.marginPct,
+        profit: margin.profit,
+        discountedMarginPct: discountedMargin.marginPct,
+        isHighMargin,
+      });
       marketTiedUp += card.market ?? 0;
       if (typeof card.cost_basis === 'number' && Number.isFinite(card.cost_basis)) {
         capitalTiedUp += card.cost_basis;
       }
     }
     items.sort((a, b) => b.daysInStock - a.daysInStock || (b.card.market ?? 0) - (a.card.market ?? 0));
-    return { items, capitalTiedUp, marketTiedUp };
-  }, [locatedCards, agingThresholdDays]);
+    return { items, capitalTiedUp, marketTiedUp, highMarginCount };
+  }, [locatedCards, agingThresholdDays, agingHighMarginOnly]);
 
   const applyRangePreset = (days: number | 'all') => {
     const end = todayISO();
@@ -219,7 +283,8 @@ export default function ReportsView({
                 <th className="py-3 px-3 text-right">Market Value</th>
                 <th className="py-3 px-3 text-right">Asking Value</th>
                 <th className="py-3 px-3 text-right">Known Cost</th>
-                <th className="py-3 pl-3 pr-5 w-44">Share of Market</th>
+                <th className="py-3 px-3 text-right">Proj. Margin</th>
+                <th className="py-3 pl-3 pr-5 w-40">Share of Market</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--pm-border-subtle)] text-sm">
@@ -228,6 +293,27 @@ export default function ReportsView({
                   placementStats.grandMarket > 0
                     ? (row.market / placementStats.grandMarket) * 100
                     : 0;
+                const vsMarketPct =
+                  row.market > 0 && row.asking > 0
+                    ? ((row.asking - row.market) / row.market) * 100
+                    : null;
+                const estProfit =
+                  row.knownCostCount > 0 ? row.knownCostAsking - row.cost : null;
+                const estMarginPct =
+                  estProfit !== null && row.knownCostAsking > 0
+                    ? (estProfit / row.knownCostAsking) * 100
+                    : null;
+                const marginHealth =
+                  estProfit === null || estMarginPct === null
+                    ? 'unknown'
+                    : estProfit < 0
+                      ? 'loss'
+                      : estMarginPct >= 40
+                        ? 'high'
+                        : estMarginPct >= 15
+                          ? 'healthy'
+                          : 'thin';
+
                 return (
                   <tr key={row.placement}>
                     <td className="py-3.5 pl-5 pr-3 font-semibold text-[var(--pm-ink)]">
@@ -239,11 +325,37 @@ export default function ReportsView({
                     <td className="py-3.5 px-3 text-right font-mono tabular-nums font-semibold text-[var(--pm-ink)]">
                       {formatCurrency(row.market)}
                     </td>
-                    <td className="py-3.5 px-3 text-right font-mono tabular-nums font-semibold text-[var(--pm-accent)]">
-                      {formatCurrency(row.asking)}
+                    <td className="py-3.5 px-3 text-right font-mono tabular-nums">
+                      <div className="font-semibold text-[var(--pm-accent)]">
+                        {formatCurrency(row.asking)}
+                      </div>
+                      {vsMarketPct !== null && (
+                        <div
+                          className={`text-[11px] font-medium ${getMarketDeltaTextClass(
+                            vsMarketPct > 2 ? 'above' : vsMarketPct < -2 ? 'below' : 'at',
+                            'seller'
+                          )}`}
+                        >
+                          {formatSignedPercent(vsMarketPct, 1)} vs mkt
+                        </div>
+                      )}
                     </td>
                     <td className="py-3.5 px-3 text-right font-mono tabular-nums text-[var(--pm-ink-muted)]">
                       {row.knownCostCount > 0 ? formatCurrency(row.cost) : '—'}
+                    </td>
+                    <td className="py-3.5 px-3 text-right font-mono tabular-nums">
+                      {estProfit !== null && estMarginPct !== null ? (
+                        <>
+                          <div className={`text-xs font-semibold ${getMarginTextClass(marginHealth)}`}>
+                            {formatSignedCurrency(estProfit)}
+                          </div>
+                          <div className="text-[11px] text-[var(--pm-ink-muted)]">
+                            {estMarginPct.toFixed(0)}% mgn
+                          </div>
+                        </>
+                      ) : (
+                        <span className="text-xs text-[var(--pm-ink-subtle)]">—</span>
+                      )}
                     </td>
                     <td className="py-3.5 pl-3 pr-5">
                       <div className="flex items-center gap-2">
@@ -334,7 +446,7 @@ export default function ReportsView({
           </div>
 
           {/* Sold Totals Row */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 pt-2">
             <div className="bg-[var(--pm-surface-muted)] rounded-xl p-3.5">
               <p className="text-xs text-[var(--pm-ink-muted)]">Cards Sold</p>
               <p className="mt-0.5 font-mono text-xl font-bold text-[var(--pm-ink)] tabular-nums">
@@ -346,6 +458,20 @@ export default function ReportsView({
               <p className="mt-0.5 font-mono text-xl font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
                 {formatCurrency(soldTotals.revenue)}
               </p>
+              {soldTotals.vsMarketPct !== null && (
+                <p
+                  className={`mt-0.5 font-mono text-[11px] font-semibold tabular-nums ${getMarketDeltaTextClass(
+                    soldTotals.vsMarketPct > 2
+                      ? 'above'
+                      : soldTotals.vsMarketPct < -2
+                        ? 'below'
+                        : 'at',
+                    'seller'
+                  )}`}
+                >
+                  {formatSignedPercent(soldTotals.vsMarketPct, 1)} vs mkt
+                </p>
+              )}
             </div>
             <div className="bg-[var(--pm-surface-muted)] rounded-xl p-3.5">
               <p className="text-xs text-[var(--pm-ink-muted)]">Market at Sale</p>
@@ -358,6 +484,36 @@ export default function ReportsView({
               <p className="mt-0.5 font-mono text-xl font-bold text-[var(--pm-ink)] tabular-nums">
                 {soldTotals.knownCostCount > 0 ? formatCurrency(soldTotals.costBasis) : '—'}
               </p>
+              {soldInRange.length > 0 && (
+                <p className="mt-0.5 font-mono text-[11px] text-[var(--pm-ink-subtle)] tabular-nums">
+                  {soldTotals.knownCostCount}/{soldInRange.length} costed
+                </p>
+              )}
+            </div>
+            <div className="bg-[var(--pm-surface-muted)] rounded-xl p-3.5 col-span-2 lg:col-span-1">
+              <p className="text-xs text-[var(--pm-ink-muted)]">Realized Gain / Margin</p>
+              {soldTotals.realizedProfit !== null && soldTotals.realizedMarginPct !== null ? (
+                <>
+                  <p
+                    className={`mt-0.5 font-mono text-xl font-bold tabular-nums ${getMarginTextClass(
+                      soldTotals.realizedProfit < 0
+                        ? 'loss'
+                        : soldTotals.realizedMarginPct >= 40
+                          ? 'high'
+                          : soldTotals.realizedMarginPct >= 15
+                            ? 'healthy'
+                            : 'thin'
+                    )}`}
+                  >
+                    {formatSignedCurrency(soldTotals.realizedProfit)}
+                  </p>
+                  <p className="mt-0.5 font-mono text-[11px] text-[var(--pm-ink-muted)] tabular-nums">
+                    {soldTotals.realizedMarginPct.toFixed(1)}% gross margin
+                  </p>
+                </>
+              ) : (
+                <p className="mt-0.5 font-mono text-xl font-bold text-[var(--pm-ink-subtle)]">—</p>
+              )}
             </div>
           </div>
         </div>
@@ -368,37 +524,58 @@ export default function ReportsView({
           </div>
         ) : (
           <div className="divide-y divide-[var(--pm-border-subtle)]">
-            {soldInRange.map((card) => (
-              <button
-                key={card.id}
-                type="button"
-                onClick={() => onSelectCard(card.id)}
-                className="w-full px-5 py-3.5 text-left hover:bg-[var(--pm-surface-hover)] flex items-center justify-between gap-4 transition-colors"
-              >
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-baseline gap-x-2">
-                    <span className="font-mono text-xs font-bold text-[var(--pm-ink-muted)]">
-                      {card.id}
-                    </span>
-                    <span className="font-semibold text-sm text-[var(--pm-ink)]">{card.name}</span>
-                    <span className="text-xs text-[var(--pm-ink-muted)]">· {card.set}</span>
+            {soldInRange.map((card) => {
+              const mktCmp = getMarketComparison(card);
+              const margin = getCardMarginMetrics(card);
+
+              return (
+                <button
+                  key={card.id}
+                  type="button"
+                  onClick={() => onSelectCard(card.id)}
+                  className="w-full px-5 py-3.5 text-left hover:bg-[var(--pm-surface-hover)] flex items-center justify-between gap-4 transition-colors"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-baseline gap-x-2">
+                      <span className="font-mono text-xs font-bold text-[var(--pm-ink-muted)]">
+                        {card.id}
+                      </span>
+                      <span className="font-semibold text-sm text-[var(--pm-ink)]">
+                        {card.name}
+                      </span>
+                      <span className="text-xs text-[var(--pm-ink-muted)]">· {card.set}</span>
+                    </div>
+                    <div className="mt-0.5 text-xs text-[var(--pm-ink-subtle)] flex flex-wrap items-center gap-x-2">
+                      <span className="font-mono">{card.sold_date}</span>
+                      {card.sold_txn && <span className="font-mono">· {card.sold_txn}</span>}
+                      {card.sold_note && (
+                        <span className="truncate max-w-md">· {card.sold_note}</span>
+                      )}
+                    </div>
                   </div>
-                  <div className="mt-0.5 text-xs text-[var(--pm-ink-subtle)] flex flex-wrap items-center gap-x-2">
-                    <span className="font-mono">{card.sold_date}</span>
-                    {card.sold_txn && <span className="font-mono">· {card.sold_txn}</span>}
-                    {card.sold_note && <span className="truncate max-w-md">· {card.sold_note}</span>}
+                  <div className="text-right shrink-0">
+                    <div className="font-mono text-sm font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                      {formatCurrency(card.sold_price)}
+                    </div>
+                    <div className="font-mono text-[11px] text-[var(--pm-ink-subtle)] tabular-nums flex items-center justify-end gap-1.5">
+                      <span>Mkt {formatCurrency(card.market_at_sale ?? card.market)}</span>
+                      {mktCmp.position !== 'none' && (
+                        <span className={getMarketDeltaTextClass(mktCmp.position, 'seller')}>
+                          {mktCmp.shortLabel}
+                        </span>
+                      )}
+                    </div>
+                    {margin.profit !== null && margin.marginPct !== null && (
+                      <div
+                        className={`font-mono text-[11px] font-semibold tabular-nums ${getMarginTextClass(margin.health)}`}
+                      >
+                        {formatSignedCurrency(margin.profit)} · {margin.marginPct.toFixed(0)}% mgn
+                      </div>
+                    )}
                   </div>
-                </div>
-                <div className="text-right shrink-0">
-                  <div className="font-mono text-sm font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
-                    {formatCurrency(card.sold_price)}
-                  </div>
-                  <div className="font-mono text-[11px] text-[var(--pm-ink-subtle)] tabular-nums">
-                    Mkt {formatCurrency(card.market_at_sale ?? card.market)}
-                  </div>
-                </div>
-              </button>
-            ))}
+                </button>
+              );
+            })}
           </div>
         )}
       </section>
@@ -548,106 +725,181 @@ export default function ReportsView({
             </div>
           </div>
 
-          <div className="flex items-center gap-1 p-1 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border-subtle)] self-start sm:self-center">
-            {[30, 60, 90].map((d) => (
-              <button
-                key={d}
-                type="button"
-                onClick={() => setAgingThresholdDays(d)}
-                className={`min-h-[34px] px-3 rounded-lg font-mono text-xs font-semibold transition-colors ${
-                  agingThresholdDays === d
-                    ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)]'
-                    : 'text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)]'
-                }`}
-              >
-                {d}d+
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
+            <button
+              type="button"
+              onClick={() => setAgingHighMarginOnly((v) => !v)}
+              aria-pressed={agingHighMarginOnly}
+              className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap ${
+                agingHighMarginOnly
+                  ? 'bg-[#15803D] text-white border-transparent'
+                  : 'bg-[var(--pm-surface-muted)] border-[var(--pm-border)] text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)]'
+              }`}
+            >
+              High Margin 35%+ ({agingInventory.highMarginCount})
+            </button>
+            <div className="flex items-center gap-1 p-1 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border-subtle)]">
+              {[30, 60, 90].map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setAgingThresholdDays(d)}
+                  className={`min-h-[34px] px-3 rounded-lg font-mono text-xs font-semibold transition-colors ${
+                    agingThresholdDays === d
+                      ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)]'
+                      : 'text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)]'
+                  }`}
+                >
+                  {d}d+
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
         {agingInventory.items.length === 0 ? (
           <div className="p-8 text-center text-sm text-[var(--pm-ink-muted)]">
-            No in-stock cards have sat for {agingThresholdDays}+ days. Inventory turnover looks
-            healthy.
+            {agingHighMarginOnly
+              ? `No high-margin (35%+) cards have sat for ${agingThresholdDays}+ days.`
+              : `No in-stock cards have sat for ${agingThresholdDays}+ days. Inventory turnover looks healthy.`}
           </div>
         ) : (
           <div className="divide-y divide-[var(--pm-border-subtle)]">
-            {agingInventory.items.slice(0, 25).map(({ card, daysInStock, suggestedDiscountPrice }) => {
-              const canDiscount =
-                suggestedDiscountPrice < (card.asking_price ?? card.market ?? 0);
-              return (
-                <div
-                  key={card.id}
-                  className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                >
-                  <button
-                    type="button"
-                    onClick={() => onSelectCard(card.id)}
-                    className="min-w-0 text-left flex-1"
-                  >
-                    <div className="flex flex-wrap items-baseline gap-x-2">
-                      <span className="font-mono text-xs font-bold text-[var(--pm-ink-muted)]">
-                        {card.id}
-                      </span>
-                      <span className="font-semibold text-sm text-[var(--pm-ink)] hover:text-[var(--pm-accent)]">
-                        {card.name}
-                      </span>
-                      <span className="font-mono text-xs font-bold text-amber-600 dark:text-amber-400">
-                        {daysInStock}d in stock
-                      </span>
-                    </div>
-                    <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
-                      {card.set} · {card.condition} · {formatPlacement(card.placement)} · Ask{' '}
-                      <span className="font-mono text-[var(--pm-ink)]">
-                        {formatCurrency(card.asking_price)}
-                      </span>{' '}
-                      (Mkt {formatCurrency(card.market)})
-                    </p>
-                  </button>
+            {agingInventory.items
+              .slice(0, 25)
+              .map(
+                ({
+                  card,
+                  daysInStock,
+                  suggestedDiscountPrice,
+                  marginPct,
+                  profit,
+                  discountedMarginPct,
+                  isHighMargin,
+                }) => {
+                  const canDiscount =
+                    suggestedDiscountPrice < (card.asking_price ?? card.market ?? 0);
+                  const discountBelowCost =
+                    discountedMarginPct !== null && discountedMarginPct < 0;
 
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {canDiscount && (
+                  return (
+                    <div
+                      key={card.id}
+                      className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
                       <button
                         type="button"
-                        onClick={() =>
-                          onUpdateCard(
-                            {
-                              ...card,
-                              asking_price: suggestedDiscountPrice,
-                              label_status: 'pending',
-                            },
-                            `Marked ${card.id} down to ${formatCurrency(suggestedDiscountPrice)} and queued label reprint.`
-                          )
-                        }
-                        className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                        onClick={() => onSelectCard(card.id)}
+                        className="min-w-0 text-left flex-1"
                       >
-                        <Tag className="w-3.5 h-3.5" />
-                        -10% ({formatCurrency(suggestedDiscountPrice)}) &amp; Label
+                        <div className="flex flex-wrap items-baseline gap-x-2">
+                          <span className="font-mono text-xs font-bold text-[var(--pm-ink-muted)]">
+                            {card.id}
+                          </span>
+                          <span className="font-semibold text-sm text-[var(--pm-ink)] hover:text-[var(--pm-accent)]">
+                            {card.name}
+                          </span>
+                          <span className="font-mono text-xs font-bold text-amber-600 dark:text-amber-400">
+                            {daysInStock}d in stock
+                          </span>
+                          {isHighMargin && marginPct !== null && (
+                            <span className="font-mono text-xs font-semibold text-[#15803D] dark:text-[#4ADE80]">
+                              · {marginPct.toFixed(0)}% mgn (discount room)
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
+                          {card.set} · {card.condition} · {formatPlacement(card.placement)} · Ask{' '}
+                          <span className="font-mono text-[var(--pm-ink)]">
+                            {formatCurrency(card.asking_price)}
+                          </span>{' '}
+                          (Mkt {formatCurrency(card.market)})
+                          {marginPct !== null && profit !== null && (
+                            <>
+                              {' '}
+                              · Cost{' '}
+                              <span className="font-mono text-[var(--pm-ink)]">
+                                {formatCurrency(card.cost_basis)}
+                              </span>{' '}
+                              <span
+                                className={`font-mono font-semibold ${getMarginTextClass(
+                                  profit < 0
+                                    ? 'loss'
+                                    : marginPct >= 40
+                                      ? 'high'
+                                      : marginPct >= 15
+                                        ? 'healthy'
+                                        : 'thin'
+                                )}`}
+                              >
+                                ({formatSignedCurrency(profit)} · {marginPct.toFixed(0)}% mgn)
+                              </span>
+                            </>
+                          )}
+                        </p>
                       </button>
-                    )}
-                    {card.placement !== 'bulk_bin' && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateCard(
-                            {
-                              ...card,
-                              placement: 'bulk_bin',
-                            },
-                            `Moved ${card.id} to Bulk Bin.`
-                          )
-                        }
-                        className="min-h-[36px] px-3 rounded-xl border border-[var(--pm-border)] hover:bg-[var(--pm-surface-hover)] text-xs font-semibold text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
-                      >
-                        <Archive className="w-3.5 h-3.5" />
-                        Move to Bin
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {canDiscount && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateCard(
+                                {
+                                  ...card,
+                                  asking_price: suggestedDiscountPrice,
+                                  label_status: 'pending',
+                                },
+                                `Marked ${card.id} down to ${formatCurrency(suggestedDiscountPrice)} and queued label reprint.`
+                              )
+                            }
+                            title={
+                              discountBelowCost
+                                ? 'Warning: -10% markdown drops below recorded cost basis'
+                                : discountedMarginPct !== null
+                                  ? `Leaves ${discountedMarginPct.toFixed(0)}% gross margin after markdown`
+                                  : undefined
+                            }
+                            className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                              discountBelowCost
+                                ? 'bg-red-500/10 border-red-500/40 text-[#B91C1C] dark:text-[#F87171] hover:bg-red-500/20'
+                                : 'bg-[var(--pm-surface-muted)] border-[var(--pm-border)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] text-[var(--pm-ink)]'
+                            }`}
+                          >
+                            <Tag className="w-3.5 h-3.5" />
+                            -10% ({formatCurrency(suggestedDiscountPrice)})
+                            {discountedMarginPct !== null && (
+                              <span className="font-mono opacity-80">
+                                {discountedMarginPct >= 0
+                                  ? `· ${discountedMarginPct.toFixed(0)}%`
+                                  : '· loss'}
+                              </span>
+                            )}
+                          </button>
+                        )}
+                        {card.placement !== 'bulk_bin' && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateCard(
+                                {
+                                  ...card,
+                                  placement: 'bulk_bin',
+                                },
+                                `Moved ${card.id} to Bulk Bin.`
+                              )
+                            }
+                            className="min-h-[36px] px-3 rounded-xl border border-[var(--pm-border)] hover:bg-[var(--pm-surface-hover)] text-xs font-semibold text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                          >
+                            <Archive className="w-3.5 h-3.5" />
+                            Move to Bin
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
+              )}
             {agingInventory.items.length > 25 && (
               <div className="px-5 py-3 text-xs text-[var(--pm-ink-muted)] bg-[var(--pm-surface-muted)]/40">
                 Showing top 25 longest-held cards of {agingInventory.items.length} aged{' '}

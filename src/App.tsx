@@ -11,7 +11,6 @@ import {
   PlusCircle,
   Printer,
   QrCode,
-  RotateCcw,
   Shield,
   Upload,
   AlertCircle,
@@ -76,7 +75,6 @@ import type {
 } from './types/catalog';
 import {
   LOCAL_STORAGE_KEY,
-  SAMPLE_CATALOG_URL,
   formatCurrency,
   isLocatedCard,
   todayISO,
@@ -153,6 +151,17 @@ const OnboardingWizardModal = lazy(() => import('./components/OnboardingWizardMo
 const HelpCenterModal = lazy(() => import('./components/HelpCenterModal'));
 const ReleasePublisherModal = lazy(() => import('./components/ReleasePublisherModal'));
 
+const LOCAL_OWNER_UID_KEY = 'cardpax_local_owner_uid_v1';
+
+function createBlankCatalog(): CardPaxCatalog {
+  return {
+    schema: 'cardpax-inventory-v1',
+    counters: { card_seq: 1, bin_seq: 1, slab_seq: 1 },
+    cards: [],
+    bulk_boxes: [],
+  };
+}
+
 interface ToastState {
   type: 'success' | 'error';
   message: string;
@@ -167,7 +176,7 @@ export default function App() {
   const [previewCard, setPreviewCard] = useState<CardRecord | null>(null);
   const [sessionSales, setSessionSales] = useState<SessionSale[]>([]);
   const [toast, setToast] = useState<ToastState | null>(null);
-  const [sourceFilename, setSourceFilename] = useState<string>('Sample export');
+  const [sourceFilename, setSourceFilename] = useState<string>('New Database');
   const [setMappings, setSetMappings] = useState<SetMappingMap>(() => loadSetMappings());
   const [pricingRules, setPricingRules] = useState<PricingRules>(() => loadPricingRules());
   const [priceLabelNotices, setPriceLabelNotices] = useState<PriceLabelNoticeMap>(() =>
@@ -235,6 +244,8 @@ export default function App() {
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const cloudUidRef = useRef<string | null>(null);
   const cloudReadyRef = useRef(false);
+  const wasSignedInRef = useRef(false);
+  const localDataOwnerRef = useRef<'blank' | 'offline_user' | string>('blank');
   const applyingRemoteThemeRef = useRef(false);
   const themeSyncTimerRef = useRef<number | null>(null);
 
@@ -357,6 +368,8 @@ export default function App() {
 
   // Debounce localStorage serialization so burst Firestore snapshots / rapid edits write once cleanly
   const persistCatalog = useCallback((next: CardPaxCatalog) => {
+    const ownerTag = cloudUidRef.current || 'offline_user';
+    localDataOwnerRef.current = ownerTag;
     pendingPersistRef.current = next;
     if (persistTimerRef.current) {
       window.clearTimeout(persistTimerRef.current);
@@ -368,72 +381,72 @@ export default function App() {
       if (!payload) return;
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(payload));
+        localStorage.setItem(LOCAL_OWNER_UID_KEY, ownerTag);
       } catch {
         // Large catalogs may exceed localStorage quota; keep seamlessly in memory
       }
     }, 250);
   }, []);
 
-  const loadSampleCatalog = useCallback(async (announce = false) => {
-    setLoading(true);
+  // Clears all cached user inventory from memory and browser storage so sign-out / account switching never leaks data
+  const clearLocalSessionCache = useCallback(() => {
+    if (persistTimerRef.current) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    pendingPersistRef.current = null;
+    localDataOwnerRef.current = 'blank';
+    const blank = createBlankCatalog();
+    setCatalog(blank);
     setLoadError(null);
+    setSourceFilename('New Database');
+    setSelectedCardId(null);
+    setPreviewCard(null);
+    setSessionSales([]);
+    setCardVerifications({});
+    setCustomCardPhotos({});
+    setSetMappings({});
+    setPriceLabelNotices({});
+    setNotifications([]);
+    setDailyAudit({ running: false, current: 0, total: 0, lastRunAt: null });
     try {
-      const res = await fetch(SAMPLE_CATALOG_URL);
-      if (!res.ok) {
-        throw new Error(`Could not load sample catalog (${res.status}).`);
-      }
-      const raw = await res.json();
-      const validated = validateCatalogJson(raw);
-      if (!validated.valid) {
-        throw new Error(validated.error);
-      }
-      setCatalog(validated.catalog);
-      setSourceFilename('Sample export');
-      setSelectedCardId(null);
-      setSessionSales([]);
-      try {
-        localStorage.removeItem(LOCAL_STORAGE_KEY);
-      } catch {
-        // ignore
-      }
-      if (announce) {
-        showToast(`Loaded sample catalog (${validated.catalog.cards.length} cards)`);
-      }
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Failed to load catalog JSON.');
-    } finally {
-      setLoading(false);
+      localStorage.removeItem(LOCAL_STORAGE_KEY);
+      localStorage.removeItem(LOCAL_OWNER_UID_KEY);
+    } catch {
+      // ignore
     }
-  }, [showToast]);
+    saveCardVerifications({});
+    saveCustomCardPhotos({});
+    saveSetMappings({});
+    savePriceLabelNotices({});
+    saveNotifications([]);
+    saveLastDailyAuditAt(null);
+  }, []);
 
-  // Initial load: check localStorage first, otherwise load bundled sample file immediately
+  // Initial load: start with a clean empty database unless this browser has explicit offline-only edits
   useEffect(() => {
-    let cancelled = false;
-    async function init() {
-      try {
-        const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          const validated = validateCatalogJson(parsed);
-          if (validated.valid && !cancelled) {
-            setCatalog(validated.catalog);
-            setSourceFilename('Browser session');
-            setLoading(false);
-            return;
-          }
+    try {
+      const savedOwner = localStorage.getItem(LOCAL_OWNER_UID_KEY);
+      const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
+      if (saved && savedOwner === 'offline_user') {
+        const parsed = JSON.parse(saved);
+        const validated = validateCatalogJson(parsed);
+        if (validated.valid) {
+          localDataOwnerRef.current = 'offline_user';
+          setCatalog(validated.catalog);
+          setSourceFilename('Local Browser Session');
+          setLoading(false);
+          return;
         }
-      } catch {
-        // Fall through to sample load
       }
-      if (!cancelled) {
-        await loadSampleCatalog(false);
-      }
+    } catch {
+      // Fall through to clean blank database
     }
-    init();
-    return () => {
-      cancelled = true;
-    };
-  }, [loadSampleCatalog]);
+    localDataOwnerRef.current = 'blank';
+    setCatalog(createBlankCatalog());
+    setSourceFilename('New Database');
+    setLoading(false);
+  }, []);
 
   // Helper to run background cloud mutations safely without interrupting local-first responsiveness
   const runCloudWrite = useCallback(
@@ -493,14 +506,21 @@ export default function App() {
         setWhatsNewRelease(null);
         lastBetaNoticeUidRef.current = null;
         setBetaNoticeOpen(false);
-      } else if (lastBetaNoticeUidRef.current !== user.uid) {
-        lastBetaNoticeUidRef.current = user.uid;
-        setBetaNoticeOpen(true);
+        if (wasSignedInRef.current) {
+          wasSignedInRef.current = false;
+          clearLocalSessionCache();
+        }
+      } else {
+        wasSignedInRef.current = true;
+        if (lastBetaNoticeUidRef.current !== user.uid) {
+          lastBetaNoticeUidRef.current = user.uid;
+          setBetaNoticeOpen(true);
+        }
       }
       setAuthReady(true);
     });
     return () => unsub();
-  }, []);
+  }, [clearLocalSessionCache]);
 
   // Real-time Release Update & Force Sign-Out listener (active whenever signed in)
   useEffect(() => {
@@ -599,7 +619,16 @@ export default function App() {
           cloudReadyRef.current = true;
           setSourceFilename(`Live Shared DB (${sharedConnection.workspaceName})`);
         } else {
-          const localSeed = catalogRef.current
+          const hasOfflineUserCards =
+            localDataOwnerRef.current === 'offline_user' &&
+            Boolean(
+              catalogRef.current &&
+                (catalogRef.current.cards.length > 0 ||
+                  (catalogRef.current.bulk_boxes?.length ?? 0) > 0)
+            );
+
+          // Always start brand-new accounts on a clean private database unless this browser has explicit offline user edits
+          const localSeed = hasOfflineUserCards && catalogRef.current
             ? {
                 catalog: catalogRef.current,
                 verifications: verificationsRef.current,
@@ -609,7 +638,26 @@ export default function App() {
                 lastDailyAuditAt: lastAuditAtRef.current,
                 workspaceName: workspaceNameRef.current,
               }
-            : null;
+            : {
+                catalog: createBlankCatalog(),
+                verifications: {},
+                setMappings: {},
+                customPhotos: {},
+                themePrefs: themePrefsRef.current,
+                lastDailyAuditAt: null,
+                workspaceName: workspaceNameRef.current,
+              };
+
+          if (
+            localDataOwnerRef.current !== targetWorkspaceUid &&
+            !hasOfflineUserCards
+          ) {
+            setCatalog(createBlankCatalog());
+            setCardVerifications({});
+            setCustomCardPhotos({});
+            setSetMappings({});
+            setPriceLabelNotices({});
+          }
 
           const { migrated, migratedCardsCount } = await ensureUserWorkspaceAndMigrate(
             cloudUser!,
@@ -619,6 +667,7 @@ export default function App() {
 
           cloudUidRef.current = targetWorkspaceUid;
           cloudReadyRef.current = true;
+          localDataOwnerRef.current = targetWorkspaceUid;
           setSourceFilename(`Cloud Sync (${cloudUser!.email || 'Google'})`);
 
           if (migrated && migratedCardsCount > 0) {
@@ -782,12 +831,12 @@ export default function App() {
   const handleCloudSignOut = useCallback(async () => {
     try {
       await signOutFromCloud();
-      setSourceFilename('Browser session');
-      showToast('Signed out — your local catalog remains available on this device');
+      clearLocalSessionCache();
+      showToast('Signed out cleanly — your cloud catalog remains safely backed up in your account.');
     } catch {
       showToast('Could not sign out cleanly. Please try again.', 'error');
     }
-  }, [showToast]);
+  }, [clearLocalSessionCache, showToast]);
 
   const handleConnectedSharedWorkspace = useCallback(
     (conn: SharedWorkspaceConnection) => {
@@ -2016,6 +2065,23 @@ export default function App() {
     [updateCatalog, showToast, runCloudWrite]
   );
 
+  const handleCreateBulkBoxFromCards = useCallback(
+    (box: BulkBoxRecord, updatedCards: CardRecord[], toastMessage: string) => {
+      const map = new Map(updatedCards.map((c) => [c.id, c]));
+      updateCatalog((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) => map.get(c.id) ?? c),
+        bulk_boxes: [...(prev.bulk_boxes ?? []), box],
+      }));
+      runCloudWrite(async (uid, role) => {
+        await syncUpsertBulkBox(uid, box, role);
+        await syncUpsertCardsBatch(uid, updatedCards, role);
+      });
+      showToast(toastMessage);
+    },
+    [updateCatalog, showToast, runCloudWrite]
+  );
+
   const selectedCard = useMemo(() => {
     if (!catalog || !selectedCardId) return null;
     return catalog.cards.find((c) => c.id === selectedCardId) ?? null;
@@ -2388,10 +2454,10 @@ export default function App() {
             <div className="mt-5 flex items-center justify-center gap-3">
               <button
                 type="button"
-                onClick={() => loadSampleCatalog(true)}
+                onClick={clearLocalSessionCache}
                 className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-sm font-semibold transition-colors"
               >
-                Retry Sample
+                Start Blank Database
               </button>
               <button
                 type="button"
@@ -2414,9 +2480,11 @@ export default function App() {
             {activeView === 'catalog' && (
               <CatalogView
                 cards={catalog.cards}
+                bulkBoxes={catalog.bulk_boxes ?? []}
                 quarantinedCardIds={quarantinedCardIds}
                 dailyAuditRunning={dailyAudit.running}
                 pricingRules={pricingRules}
+                canViewCostBasis={permissions.canViewCostBasis}
                 onSelectCard={setSelectedCardId}
                 onPreviewCard={setPreviewCard}
                 onGoToIntake={() => setActiveView('intake')}
@@ -2425,6 +2493,7 @@ export default function App() {
                 onOpenSetMappings={() => setSetMappingModalOpen(true)}
                 onOpenWorkbenchReview={openWorkbenchReview}
                 onBatchUpdateCards={handleBatchUpdateCards}
+                onCreateBulkBoxFromCards={handleCreateBulkBoxFromCards}
               />
             )}
 
@@ -2535,14 +2604,9 @@ export default function App() {
                 {catalog.counters.slab_seq}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => loadSampleCatalog(true)}
-              className="text-xs font-medium text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)] flex items-center gap-1.5 transition-colors"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Reload Sample Dataset
-            </button>
+            <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
+              {cloudUser ? 'Private Cloud Session' : 'Local Session'}
+            </span>
           </div>
         </footer>
       )}

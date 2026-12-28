@@ -340,7 +340,7 @@ export default function CloudAccountMenu({
                 className="w-full min-h-[38px] px-3 rounded-xl border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
               >
                 <LogOut className="w-3.5 h-3.5" />
-                Sign Out (Keep Local Copy)
+                Sign Out
               </button>
             </div>
           </div>,
