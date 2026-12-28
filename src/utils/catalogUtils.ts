@@ -154,7 +154,7 @@ export function appendPriceHistory(
 export function extractCardIdFromScan(raw: string): string {
   const cleaned = raw.trim().toUpperCase();
   if (!cleaned) return '';
-  const match = cleaned.match(/\b(CPX|BIN|SLB)-\d{3,6}\b/);
+  const match = cleaned.match(/\b(CPX|BIN|SLB|MLP)-\d{3,6}\b/);
   if (match) {
     return match[0];
   }
@@ -244,6 +244,120 @@ export function computeInStockTotals(cards: CardRecord[]): InventoryTotals {
     totalAsking,
     totalKnownCostBasis,
     knownCostCount,
+  };
+}
+
+export interface CatalogVerificationMetrics {
+  totalCards: number;
+  locatedCards: number;
+  unlocatedCards: number;
+  inStockCount: number;
+  onHoldCount: number;
+  soldCount: number;
+  writtenOffCount: number;
+  otherStatusCount: number;
+  inStockMarketTotal: number;
+  inStockBasisTotal: number;
+  allCardsMarketTotal: number;
+  allCardsBasisTotal: number;
+  nullCostBasisCount: number;
+  bulkBoxCount: number;
+  duplicateIds: string[];
+  schema: string;
+  counters: {
+    card_seq: number;
+    bin_seq: number;
+    slab_seq: number;
+    extras: Record<string, unknown>;
+  };
+}
+
+export function computeCatalogVerificationMetrics(
+  catalog: CardPaxCatalog
+): CatalogVerificationMetrics {
+  let locatedCards = 0;
+  let unlocatedCards = 0;
+  let inStockCount = 0;
+  let onHoldCount = 0;
+  let soldCount = 0;
+  let writtenOffCount = 0;
+  let otherStatusCount = 0;
+  let inStockMarketTotal = 0;
+  let inStockBasisTotal = 0;
+  let allCardsMarketTotal = 0;
+  let allCardsBasisTotal = 0;
+  let nullCostBasisCount = 0;
+
+  const seenIds = new Set<string>();
+  const duplicateIds: string[] = [];
+
+  for (const card of catalog.cards) {
+    const id = typeof card.id === 'string' ? card.id : '';
+    if (id) {
+      if (seenIds.has(id)) {
+        duplicateIds.push(id);
+      } else {
+        seenIds.add(id);
+      }
+    }
+
+    const located = isLocatedCard(card);
+    if (located) locatedCards += 1;
+    else unlocatedCards += 1;
+
+    const mkt = typeof card.market === 'number' && Number.isFinite(card.market) ? card.market : 0;
+    const hasBasis = typeof card.cost_basis === 'number' && Number.isFinite(card.cost_basis);
+    const basis = hasBasis ? (card.cost_basis as number) : 0;
+    if (!hasBasis) nullCostBasisCount += 1;
+
+    allCardsMarketTotal += mkt;
+    allCardsBasisTotal += basis;
+
+    if (located && card.status === 'in_stock') {
+      inStockCount += 1;
+      inStockMarketTotal += mkt;
+      inStockBasisTotal += basis;
+    } else if (card.status === 'on_hold') {
+      onHoldCount += 1;
+    } else if (card.status === 'sold') {
+      soldCount += 1;
+    } else if (card.status === 'written_off') {
+      writtenOffCount += 1;
+    } else if (card.status !== 'in_stock') {
+      otherStatusCount += 1;
+    }
+  }
+
+  const extras: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(catalog.counters || {})) {
+    if (k !== 'card_seq' && k !== 'bin_seq' && k !== 'slab_seq') {
+      extras[k] = v;
+    }
+  }
+
+  return {
+    totalCards: catalog.cards.length,
+    locatedCards,
+    unlocatedCards,
+    inStockCount,
+    onHoldCount,
+    soldCount,
+    writtenOffCount,
+    otherStatusCount,
+    inStockMarketTotal,
+    inStockBasisTotal,
+    allCardsMarketTotal,
+    allCardsBasisTotal,
+    nullCostBasisCount,
+    bulkBoxCount: catalog.bulk_boxes?.length ?? 0,
+    duplicateIds,
+    schema: catalog.schema || 'unknown',
+    counters: {
+      card_seq: catalog.counters?.card_seq ?? 0,
+      bin_seq: catalog.counters?.bin_seq ?? 0,
+      slab_seq: catalog.counters?.slab_seq ?? 0,
+      extras,
+    },
   };
 }
 

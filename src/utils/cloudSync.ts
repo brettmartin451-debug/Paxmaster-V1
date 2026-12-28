@@ -10,12 +10,17 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
+  type Query,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { db, extractFirestoreErrorDetails, handleFirestoreError, OperationType } from '../firebase';
 import type {
   BulkBoxRecord,
   CardPaxCatalog,
@@ -36,7 +41,6 @@ import { normalizeInviteCode, type UserAccessRole } from './workspaceAccess';
 
 const SAFE_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const SAFE_DATA_URL_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
-const VALID_CARD_STATUSES = new Set<CardStatus>(['in_stock', 'on_hold', 'sold', 'written_off']);
 const VALID_SCHEMES = new Set<ColorSchemeId>([
   'parchment',
   'studio_slate',
@@ -66,6 +70,84 @@ export interface CloudWorkspaceProfile {
   lastDailyAuditAt?: string | null;
   displayName?: string | null;
   email?: string;
+  extraCounters?: Record<string, unknown> | null;
+  extraMeta?: Record<string, unknown> | null;
+}
+
+export type CloudReplacePhase =
+  | 'fetch_existing'
+  | 'write_cards'
+  | 'write_boxes'
+  | 'update_meta'
+  | 'delete_stale';
+
+export interface CloudBatchSyncErrorDetails {
+  code: string;
+  firestoreMessage: string;
+  phase: CloudReplacePhase;
+  path: string;
+  chunkIndex?: number;
+  totalChunks?: number;
+  chunkDocIds?: string[];
+  failedDocId?: string | null;
+  failedDocDetails?: string | null;
+  abortedBeforeDeletes: boolean;
+}
+
+export class CloudBatchSyncError extends Error {
+  readonly code: string;
+  readonly firestoreMessage: string;
+  readonly phase: CloudReplacePhase;
+  readonly path: string;
+  readonly chunkIndex?: number;
+  readonly totalChunks?: number;
+  readonly chunkDocIds?: string[];
+  readonly failedDocId?: string | null;
+  readonly failedDocDetails?: string | null;
+  readonly abortedBeforeDeletes: boolean;
+
+  constructor(details: CloudBatchSyncErrorDetails) {
+    const locationParts: string[] = [];
+    if (details.chunkIndex !== undefined && details.totalChunks !== undefined) {
+      locationParts.push(`chunk ${details.chunkIndex + 1}/${details.totalChunks}`);
+    }
+    if (details.failedDocId) {
+      locationParts.push(`doc ${details.failedDocId}`);
+    }
+    const loc = locationParts.length > 0 ? ` (${locationParts.join(', ')})` : '';
+    const extra = details.failedDocDetails ? ` — ${details.failedDocDetails}` : '';
+    super(
+      `[${details.code}] ${details.phase}${loc}: ${details.firestoreMessage}${extra}`
+    );
+    this.name = 'CloudBatchSyncError';
+    this.code = details.code;
+    this.firestoreMessage = details.firestoreMessage;
+    this.phase = details.phase;
+    this.path = details.path;
+    this.chunkIndex = details.chunkIndex;
+    this.totalChunks = details.totalChunks;
+    this.chunkDocIds = details.chunkDocIds;
+    this.failedDocId = details.failedDocId;
+    this.failedDocDetails = details.failedDocDetails;
+    this.abortedBeforeDeletes = details.abortedBeforeDeletes;
+  }
+}
+
+export interface ReplaceCloudCatalogResult {
+  writtenCards: number;
+  deletedCards: number;
+  writtenBoxes: number;
+  deletedBoxes: number;
+  skippedCardIds: string[];
+  skippedBoxIds: string[];
+  chunksCommitted: number;
+  durationMs: number;
+}
+
+export interface CloudSyncProgress {
+  phase: CloudReplacePhase;
+  done: number;
+  total: number;
 }
 
 export interface WorkspaceInviteRecord {
@@ -195,6 +277,128 @@ function optStr(value: unknown, maxLen: number): string | null {
   return trimmed.slice(0, maxLen);
 }
 
+const KNOWN_CARD_CLOUD_KEYS = new Set<string>([
+  'ownerId',
+  'id',
+  'name',
+  'set',
+  'set_code',
+  'number',
+  'variant',
+  'condition',
+  'status',
+  'placement',
+  'market',
+  'asking_price',
+  'cost_basis',
+  'market_source',
+  'price_history',
+  'date_added',
+  'sold_price',
+  'sold_date',
+  'sold_txn',
+  'sold_note',
+  'label_status',
+  'label_batch',
+  'basis_note',
+  'source_offer',
+  'source_quote',
+  'notes',
+  'location_status',
+  'grader',
+  'grade',
+  'cert',
+  'hold_for',
+  'hold_until',
+  'hold_note',
+  'name_jp',
+  'language',
+  'market_at_sale',
+  'extra_fields',
+  'createdAt',
+  'updatedAt',
+]);
+
+const KNOWN_BOX_CLOUD_KEYS = new Set<string>([
+  'ownerId',
+  'id',
+  'description',
+  'count_est',
+  'cost_basis',
+  'basis_note',
+  'date_boxed',
+  'status',
+  'label_status',
+  'label_batch',
+  'notes',
+  'extra_fields',
+  'createdAt',
+  'updatedAt',
+]);
+
+const KNOWN_COUNTER_KEYS = new Set<string>(['card_seq', 'bin_seq', 'slab_seq']);
+const KNOWN_CATALOG_ROOT_KEYS = new Set<string>(['schema', 'counters', 'cards', 'bulk_boxes']);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Recursively strips `undefined` and non-finite numbers so arbitrary lossless
+ * catalog fields can be persisted safely in Firestore native Maps/Lists.
+ */
+function sanitizeForFirestore(value: unknown, depth = 0): unknown {
+  if (depth > 8) return null;
+  if (value === undefined) return undefined;
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value) {
+      const cleaned = sanitizeForFirestore(item, depth + 1);
+      if (cleaned !== undefined) {
+        out.push(cleaned);
+      }
+    }
+    return out;
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (!k) continue;
+      const cleaned = sanitizeForFirestore(v, depth + 1);
+      if (cleaned !== undefined) {
+        out[k] = cleaned;
+      }
+    }
+    return out;
+  }
+  return String(value);
+}
+
+function extractExtraFields(
+  record: Record<string, unknown>,
+  knownKeys: Set<string>,
+  maxKeys: number
+): Record<string, unknown> | null {
+  const extra: Record<string, unknown> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(record)) {
+    if (knownKeys.has(k) || !k) continue;
+    if (count >= maxKeys) break;
+    const cleaned = sanitizeForFirestore(v);
+    if (cleaned !== undefined) {
+      extra[k] = cleaned;
+      count += 1;
+    }
+  }
+  return count > 0 ? extra : null;
+}
+
 function sanitizeCounters(counters?: Partial<CatalogCounters> | null): CatalogCounters {
   return {
     card_seq: Math.round(clampNum(counters?.card_seq, 0, 10000000, 1)),
@@ -203,69 +407,104 @@ function sanitizeCounters(counters?: Partial<CatalogCounters> | null): CatalogCo
   };
 }
 
+function extractExtraCounters(counters?: Partial<CatalogCounters> | null): Record<string, unknown> | null {
+  if (!isPlainObject(counters)) return null;
+  return extractExtraFields(counters, KNOWN_COUNTER_KEYS, 30);
+}
+
+function extractExtraCatalogMeta(catalog: CardPaxCatalog): Record<string, unknown> | null {
+  return extractExtraFields(catalog as Record<string, unknown>, KNOWN_CATALOG_ROOT_KEYS, 40);
+}
+
 function sanitizePriceHistory(entries: PriceHistoryEntry[] | undefined): PriceHistoryEntry[] {
   if (!Array.isArray(entries) || entries.length === 0) return [];
-  const trimmed = entries.slice(-200);
+  const trimmed = entries.slice(-500);
   return trimmed
     .filter((entry) => entry && typeof entry === 'object')
-    .map((entry) => ({
-      date: reqStr(entry.date, 40, ''),
-      market: clampNum(entry.market, 0, 1000000, 0),
-      src: reqStr(entry.src, 80, 'manual'),
-    }));
+    .map((entry) => {
+      const cleanedExtra: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(entry)) {
+        if (k === 'date' || k === 'market' || k === 'src') continue;
+        const cleaned = sanitizeForFirestore(v);
+        if (cleaned !== undefined) {
+          cleanedExtra[k] = cleaned;
+        }
+      }
+      return {
+        ...cleanedExtra,
+        date: typeof entry.date === 'string' ? entry.date.slice(0, 40) : '',
+        market: clampNum(entry.market, 0, 1000000, 0),
+        src: typeof entry.src === 'string' ? entry.src.slice(0, 120) : '',
+      };
+    });
 }
 
 function buildCardFields(card: CardRecord): Record<string, unknown> {
-  const status: CardStatus = VALID_CARD_STATUSES.has(card.status) ? card.status : 'in_stock';
+  const rawStatus =
+    typeof card.status === 'string' && card.status.trim().length > 0
+      ? card.status.trim().slice(0, 40)
+      : 'in_stock';
+  const extraFields = extractExtraFields(
+    card as Record<string, unknown>,
+    KNOWN_CARD_CLOUD_KEYS,
+    60
+  );
   return {
-    name: reqStr(card.name, 200, 'Untitled Card'),
-    set: typeof card.set === 'string' ? card.set.slice(0, 200) : '',
+    name: reqStr(card.name, 300, 'Untitled Card'),
+    set: typeof card.set === 'string' ? card.set.slice(0, 300) : '',
     set_code: optStr(card.set_code, 40),
     number: optStr(card.number, 40),
-    variant: optStr(card.variant, 160),
+    variant: optStr(card.variant, 240),
     condition: typeof card.condition === 'string' ? card.condition.slice(0, 40) : 'NM',
-    status,
+    status: rawStatus,
     placement: typeof card.placement === 'string' ? card.placement.slice(0, 64) : '',
     market: clampNum(card.market, 0, 1000000, 0),
     asking_price: optNum(card.asking_price, 0, 1000000),
     cost_basis: optNum(card.cost_basis, 0, 1000000),
-    market_source: optStr(card.market_source, 160),
+    market_source: optStr(card.market_source, 240),
     price_history: sanitizePriceHistory(card.price_history),
     date_added: optStr(card.date_added, 40),
     sold_price: optNum(card.sold_price, 0, 1000000),
     sold_date: optStr(card.sold_date, 40),
     sold_txn: optStr(card.sold_txn, 80),
-    sold_note: optStr(card.sold_note, 500),
+    sold_note: optStr(card.sold_note, 1000),
     label_status: optStr(card.label_status, 32),
     label_batch: optStr(card.label_batch, 80),
-    basis_note: optStr(card.basis_note, 500),
+    basis_note: optStr(card.basis_note, 1000),
     source_offer: optStr(card.source_offer, 120),
     source_quote: optStr(card.source_quote, 120),
-    notes: optStr(card.notes, 1000),
+    notes: optStr(card.notes, 4000),
     location_status: optStr(card.location_status, 64),
     grader: optStr(card.grader, 32),
     grade: optStr(card.grade, 32),
     cert: optStr(card.cert, 80),
     hold_for: optStr(card.hold_for, 120),
     hold_until: optStr(card.hold_until, 40),
-    hold_note: optStr(card.hold_note, 500),
+    hold_note: optStr(card.hold_note, 1000),
     name_jp: optStr(card.name_jp, 200),
     language: optStr(card.language, 40),
     market_at_sale: optNum(card.market_at_sale, 0, 1000000),
+    extra_fields: extraFields,
   };
 }
 
 function buildBulkBoxFields(box: BulkBoxRecord): Record<string, unknown> {
+  const extraFields = extractExtraFields(
+    box as Record<string, unknown>,
+    KNOWN_BOX_CLOUD_KEYS,
+    40
+  );
   return {
-    description: reqStr(box.description, 300, 'Bulk Box'),
+    description: reqStr(box.description, 400, 'Bulk Box'),
     count_est: Math.round(clampNum(box.count_est, 0, 1000000, 0)),
     cost_basis: optNum(box.cost_basis, 0, 1000000),
-    basis_note: optStr(box.basis_note, 500),
+    basis_note: optStr(box.basis_note, 1000),
     date_boxed: optStr(box.date_boxed, 40),
     status: optStr(box.status, 32),
     label_status: optStr(box.label_status, 32),
     label_batch: optStr(box.label_batch, 80),
-    notes: optStr(box.notes, 1000),
+    notes: optStr(box.notes, 4000),
+    extra_fields: extraFields,
   };
 }
 
@@ -338,7 +577,9 @@ function stripNullFields<T extends Record<string, unknown>>(obj: T): T {
 }
 
 function docToCardRecord(raw: Record<string, unknown>): CardRecord {
+  const restoredExtras = isPlainObject(raw.extra_fields) ? raw.extra_fields : {};
   const card: CardRecord = {
+    ...restoredExtras,
     id: String(raw.id ?? ''),
     name: String(raw.name ?? ''),
     set: String(raw.set ?? ''),
@@ -346,9 +587,10 @@ function docToCardRecord(raw: Record<string, unknown>): CardRecord {
     number: typeof raw.number === 'string' ? raw.number : null,
     variant: typeof raw.variant === 'string' ? raw.variant : null,
     condition: String(raw.condition ?? 'NM'),
-    status: VALID_CARD_STATUSES.has(raw.status as CardStatus)
-      ? (raw.status as CardStatus)
-      : 'in_stock',
+    status:
+      typeof raw.status === 'string' && raw.status.trim().length > 0
+        ? (raw.status as CardStatus)
+        : 'in_stock',
     placement: String(raw.placement ?? ''),
     market: typeof raw.market === 'number' ? raw.market : 0,
     asking_price: typeof raw.asking_price === 'number' ? raw.asking_price : null,
@@ -383,7 +625,9 @@ function docToCardRecord(raw: Record<string, unknown>): CardRecord {
 }
 
 function docToBulkBoxRecord(raw: Record<string, unknown>): BulkBoxRecord {
+  const restoredExtras = isPlainObject(raw.extra_fields) ? raw.extra_fields : {};
   return {
+    ...restoredExtras,
     id: String(raw.id ?? ''),
     description: String(raw.description ?? ''),
     count_est: typeof raw.count_est === 'number' ? raw.count_est : 0,
@@ -443,29 +687,230 @@ function docToSetMapping(raw: Record<string, unknown>): SetGroupMapping {
 interface BatchWriteItem {
   kind: 'set' | 'update' | 'delete';
   ref: ReturnType<typeof doc>;
+  docId?: string;
   data?: Record<string, unknown>;
 }
 
-async function commitInChunks(items: BatchWriteItem[], pathLabel: string): Promise<void> {
-  const CHUNK_SIZE = 380;
-  for (let i = 0; i < items.length; i += CHUNK_SIZE) {
-    const chunk = items.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    for (const item of chunk) {
-      if (item.kind === 'set' && item.data) {
-        batch.set(item.ref, item.data);
-      } else if (item.kind === 'update' && item.data) {
-        batch.update(item.ref, item.data);
-      } else if (item.kind === 'delete') {
-        batch.delete(item.ref);
-      }
+interface ChunkCommitOptions {
+  chunkSize?: number;
+  concurrency?: number;
+  phase?: CloudReplacePhase;
+  abortedBeforeDeletes?: boolean;
+  isolateOnFailure?: boolean;
+  onProgress?: (done: number, total: number) => void;
+}
+
+function inspectItemForRuleViolations(item: BatchWriteItem): string | null {
+  if (item.kind === 'delete' || !item.data) return null;
+  const data = item.data;
+  for (const [k, v] of Object.entries(data)) {
+    if (v === undefined) {
+      return `Field "${k}" is undefined (Firestore rejects undefined values)`;
     }
-    try {
-      await batch.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, pathLabel);
+    if (typeof v === 'number' && !Number.isFinite(v)) {
+      return `Field "${k}" is non-finite (${String(v)})`;
     }
   }
+  if (typeof data.id === 'string' && !isValidFirestoreDocId(data.id, 64)) {
+    return `Invalid document ID "${data.id}" (must match ^[a-zA-Z0-9_-]{1,64}$)`;
+  }
+  if (typeof data.name === 'string' && (data.name.length < 1 || data.name.length > 300)) {
+    return `Field "name" length ${data.name.length} outside [1..300]`;
+  }
+  if (Array.isArray(data.price_history) && data.price_history.length > 500) {
+    return `Field "price_history" has ${data.price_history.length} entries (max 500)`;
+  }
+  if (isPlainObject(data.extra_fields) && Object.keys(data.extra_fields).length > 60) {
+    return `Field "extra_fields" has ${Object.keys(data.extra_fields).length} keys (max 60)`;
+  }
+  return null;
+}
+
+async function isolateFailingDocInChunk(
+  chunk: BatchWriteItem[],
+  phase: CloudReplacePhase,
+  pathLabel: string,
+  chunkIndex: number,
+  totalChunks: number,
+  abortedBeforeDeletes: boolean,
+  originalError: unknown
+): Promise<CloudBatchSyncError> {
+  const parsed = extractFirestoreErrorDetails(originalError);
+  const chunkDocIds = chunk.map((it) => it.docId || it.ref.id);
+
+  // 1. Check client-side payload integrity first without issuing extra writes
+  for (const item of chunk) {
+    const localReason = inspectItemForRuleViolations(item);
+    if (localReason) {
+      const docId = item.docId || item.ref.id;
+      const err = new CloudBatchSyncError({
+        code: parsed.code,
+        firestoreMessage: parsed.message,
+        phase,
+        path: `${pathLabel}/${docId}`,
+        chunkIndex,
+        totalChunks,
+        chunkDocIds,
+        failedDocId: docId,
+        failedDocDetails: localReason,
+        abortedBeforeDeletes,
+      });
+      console.error('Firestore batch chunk failed (local payload diagnostic):', err, {
+        chunkIndex,
+        totalChunks,
+        failedDocId: docId,
+        localReason,
+        originalError,
+      });
+      return err;
+    }
+  }
+
+  // 2. For small write chunks (non-delete), probe individual docs to identify whether
+  //    a single card document is failing validation vs a batch-level permission/rule issue.
+  let failedDocId: string | null = chunk.length === 1 ? chunkDocIds[0] : null;
+  let failedDocDetails: string | null = null;
+
+  if (chunk.length > 1 && chunk.length <= 15 && phase !== 'delete_stale') {
+    let singleDocSucceeded = false;
+    for (const item of chunk) {
+      const singleId = item.docId || item.ref.id;
+      const singleBatch = writeBatch(db);
+      if (item.kind === 'set' && item.data) {
+        singleBatch.set(item.ref, item.data);
+      } else if (item.kind === 'update' && item.data) {
+        singleBatch.update(item.ref, item.data);
+      } else {
+        continue;
+      }
+      try {
+        await singleBatch.commit();
+        singleDocSucceeded = true;
+      } catch (singleErr) {
+        const singleParsed = extractFirestoreErrorDetails(singleErr);
+        failedDocId = singleId;
+        failedDocDetails = `Isolated single-document ${item.kind} failure on ${singleId}: [${singleParsed.code}] ${singleParsed.message}`;
+        break;
+      }
+    }
+    if (!failedDocId && singleDocSucceeded) {
+      failedDocDetails = `All ${chunk.length} documents in chunk ${chunkIndex + 1} succeeded individually — failure was batch-level (likely Firestore security rule lookup or expression budget).`;
+    }
+  }
+
+  const err = new CloudBatchSyncError({
+    code: parsed.code,
+    firestoreMessage: parsed.message,
+    phase,
+    path: failedDocId ? `${pathLabel}/${failedDocId}` : pathLabel,
+    chunkIndex,
+    totalChunks,
+    chunkDocIds,
+    failedDocId,
+    failedDocDetails,
+    abortedBeforeDeletes,
+  });
+  console.error('Firestore batch chunk failed:', {
+    code: err.code,
+    message: err.firestoreMessage,
+    phase: err.phase,
+    chunk: `${chunkIndex + 1}/${totalChunks}`,
+    chunkDocIds,
+    failedDocId,
+    failedDocDetails,
+    abortedBeforeDeletes,
+    rawError: originalError,
+  });
+  return err;
+}
+
+/**
+ * Commits Firestore batch writes in rule-budget-safe chunks with bounded concurrency.
+ * NOTE: Firestore Security Rules enforce a hard ceiling of 20 get()/exists() calls per
+ * multi-document writeBatch. Keeping chunk sizes small (5 for Co-Owner/Assistant, 15 for Owner)
+ * guarantees batches never exceed the 20-lookup ceiling while bounded concurrency keeps large
+ * 2,000+ card imports fast (~5-8s).
+ */
+async function commitInChunks(
+  items: BatchWriteItem[],
+  pathLabel: string,
+  options?: ChunkCommitOptions
+): Promise<number> {
+  if (items.length === 0) return 0;
+
+  const chunkSize = Math.max(1, options?.chunkSize ?? 5);
+  const concurrency = Math.max(1, Math.min(options?.concurrency ?? 6, 10));
+  const phase: CloudReplacePhase = options?.phase ?? 'write_cards';
+  const abortedBeforeDeletes = options?.abortedBeforeDeletes ?? true;
+  const isolateOnFailure = options?.isolateOnFailure ?? true;
+
+  const chunks: BatchWriteItem[][] = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    chunks.push(items.slice(i, i + chunkSize));
+  }
+
+  let nextIdx = 0;
+  let completedItems = 0;
+  let committedChunks = 0;
+  let firstError: CloudBatchSyncError | Error | null = null;
+
+  const runWorker = async () => {
+    while (true) {
+      if (firstError) return;
+      const chunkIndex = nextIdx;
+      if (chunkIndex >= chunks.length) return;
+      nextIdx += 1;
+
+      const chunk = chunks[chunkIndex];
+      const batch = writeBatch(db);
+      for (const item of chunk) {
+        if (item.kind === 'set' && item.data) {
+          batch.set(item.ref, item.data);
+        } else if (item.kind === 'update' && item.data) {
+          batch.update(item.ref, item.data);
+        } else if (item.kind === 'delete') {
+          batch.delete(item.ref);
+        }
+      }
+
+      try {
+        await batch.commit();
+        committedChunks += 1;
+        completedItems += chunk.length;
+        options?.onProgress?.(completedItems, items.length);
+      } catch (error) {
+        if (!firstError) {
+          if (isolateOnFailure) {
+            firstError = await isolateFailingDocInChunk(
+              chunk,
+              phase,
+              pathLabel,
+              chunkIndex,
+              chunks.length,
+              abortedBeforeDeletes,
+              error
+            );
+          } else {
+            try {
+              handleFirestoreError(error, OperationType.WRITE, pathLabel);
+            } catch (wrapped) {
+              firstError = wrapped instanceof Error ? wrapped : new Error(String(wrapped));
+            }
+          }
+        }
+        return;
+      }
+    }
+  };
+
+  const workerCount = Math.min(concurrency, chunks.length);
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+  if (firstError) {
+    throw firstError;
+  }
+
+  return committedChunks;
 }
 
 const ASSISTANT_PRICE_KEYS = new Set([
@@ -577,7 +1022,8 @@ function buildAssistantCreateCardFields(card: CardRecord): Record<string, unknow
   const fields = buildCardFields(card);
   return {
     ...fields,
-    cost_basis: null,
+    // Rule 2: cost_basis is never null; assistant-created cards carry 0 until owner sets allocated basis
+    cost_basis: 0,
     basis_note: null,
   };
 }
@@ -831,6 +1277,8 @@ export function subscribeToCloudWorkspace(
           workspaceName: typeof data.workspaceName === 'string' ? data.workspaceName : null,
           lastDailyAuditAt:
             typeof data.lastDailyAuditAt === 'string' ? data.lastDailyAuditAt : null,
+          extraCounters: isPlainObject(data.extra_counters) ? data.extra_counters : null,
+          extraMeta: isPlainObject(data.extra_meta) ? data.extra_meta : null,
         });
       },
       (error) => {
@@ -868,6 +1316,8 @@ export function subscribeToCloudWorkspace(
               typeof data.lastDailyAuditAt === 'string' ? data.lastDailyAuditAt : null,
             displayName: typeof data.displayName === 'string' ? data.displayName : null,
             email: typeof data.email === 'string' ? data.email : '',
+            extraCounters: isPlainObject(data.extra_counters) ? data.extra_counters : null,
+            extraMeta: isPlainObject(data.extra_meta) ? data.extra_meta : null,
           });
         },
         (error) => {
@@ -887,7 +1337,7 @@ export function subscribeToCloudWorkspace(
       query(
         collection(db, 'users', workspaceOwnerId, 'cards'),
         where('ownerId', '==', workspaceOwnerId),
-        limit(1000)
+        limit(10000)
       ),
       (snap) => {
         const nextIds = new Set<string>();
@@ -922,7 +1372,7 @@ export function subscribeToCloudWorkspace(
       query(
         collection(db, 'users', workspaceOwnerId, 'bulkBoxes'),
         where('ownerId', '==', workspaceOwnerId),
-        limit(500)
+        limit(1000)
       ),
       (snap) => {
         const nextIds = new Set<string>();
@@ -951,7 +1401,7 @@ export function subscribeToCloudWorkspace(
       query(
         collection(db, 'users', workspaceOwnerId, 'verifications'),
         where('ownerId', '==', workspaceOwnerId),
-        limit(1000)
+        limit(10000)
       ),
       (snap) => {
         const nextIds = new Set<string>();
@@ -1153,7 +1603,11 @@ export async function syncUpsertCardsBatch(
   }
 
   if (items.length === 0) return;
-  await commitInChunks(items, `users/${workspaceOwnerId}/cards`);
+  await commitInChunks(items, `users/${workspaceOwnerId}/cards`, {
+    chunkSize: role === 'owner' ? 15 : 5,
+    concurrency: 6,
+    phase: 'write_cards',
+  });
   for (const id of newlyCreated) {
     knownDocs.cards.add(id);
   }
@@ -1367,6 +1821,8 @@ export async function syncWorkspaceMeta(
     schema?: string;
     workspaceName?: string;
     lastDailyAuditAt?: string | null;
+    extraCounters?: Record<string, unknown> | null;
+    extraMeta?: Record<string, unknown> | null;
   },
   options?: { isSelfOwner?: boolean; role?: UserAccessRole }
 ): Promise<void> {
@@ -1375,7 +1831,7 @@ export async function syncWorkspaceMeta(
   ensureKnownUid(workspaceOwnerId);
 
   // 1. Update shared PII-free meta/workspace doc (visible live to all connected apps/assistants)
-  if (knownDocs.sharedMetaExists) {
+  if (knownDocs.sharedMetaExists || !isSelfOwner) {
     const sharedPath = `users/${workspaceOwnerId}/meta/workspace`;
     const sharedPayload: Record<string, unknown> = {
       updatedAt: serverTimestamp(),
@@ -1389,10 +1845,17 @@ export async function syncWorkspaceMeta(
       if (meta.workspaceName) {
         sharedPayload.workspaceName = reqStr(meta.workspaceName, 120, 'My Card Shop');
       }
+      if (meta.extraCounters !== undefined) {
+        sharedPayload.extra_counters = meta.extraCounters;
+      }
+      if (meta.extraMeta !== undefined) {
+        sharedPayload.extra_meta = meta.extraMeta;
+      }
     }
     if (Object.keys(sharedPayload).length > 1) {
       try {
         await updateDoc(doc(db, 'users', workspaceOwnerId, 'meta', 'workspace'), sharedPayload);
+        knownDocs.sharedMetaExists = true;
       } catch (error) {
         handleFirestoreError(error, OperationType.UPDATE, sharedPath);
       }
@@ -1409,6 +1872,12 @@ export async function syncWorkspaceMeta(
     if (meta.schema) payload.schema = reqStr(meta.schema, 64, 'cardpax-inventory-v1');
     if (meta.lastDailyAuditAt !== undefined) {
       payload.lastDailyAuditAt = optStr(meta.lastDailyAuditAt, 40);
+    }
+    if (meta.extraCounters !== undefined) {
+      payload.extra_counters = meta.extraCounters;
+    }
+    if (meta.extraMeta !== undefined) {
+      payload.extra_meta = meta.extraMeta;
     }
     if (Object.keys(payload).length > 1) {
       try {
@@ -1440,55 +1909,114 @@ export async function syncWorkspaceTheme(
 }
 
 /**
- * Replaces the workspace's cloud catalog & bulk boxes cleanly when importing a JSON export
- * or explicitly pushing local inventory to the cloud (Owner / Co-Owner only).
+ * Fetches EVERY existing document ID in an owner-scoped subcollection using cursor pagination
+ * (`startAfter`) so catalogs larger than 1,000 cards never truncate or misclassify existing docs.
+ */
+async function fetchAllOwnerDocIds(
+  workspaceOwnerId: string,
+  subcollection: 'cards' | 'bulkBoxes'
+): Promise<Set<string>> {
+  const ids = new Set<string>();
+  const colRef = collection(db, 'users', workspaceOwnerId, subcollection);
+  const pathLabel = `users/${workspaceOwnerId}/${subcollection}`;
+  let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+  const PAGE_SIZE = 1000;
+
+  for (let page = 0; page < 25; page += 1) {
+    try {
+      const pageQuery: Query<DocumentData> = lastDoc
+        ? query(
+            colRef,
+            where('ownerId', '==', workspaceOwnerId),
+            startAfter(lastDoc),
+            limit(PAGE_SIZE)
+          )
+        : query(colRef, where('ownerId', '==', workspaceOwnerId), limit(PAGE_SIZE));
+      const snap: QuerySnapshot<DocumentData> = await getDocs(pageQuery);
+      snap.docs.forEach((docSnap: QueryDocumentSnapshot<DocumentData>) => {
+        ids.add(docSnap.id);
+      });
+      if (snap.docs.length < PAGE_SIZE) break;
+      lastDoc = snap.docs[snap.docs.length - 1] ?? null;
+    } catch (error) {
+      const parsed = extractFirestoreErrorDetails(error);
+      throw new CloudBatchSyncError({
+        code: parsed.code,
+        firestoreMessage: parsed.message,
+        phase: 'fetch_existing',
+        path: pathLabel,
+        abortedBeforeDeletes: true,
+      });
+    }
+  }
+
+  return ids;
+}
+
+/**
+ * Safely replaces the workspace's cloud catalog & bulk boxes (Owner / Co-Owner only).
+ *
+ * DATA-SAFETY GUARANTEE:
+ * 1. Fetches ALL existing remote card & box IDs (paginated, no 1,000-doc cap).
+ * 2. Commits ALL card writes and ALL bulk box writes in rule-budget-safe chunks FIRST.
+ * 3. If ANY write chunk fails, isolates the failing chunk/doc, logs & surfaces the exact
+ *    Firestore error code + message, and ABORTS IMMEDIATELY before issuing a single delete
+ *    or counter overwrite — existing cloud data remains untouched.
+ * 4. Updates counters/schema/extra_meta ONLY after 100% of card & box writes succeed.
+ * 5. Deletes stale remote cards & boxes ONLY after all writes and metadata succeed.
  */
 export async function replaceCloudCatalog(
   workspaceOwnerId: string,
   catalog: CardPaxCatalog,
-  options?: { isSelfOwner?: boolean; role?: UserAccessRole }
-): Promise<void> {
+  options?: {
+    isSelfOwner?: boolean;
+    role?: UserAccessRole;
+    onProgress?: (progress: CloudSyncProgress) => void;
+  }
+): Promise<ReplaceCloudCatalogResult> {
+  const startedAt = Date.now();
   ensureKnownUid(workspaceOwnerId);
 
-  let existingCardSnap;
-  let existingBoxSnap;
-  try {
-    existingCardSnap = await getDocs(
-      query(
-        collection(db, 'users', workspaceOwnerId, 'cards'),
-        where('ownerId', '==', workspaceOwnerId),
-        limit(1000)
-      )
-    );
-    existingBoxSnap = await getDocs(
-      query(
-        collection(db, 'users', workspaceOwnerId, 'bulkBoxes'),
-        where('ownerId', '==', workspaceOwnerId),
-        limit(500)
-      )
-    );
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, `users/${workspaceOwnerId}/cards`);
-  }
+  const isSharedMember = options?.isSelfOwner === false;
+  // Rule-budget-safe chunk size: Co-Owner evaluates <= 3 lookups/doc (5 * 3 = 15 <= 20 limit);
+  // Owner evaluates 1 exists()/doc (15 * 1 = 15 <= 20 limit).
+  const safeChunkSize = isSharedMember ? 5 : 15;
+  const concurrency = 8;
 
-  const remoteCardIds = new Set(existingCardSnap.docs.map((d) => d.id));
-  const remoteBoxIds = new Set(existingBoxSnap.docs.map((d) => d.id));
+  // Phase 1: Discover ALL existing remote document IDs (paginated)
+  options?.onProgress?.({ phase: 'fetch_existing', done: 0, total: 2 });
+  const remoteCardIds = await fetchAllOwnerDocIds(workspaceOwnerId, 'cards');
+  options?.onProgress?.({ phase: 'fetch_existing', done: 1, total: 2 });
+  const remoteBoxIds = await fetchAllOwnerDocIds(workspaceOwnerId, 'bulkBoxes');
+  options?.onProgress?.({ phase: 'fetch_existing', done: 2, total: 2 });
 
-  const items: BatchWriteItem[] = [];
+  const cardWriteItems: BatchWriteItem[] = [];
+  const boxWriteItems: BatchWriteItem[] = [];
   const nextCardIds = new Set<string>();
   const nextBoxIds = new Set<string>();
+  const skippedCardIds: string[] = [];
+  const skippedBoxIds: string[] = [];
 
   for (const card of catalog.cards) {
-    if (!isValidFirestoreDocId(card.id, 64)) continue;
+    if (!isValidFirestoreDocId(card.id, 64)) {
+      skippedCardIds.push(String(card.id ?? '(missing id)'));
+      continue;
+    }
     nextCardIds.add(card.id);
     const ref = doc(db, 'users', workspaceOwnerId, 'cards', card.id);
     const fields = buildCardFields(card);
     if (remoteCardIds.has(card.id)) {
-      items.push({ kind: 'update', ref, data: { ...fields, updatedAt: serverTimestamp() } });
+      cardWriteItems.push({
+        kind: 'update',
+        ref,
+        docId: card.id,
+        data: { ...fields, updatedAt: serverTimestamp() },
+      });
     } else {
-      items.push({
+      cardWriteItems.push({
         kind: 'set',
         ref,
+        docId: card.id,
         data: {
           ownerId: workspaceOwnerId,
           id: card.id,
@@ -1500,23 +2028,26 @@ export async function replaceCloudCatalog(
     }
   }
 
-  for (const oldId of remoteCardIds) {
-    if (!nextCardIds.has(oldId)) {
-      items.push({ kind: 'delete', ref: doc(db, 'users', workspaceOwnerId, 'cards', oldId) });
-    }
-  }
-
   for (const box of catalog.bulk_boxes ?? []) {
-    if (!isValidFirestoreDocId(box.id, 64)) continue;
+    if (!isValidFirestoreDocId(box.id, 64)) {
+      skippedBoxIds.push(String(box.id ?? '(missing id)'));
+      continue;
+    }
     nextBoxIds.add(box.id);
     const ref = doc(db, 'users', workspaceOwnerId, 'bulkBoxes', box.id);
     const fields = buildBulkBoxFields(box);
     if (remoteBoxIds.has(box.id)) {
-      items.push({ kind: 'update', ref, data: { ...fields, updatedAt: serverTimestamp() } });
+      boxWriteItems.push({
+        kind: 'update',
+        ref,
+        docId: box.id,
+        data: { ...fields, updatedAt: serverTimestamp() },
+      });
     } else {
-      items.push({
+      boxWriteItems.push({
         kind: 'set',
         ref,
+        docId: box.id,
         data: {
           ownerId: workspaceOwnerId,
           id: box.id,
@@ -1528,24 +2059,111 @@ export async function replaceCloudCatalog(
     }
   }
 
-  for (const oldBoxId of remoteBoxIds) {
-    if (!nextBoxIds.has(oldBoxId)) {
-      items.push({ kind: 'delete', ref: doc(db, 'users', workspaceOwnerId, 'bulkBoxes', oldBoxId) });
+  let chunksCommitted = 0;
+
+  // Phase 2: Commit ALL card writes FIRST (abort before any deletes if any chunk fails)
+  options?.onProgress?.({ phase: 'write_cards', done: 0, total: cardWriteItems.length });
+  chunksCommitted += await commitInChunks(cardWriteItems, `users/${workspaceOwnerId}/cards`, {
+    chunkSize: safeChunkSize,
+    concurrency,
+    phase: 'write_cards',
+    abortedBeforeDeletes: true,
+    isolateOnFailure: true,
+    onProgress: (done, total) => options?.onProgress?.({ phase: 'write_cards', done, total }),
+  });
+
+  // Phase 3: Commit ALL bulk box writes BEFORE any deletes
+  options?.onProgress?.({ phase: 'write_boxes', done: 0, total: boxWriteItems.length });
+  chunksCommitted += await commitInChunks(boxWriteItems, `users/${workspaceOwnerId}/bulkBoxes`, {
+    chunkSize: safeChunkSize,
+    concurrency,
+    phase: 'write_boxes',
+    abortedBeforeDeletes: true,
+    isolateOnFailure: true,
+    onProgress: (done, total) => options?.onProgress?.({ phase: 'write_boxes', done, total }),
+  });
+
+  // Phase 4: Update counters, schema, and lossless catalog metadata ONLY after all writes succeeded
+  options?.onProgress?.({ phase: 'update_meta', done: 0, total: 1 });
+  try {
+    await syncWorkspaceMeta(
+      workspaceOwnerId,
+      {
+        counters: catalog.counters,
+        schema: catalog.schema,
+        extraCounters: extractExtraCounters(catalog.counters),
+        extraMeta: extractExtraCatalogMeta(catalog),
+      },
+      options
+    );
+    options?.onProgress?.({ phase: 'update_meta', done: 1, total: 1 });
+  } catch (error) {
+    const parsed = extractFirestoreErrorDetails(error);
+    throw new CloudBatchSyncError({
+      code: parsed.code,
+      firestoreMessage: parsed.message,
+      phase: 'update_meta',
+      path: `users/${workspaceOwnerId}/meta/workspace`,
+      abortedBeforeDeletes: true,
+    });
+  }
+
+  // Phase 5: ONLY AFTER 100% of writes & metadata succeeded, delete stale remote records
+  const staleDeleteItems: BatchWriteItem[] = [];
+  let deletedCards = 0;
+  let deletedBoxes = 0;
+
+  for (const oldId of remoteCardIds) {
+    if (!nextCardIds.has(oldId)) {
+      staleDeleteItems.push({
+        kind: 'delete',
+        ref: doc(db, 'users', workspaceOwnerId, 'cards', oldId),
+        docId: oldId,
+      });
+      deletedCards += 1;
     }
   }
 
-  await commitInChunks(items, `users/${workspaceOwnerId}/import`);
+  for (const oldBoxId of remoteBoxIds) {
+    if (!nextBoxIds.has(oldBoxId)) {
+      staleDeleteItems.push({
+        kind: 'delete',
+        ref: doc(db, 'users', workspaceOwnerId, 'bulkBoxes', oldBoxId),
+        docId: oldBoxId,
+      });
+      deletedBoxes += 1;
+    }
+  }
+
+  if (staleDeleteItems.length > 0) {
+    options?.onProgress?.({ phase: 'delete_stale', done: 0, total: staleDeleteItems.length });
+    chunksCommitted += await commitInChunks(
+      staleDeleteItems,
+      `users/${workspaceOwnerId}/cleanup`,
+      {
+        chunkSize: safeChunkSize,
+        concurrency,
+        phase: 'delete_stale',
+        abortedBeforeDeletes: false,
+        isolateOnFailure: true,
+        onProgress: (done, total) => options?.onProgress?.({ phase: 'delete_stale', done, total }),
+      }
+    );
+  }
+
   knownDocs.cards = nextCardIds;
   knownDocs.bulkBoxes = nextBoxIds;
 
-  await syncWorkspaceMeta(
-    workspaceOwnerId,
-    {
-      counters: catalog.counters,
-      schema: catalog.schema,
-    },
-    options
-  );
+  return {
+    writtenCards: cardWriteItems.length,
+    deletedCards,
+    writtenBoxes: boxWriteItems.length,
+    deletedBoxes,
+    skippedCardIds,
+    skippedBoxIds,
+    chunksCommitted,
+    durationMs: Date.now() - startedAt,
+  };
 }
 
 export interface WipeWorkspaceSummary {

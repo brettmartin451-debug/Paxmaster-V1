@@ -39,15 +39,21 @@ service cloud.firestore {
       return exists(/databases/$(database)/documents/users/$(userId));
     }
 
+    function getMemberDoc(userId) {
+      return get(/databases/$(database)/documents/users/$(userId)/members/$(request.auth.uid));
+    }
+
     function isActiveMember(userId) {
       return isSignedIn()
         && exists(/databases/$(database)/documents/users/$(userId)/members/$(request.auth.uid))
-        && get(/databases/$(database)/documents/users/$(userId)/members/$(request.auth.uid)).data.status == 'active';
+        && getMemberDoc(userId).data.status == 'active';
     }
 
     function isCoOwner(userId) {
-      return isActiveMember(userId)
-        && get(/databases/$(database)/documents/users/$(userId)/members/$(request.auth.uid)).data.role == 'co_owner';
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(userId)/members/$(request.auth.uid))
+        && getMemberDoc(userId).data.status == 'active'
+        && getMemberDoc(userId).data.role == 'co_owner';
     }
 
     function hasWorkspaceAccess(userId) {
@@ -70,6 +76,10 @@ service cloud.firestore {
       return !(field in data) || data[field] == null || data[field] is bool;
     }
 
+    function optMap(data, field, maxSize) {
+      return !(field in data) || data[field] == null || (data[field] is map && data[field].size() <= maxSize);
+    }
+
     // ---- Validation Blueprints ----
 
     function isValidCounters(counters) {
@@ -85,7 +95,8 @@ service cloud.firestore {
       return data.keys().hasAll(['ownerId', 'email', 'schema', 'counters', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
           'ownerId', 'displayName', 'email', 'schema', 'counters',
-          'themeScheme', 'themeWallpaper', 'lastDailyAuditAt', 'createdAt', 'updatedAt'
+          'themeScheme', 'themeWallpaper', 'lastDailyAuditAt',
+          'extra_counters', 'extra_meta', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId
         && isValidId(data.ownerId)
@@ -96,6 +107,8 @@ service cloud.firestore {
         && optStr(data, 'themeScheme', 32)
         && optStr(data, 'themeWallpaper', 64)
         && optStr(data, 'lastDailyAuditAt', 40)
+        && optMap(data, 'extra_counters', 30)
+        && optMap(data, 'extra_meta', 40)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -103,13 +116,16 @@ service cloud.firestore {
     function isValidSharedWorkspaceMeta(data, userId) {
       return data.keys().hasAll(['ownerId', 'workspaceName', 'schema', 'counters', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
-          'ownerId', 'workspaceName', 'schema', 'counters', 'lastDailyAuditAt', 'createdAt', 'updatedAt'
+          'ownerId', 'workspaceName', 'schema', 'counters', 'lastDailyAuditAt',
+          'extra_counters', 'extra_meta', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
         && data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 120
         && data.schema is string && data.schema.size() >= 1 && data.schema.size() <= 64
         && isValidCounters(data.counters)
         && optStr(data, 'lastDailyAuditAt', 40)
+        && optMap(data, 'extra_counters', 30)
+        && optMap(data, 'extra_meta', 40)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -151,7 +167,7 @@ service cloud.firestore {
       return !('price_history' in data)
         || data.price_history == null
         || (data.price_history is list
-            && data.price_history.size() <= 200
+            && data.price_history.size() <= 500
             && (data.price_history.size() == 0 || data.price_history[0] is map));
     }
 
@@ -163,15 +179,16 @@ service cloud.firestore {
           'price_history', 'date_added', 'sold_price', 'sold_date', 'sold_txn', 'sold_note',
           'label_status', 'label_batch', 'basis_note', 'source_offer', 'source_quote',
           'notes', 'location_status', 'grader', 'grade', 'cert', 'hold_for', 'hold_until',
-          'hold_note', 'name_jp', 'language', 'market_at_sale', 'createdAt', 'updatedAt'
+          'hold_note', 'name_jp', 'language', 'market_at_sale', 'extra_fields',
+          'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == userId
         && isValidId(data.ownerId)
         && data.id is string && data.id == cardId && isValidId(data.id) && data.id.size() <= 64
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
-        && data.set is string && data.set.size() <= 200
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 300
+        && data.set is string && data.set.size() <= 300
         && data.condition is string && data.condition.size() <= 40
-        && data.status is string && data.status in ['in_stock', 'on_hold', 'sold', 'written_off']
+        && data.status is string && data.status.size() >= 1 && data.status.size() <= 40
         && data.placement is string && data.placement.size() <= 64
         && data.market is number && data.market >= 0 && data.market <= 1000000
         && optNum(data, 'asking_price', 0, 1000000)
@@ -180,27 +197,28 @@ service cloud.firestore {
         && optNum(data, 'market_at_sale', 0, 1000000)
         && optStr(data, 'set_code', 40)
         && optStr(data, 'number', 40)
-        && optStr(data, 'variant', 160)
-        && optStr(data, 'market_source', 160)
+        && optStr(data, 'variant', 240)
+        && optStr(data, 'market_source', 240)
         && optStr(data, 'date_added', 40)
         && optStr(data, 'sold_date', 40)
         && optStr(data, 'sold_txn', 80)
-        && optStr(data, 'sold_note', 500)
+        && optStr(data, 'sold_note', 1000)
         && optStr(data, 'label_status', 32)
         && optStr(data, 'label_batch', 80)
-        && optStr(data, 'basis_note', 500)
+        && optStr(data, 'basis_note', 1000)
         && optStr(data, 'source_offer', 120)
         && optStr(data, 'source_quote', 120)
-        && optStr(data, 'notes', 1000)
+        && optStr(data, 'notes', 4000)
         && optStr(data, 'location_status', 64)
         && optStr(data, 'grader', 32)
         && optStr(data, 'grade', 32)
         && optStr(data, 'cert', 80)
         && optStr(data, 'hold_for', 120)
         && optStr(data, 'hold_until', 40)
-        && optStr(data, 'hold_note', 500)
+        && optStr(data, 'hold_note', 1000)
         && optStr(data, 'name_jp', 200)
         && optStr(data, 'language', 40)
+        && optMap(data, 'extra_fields', 60)
         && isValidPriceHistory(data)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -210,20 +228,22 @@ service cloud.firestore {
       return data.keys().hasAll(['ownerId', 'id', 'description', 'count_est', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
           'ownerId', 'id', 'description', 'count_est', 'cost_basis', 'basis_note',
-          'date_boxed', 'status', 'label_status', 'label_batch', 'notes', 'createdAt', 'updatedAt'
+          'date_boxed', 'status', 'label_status', 'label_batch', 'notes',
+          'extra_fields', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == userId
         && isValidId(data.ownerId)
         && data.id is string && data.id == boxId && isValidId(data.id) && data.id.size() <= 64
-        && data.description is string && data.description.size() >= 1 && data.description.size() <= 300
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 400
         && data.count_est is number && data.count_est >= 0 && data.count_est <= 1000000
         && optNum(data, 'cost_basis', 0, 1000000)
-        && optStr(data, 'basis_note', 500)
+        && optStr(data, 'basis_note', 1000)
         && optStr(data, 'date_boxed', 40)
         && optStr(data, 'status', 32)
         && optStr(data, 'label_status', 32)
         && optStr(data, 'label_batch', 80)
-        && optStr(data, 'notes', 1000)
+        && optStr(data, 'notes', 4000)
+        && optMap(data, 'extra_fields', 40)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -448,8 +468,11 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action: Update workspace counters / schema / audit timestamp
-          incoming().diff(existing()).affectedKeys().hasOnly(['counters', 'schema', 'lastDailyAuditAt', 'displayName', 'email', 'updatedAt'])
+          // Action: Update workspace counters / schema / lossless extra meta / audit timestamp
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'counters', 'schema', 'lastDailyAuditAt', 'displayName', 'email',
+            'extra_counters', 'extra_meta', 'updatedAt'
+          ])
           // Action: Update theme & wallpaper preferences
           || incoming().diff(existing()).affectedKeys().hasOnly(['themeScheme', 'themeWallpaper', 'updatedAt'])
         );
@@ -474,8 +497,11 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Tier 1: Owner / Co-Owner can update workspace name, counters, schema, and audit timestamp
-            (hasOwnerPrivilege(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['workspaceName', 'counters', 'schema', 'lastDailyAuditAt', 'updatedAt']))
+            // Tier 1: Owner / Co-Owner can update workspace name, counters, schema, lossless meta, and audit timestamp
+            (hasOwnerPrivilege(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'workspaceName', 'counters', 'schema', 'lastDailyAuditAt',
+              'extra_counters', 'extra_meta', 'updatedAt'
+            ]))
             // Tier 2: Assistant can only increment sequence counters and audit timestamp
             || (isActiveMember(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['counters', 'lastDailyAuditAt', 'updatedAt']))
           )
@@ -537,10 +563,12 @@ service cloud.firestore {
           && isValidCatalogCard(incoming(), userId, cardId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && hasWorkspaceAccess(userId)
           && (
             hasOwnerPrivilege(userId)
-            || (!('cost_basis' in incoming()) || incoming().cost_basis == null)
+            || (
+              isActiveMember(userId)
+              && (!('cost_basis' in incoming()) || incoming().cost_basis == null || incoming().cost_basis == 0)
+            )
           )
           && hasWorkspace(userId);
         allow update: if isVerifiedUser()
@@ -552,7 +580,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Tier 1: Owner / Co-Owner full edit (including cost_basis & basis_note)
+            // Tier 1: Owner / Co-Owner full edit (including cost_basis, basis_note, and lossless extra_fields)
             (hasOwnerPrivilege(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
               'name', 'set', 'set_code', 'number', 'variant', 'condition',
               'status', 'placement', 'market', 'asking_price', 'cost_basis',
@@ -561,7 +589,7 @@ service cloud.firestore {
               'basis_note', 'source_offer', 'source_quote', 'notes',
               'location_status', 'grader', 'grade', 'cert', 'hold_for',
               'hold_until', 'hold_note', 'name_jp', 'language', 'market_at_sale',
-              'updatedAt'
+              'extra_fields', 'updatedAt'
             ]))
             // Tier 2 (Assistant): Market price & waterfall refresh
             || (isActiveMember(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -613,7 +641,8 @@ service cloud.firestore {
             // Tier 1: Owner / Co-Owner full bulk box update
             (hasOwnerPrivilege(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
               'description', 'count_est', 'cost_basis', 'basis_note',
-              'date_boxed', 'status', 'label_status', 'label_batch', 'notes', 'updatedAt'
+              'date_boxed', 'status', 'label_status', 'label_batch', 'notes',
+              'extra_fields', 'updatedAt'
             ]))
             // Tier 2: Assistant operational update (cannot alter cost_basis / basis_note)
             || (isActiveMember(userId) && incoming().diff(existing()).affectedKeys().hasOnly([

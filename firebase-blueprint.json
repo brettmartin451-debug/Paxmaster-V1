@@ -39,6 +39,14 @@
           "type": "string",
           "maxLength": 40
         },
+        "extra_counters": {
+          "type": "object",
+          "description": "Preserved additional counter keys beyond card_seq, bin_seq, slab_seq (max 30 keys)."
+        },
+        "extra_meta": {
+          "type": "object",
+          "description": "Preserved top-level catalog metadata keys such as _about (max 40 keys)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -68,11 +76,11 @@
         "name": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 200
+          "maxLength": 300
         },
         "set": {
           "type": "string",
-          "maxLength": 200
+          "maxLength": 300
         },
         "set_code": {
           "type": "string",
@@ -84,7 +92,7 @@
         },
         "variant": {
           "type": "string",
-          "maxLength": 160
+          "maxLength": 240
         },
         "condition": {
           "type": "string",
@@ -92,7 +100,8 @@
         },
         "status": {
           "type": "string",
-          "enum": ["in_stock", "on_hold", "sold", "written_off"]
+          "minLength": 1,
+          "maxLength": 40
         },
         "placement": {
           "type": "string",
@@ -109,11 +118,11 @@
         },
         "market_source": {
           "type": "string",
-          "maxLength": 160
+          "maxLength": 240
         },
         "price_history": {
           "type": "array",
-          "description": "Bounded append-only market price snapshots (max 200 entries)."
+          "description": "Bounded append-only market price snapshots (max 500 entries)."
         },
         "date_added": {
           "type": "string",
@@ -132,7 +141,7 @@
         },
         "sold_note": {
           "type": "string",
-          "maxLength": 500
+          "maxLength": 1000
         },
         "label_status": {
           "type": "string",
@@ -144,7 +153,7 @@
         },
         "basis_note": {
           "type": "string",
-          "maxLength": 500
+          "maxLength": 1000
         },
         "source_offer": {
           "type": "string",
@@ -156,7 +165,7 @@
         },
         "notes": {
           "type": "string",
-          "maxLength": 1000
+          "maxLength": 4000
         },
         "location_status": {
           "type": "string",
@@ -184,7 +193,7 @@
         },
         "hold_note": {
           "type": "string",
-          "maxLength": 500
+          "maxLength": 1000
         },
         "name_jp": {
           "type": "string",
@@ -196,6 +205,10 @@
         },
         "market_at_sale": {
           "type": "number"
+        },
+        "extra_fields": {
+          "type": "object",
+          "description": "Lossless map of unrecognized custom card fields preserved across round-trip export (max 60 keys)."
         },
         "createdAt": {
           "type": "string",
@@ -226,7 +239,7 @@
         "description": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 300
+          "maxLength": 400
         },
         "count_est": {
           "type": "number"
@@ -236,7 +249,7 @@
         },
         "basis_note": {
           "type": "string",
-          "maxLength": 500
+          "maxLength": 1000
         },
         "date_boxed": {
           "type": "string",
@@ -256,7 +269,11 @@
         },
         "notes": {
           "type": "string",
-          "maxLength": 1000
+          "maxLength": 4000
+        },
+        "extra_fields": {
+          "type": "object",
+          "description": "Lossless map of unrecognized custom bulk box fields preserved across round-trip export (max 40 keys)."
         },
         "createdAt": {
           "type": "string",
@@ -457,6 +474,14 @@
         "lastDailyAuditAt": {
           "type": "string",
           "maxLength": 40
+        },
+        "extra_counters": {
+          "type": "object",
+          "description": "Preserved additional counter keys beyond card_seq, bin_seq, slab_seq (max 30 keys)."
+        },
+        "extra_meta": {
+          "type": "object",
+          "description": "Preserved top-level catalog metadata keys such as _about (max 40 keys)."
         },
         "createdAt": {
           "type": "string",

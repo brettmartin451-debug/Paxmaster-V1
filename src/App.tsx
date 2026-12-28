@@ -18,8 +18,14 @@ import {
   X,
 } from 'lucide-react';
 import BrandLogo from './components/BrandLogo';
-import { auth, signInWithGoogle, signOutFromCloud } from './firebase';
 import {
+  auth,
+  extractFirestoreErrorDetails,
+  signInWithGoogle,
+  signOutFromCloud,
+} from './firebase';
+import {
+  CloudBatchSyncError,
   ensureUserWorkspaceAndMigrate,
   leaveSharedWorkspace,
   replaceCloudCatalog,
@@ -35,12 +41,17 @@ import {
   syncWorkspaceTheme,
   verifyMembershipStatus,
   wipeOwnerCloudWorkspace,
+  type CloudBatchSyncErrorDetails,
+  type ReplaceCloudCatalogResult,
 } from './utils/cloudSync';
 import CloudAccountMenu from './components/CloudAccountMenu';
 import type { HelpCenterTab } from './components/HelpCenterModal';
 import { ForceLogoutModal, WhatsNewModal } from './components/ReleaseUpdateModals';
 import WipeDatabaseModal from './components/WipeDatabaseModal';
 import BetaNoticeModal from './components/BetaNoticeModal';
+import ImportVerificationModal, {
+  type ImportVerificationReport,
+} from './components/ImportVerificationModal';
 import {
   clearForcedLogoutNotice,
   getEffectiveSessionEpoch,
@@ -75,6 +86,7 @@ import type {
 } from './types/catalog';
 import {
   LOCAL_STORAGE_KEY,
+  computeCatalogVerificationMetrics,
   formatCurrency,
   isLocatedCard,
   todayISO,
@@ -242,6 +254,11 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [cloudSyncing, setCloudSyncing] = useState(false);
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const [importReport, setImportReport] = useState<ImportVerificationReport | null>(null);
+  const [pendingRetryCatalog, setPendingRetryCatalog] = useState<{
+    catalog: CardPaxCatalog;
+    filename: string;
+  } | null>(null);
   const cloudUidRef = useRef<string | null>(null);
   const cloudReadyRef = useRef(false);
   const wasSignedInRef = useRef(false);
@@ -465,7 +482,8 @@ export default function App() {
         })
         .catch((err) => {
           console.error('Cloud sync write error:', err);
-          setCloudSyncError('A recent change could not sync to cloud.');
+          const detail = extractFirestoreErrorDetails(err);
+          setCloudSyncError(`Cloud write failed [${detail.code}]: ${detail.message}`);
         });
     },
     []
@@ -688,10 +706,16 @@ export default function App() {
                   cards: [],
                   bulk_boxes: [],
                 };
+                const restoredMeta = profile.extraMeta ?? {};
+                const restoredCounters = {
+                  ...(profile.extraCounters ?? {}),
+                  ...profile.counters,
+                };
                 const next: CardPaxCatalog = {
+                  ...restoredMeta,
                   ...base,
                   schema: profile.schema || base.schema,
-                  counters: profile.counters,
+                  counters: restoredCounters,
                 };
                 persistCatalog(next);
                 return next;
@@ -867,25 +891,75 @@ export default function App() {
     showToast('Left shared database — reconnected to your own workspace');
   }, [sharedConnection, cloudUser, updateOnboarding, showToast]);
 
+  const formatCloudSyncError = useCallback(
+    (err: unknown, fallbackPath: string): CloudBatchSyncErrorDetails => {
+      if (err instanceof CloudBatchSyncError) {
+        return {
+          code: err.code,
+          firestoreMessage: err.firestoreMessage,
+          phase: err.phase,
+          path: err.path,
+          chunkIndex: err.chunkIndex,
+          totalChunks: err.totalChunks,
+          chunkDocIds: err.chunkDocIds,
+          failedDocId: err.failedDocId,
+          failedDocDetails: err.failedDocDetails,
+          abortedBeforeDeletes: err.abortedBeforeDeletes,
+        };
+      }
+      const parsed = extractFirestoreErrorDetails(err);
+      return {
+        code: parsed.code,
+        firestoreMessage: parsed.message,
+        phase: 'write_cards',
+        path: parsed.path || fallbackPath,
+        abortedBeforeDeletes: true,
+      };
+    },
+    []
+  );
+
   const handlePushLocalToCloud = useCallback(async () => {
     const uid = cloudUidRef.current;
     if (!uid || !catalog || !permissions.canImportReplaceDatabase) return;
     setCloudSyncing(true);
     setCloudSyncError(null);
+    const metrics = computeCatalogVerificationMetrics(catalog);
     try {
-      await replaceCloudCatalog(uid, catalog, {
+      const result: ReplaceCloudCatalogResult = await replaceCloudCatalog(uid, catalog, {
         isSelfOwner: isSelfOwnerRef.current,
         role: activeRoleRef.current,
       });
-      showToast(`Synced ${catalog.cards.length.toLocaleString()} cards to cloud`);
+      setCloudSyncError(null);
+      setPendingRetryCatalog(null);
+      setImportReport({
+        filename: 'Cloud Re-Sync (Current Catalog)',
+        importedAt: new Date().toISOString(),
+        metrics,
+        cloudMode: 'synced',
+        cloudResult: result,
+      });
+      showToast(`Synced ${result.writtenCards.toLocaleString()} cards to cloud`);
     } catch (err) {
       console.error('Manual cloud push error:', err);
-      setCloudSyncError('Manual cloud sync failed.');
-      showToast('Could not sync catalog to cloud. Please try again.', 'error');
+      const errDetail = formatCloudSyncError(err, `users/${uid}/cards`);
+      const summary = `[${errDetail.code}] ${errDetail.phase}${
+        errDetail.failedDocId ? ` (${errDetail.failedDocId})` : ''
+      }: ${errDetail.firestoreMessage}`;
+      setCloudSyncError(summary);
+      setPendingRetryCatalog({ catalog, filename: 'Cloud Re-Sync (Current Catalog)' });
+      setImportReport({
+        filename: 'Cloud Re-Sync (Current Catalog)',
+        importedAt: new Date().toISOString(),
+        metrics,
+        cloudMode: 'failed',
+        cloudError: errDetail,
+      });
+      showToast(`Cloud sync failed: ${summary}`, 'error');
     } finally {
       setCloudSyncing(false);
     }
-  }, [catalog, permissions.canImportReplaceDatabase, showToast]);
+  }, [catalog, formatCloudSyncError, permissions.canImportReplaceDatabase, showToast]);
 
   const updateCatalog = useCallback(
     (updater: (prev: CardPaxCatalog) => CardPaxCatalog) => {
@@ -946,54 +1020,169 @@ export default function App() {
         showToast(msg, 'error');
         return { ok: false, message: msg };
       }
+      let parsed: unknown;
       try {
         const text = await file.text();
-        const parsed = JSON.parse(text);
-        const validated = validateCatalogJson(parsed);
-        if (!validated.valid) {
-          showToast(validated.error, 'error');
-          return { ok: false, message: validated.error };
-        }
-        setCatalog(validated.catalog);
-        persistCatalog(validated.catalog);
-        setSourceFilename(cloudUidRef.current ? `Cloud Sync (${file.name})` : file.name);
-        setSelectedCardId(null);
-        setSessionSales([]);
-        if (cloudUidRef.current && cloudReadyRef.current) {
-          setCloudSyncing(true);
-          try {
-            await replaceCloudCatalog(cloudUidRef.current, validated.catalog, {
-              isSelfOwner: isSelfOwnerRef.current,
-              role: activeRoleRef.current,
-            });
-            setCloudSyncError(null);
-          } catch (err) {
-            console.error('Import cloud sync error:', err);
-            setCloudSyncError('Imported locally, but cloud sync failed.');
-          } finally {
-            setCloudSyncing(false);
-          }
-        }
-        const count = validated.catalog.cards.length;
-        const msg = `Rolled in ${count.toLocaleString()} cards from ${file.name}${
-          cloudUidRef.current ? ' & synced live to cloud' : ''
-        }.`;
-        showToast(msg);
-        pushNotification({
-          type: 'info',
-          title: 'Catalog Imported',
-          message: `Loaded ${count.toLocaleString()} cards from ${file.name}.`,
-          actionView: 'catalog',
-        });
-        return { ok: true, message: msg, count };
+        parsed = JSON.parse(text);
       } catch {
         const msg = 'Invalid JSON file. Please select a valid CardPax catalog export.';
         showToast(msg, 'error');
         return { ok: false, message: msg };
       }
+
+      const validated = validateCatalogJson(parsed);
+      if (!validated.valid) {
+        showToast(validated.error, 'error');
+        return { ok: false, message: validated.error };
+      }
+
+      const metrics = computeCatalogVerificationMetrics(validated.catalog);
+      const count = validated.catalog.cards.length;
+      const isCloudActive = Boolean(cloudUidRef.current && cloudReadyRef.current);
+
+      if (isCloudActive && cloudUidRef.current) {
+        const targetUid = cloudUidRef.current;
+        setCloudSyncing(true);
+        setCloudSyncError(null);
+        try {
+          const cloudResult = await replaceCloudCatalog(targetUid, validated.catalog, {
+            isSelfOwner: isSelfOwnerRef.current,
+            role: activeRoleRef.current,
+          });
+          setCatalog(validated.catalog);
+          persistCatalog(validated.catalog);
+          setSourceFilename(`Cloud Sync (${file.name})`);
+          setSelectedCardId(null);
+          setSessionSales([]);
+          setCloudSyncError(null);
+          setPendingRetryCatalog(null);
+          setImportReport({
+            filename: file.name,
+            importedAt: new Date().toISOString(),
+            metrics,
+            cloudMode: 'synced',
+            cloudResult,
+          });
+          const msg = `Rolled in ${count.toLocaleString()} cards from ${file.name} & synced live to cloud (${cloudResult.writtenCards.toLocaleString()} written).`;
+          showToast(msg);
+          pushNotification({
+            type: 'success',
+            title: 'Catalog Imported & Synced',
+            message: `Verified ${count.toLocaleString()} cards (${metrics.inStockCount.toLocaleString()} in stock) synced live from ${file.name}.`,
+            actionView: 'catalog',
+          });
+          return { ok: true, message: msg, count };
+        } catch (err) {
+          console.error('Import cloud sync error:', err);
+          const errDetail = formatCloudSyncError(err, `users/${targetUid}/cards`);
+          const summary = `[${errDetail.code}] ${errDetail.phase}${
+            errDetail.chunkIndex !== undefined && errDetail.totalChunks !== undefined
+              ? ` chunk ${errDetail.chunkIndex + 1}/${errDetail.totalChunks}`
+              : ''
+          }${errDetail.failedDocId ? ` (${errDetail.failedDocId})` : ''}: ${errDetail.firestoreMessage}`;
+          setCloudSyncError(summary);
+          setPendingRetryCatalog({ catalog: validated.catalog, filename: file.name });
+          setImportReport({
+            filename: file.name,
+            importedAt: new Date().toISOString(),
+            metrics,
+            cloudMode: 'failed',
+            cloudError: errDetail,
+          });
+          const failMsg = `Cloud sync failed (${summary}). Existing cloud inventory was NOT deleted.`;
+          showToast(failMsg, 'error');
+          pushNotification({
+            type: 'warning',
+            title: 'Cloud Import Failed',
+            message: failMsg,
+            actionView: 'catalog',
+          });
+          return { ok: false, message: failMsg, count };
+        } finally {
+          setCloudSyncing(false);
+        }
+      }
+
+      // Offline / local-only session
+      setCatalog(validated.catalog);
+      persistCatalog(validated.catalog);
+      setSourceFilename(file.name);
+      setSelectedCardId(null);
+      setSessionSales([]);
+      setPendingRetryCatalog(null);
+      setImportReport({
+        filename: file.name,
+        importedAt: new Date().toISOString(),
+        metrics,
+        cloudMode: 'local_only',
+      });
+      const localMsg = `Loaded ${count.toLocaleString()} cards from ${file.name} (local browser session).`;
+      showToast(localMsg);
+      pushNotification({
+        type: 'info',
+        title: 'Catalog Imported Locally',
+        message: `Loaded ${count.toLocaleString()} cards (${metrics.inStockCount.toLocaleString()} in stock) from ${file.name}.`,
+        actionView: 'catalog',
+      });
+      return { ok: true, message: localMsg, count };
     },
-    [permissions.canImportReplaceDatabase, persistCatalog, pushNotification, showToast]
+    [
+      formatCloudSyncError,
+      permissions.canImportReplaceDatabase,
+      persistCatalog,
+      pushNotification,
+      showToast,
+    ]
   );
+
+  const handleRetryPendingCloudImport = useCallback(async () => {
+    const uid = cloudUidRef.current;
+    if (!uid || !cloudReadyRef.current || !pendingRetryCatalog) return;
+    const { catalog: pendingCat, filename } = pendingRetryCatalog;
+    const metrics = computeCatalogVerificationMetrics(pendingCat);
+    setCloudSyncing(true);
+    setCloudSyncError(null);
+    try {
+      const cloudResult = await replaceCloudCatalog(uid, pendingCat, {
+        isSelfOwner: isSelfOwnerRef.current,
+        role: activeRoleRef.current,
+      });
+      setCatalog(pendingCat);
+      persistCatalog(pendingCat);
+      setSourceFilename(`Cloud Sync (${filename})`);
+      setSelectedCardId(null);
+      setSessionSales([]);
+      setCloudSyncError(null);
+      setPendingRetryCatalog(null);
+      setImportReport({
+        filename,
+        importedAt: new Date().toISOString(),
+        metrics,
+        cloudMode: 'synced',
+        cloudResult,
+      });
+      showToast(
+        `Synced ${cloudResult.writtenCards.toLocaleString()} cards from ${filename} to cloud.`
+      );
+    } catch (err) {
+      console.error('Retry cloud import error:', err);
+      const errDetail = formatCloudSyncError(err, `users/${uid}/cards`);
+      const summary = `[${errDetail.code}] ${errDetail.phase}${
+        errDetail.failedDocId ? ` (${errDetail.failedDocId})` : ''
+      }: ${errDetail.firestoreMessage}`;
+      setCloudSyncError(summary);
+      setImportReport({
+        filename,
+        importedAt: new Date().toISOString(),
+        metrics,
+        cloudMode: 'failed',
+        cloudError: errDetail,
+      });
+      showToast(`Cloud sync retry failed: ${summary}`, 'error');
+    } finally {
+      setCloudSyncing(false);
+    }
+  }, [formatCloudSyncError, pendingRetryCatalog, persistCatalog, showToast]);
 
   const handleStartBlankDatabase = useCallback(async () => {
     if (!permissions.canImportReplaceDatabase) return;
@@ -2851,6 +3040,14 @@ export default function App() {
         hasCards={Boolean(catalog && catalog.cards.length > 0)}
         onExportBackup={handleExport}
         onDismiss={() => setBetaNoticeOpen(false)}
+      />
+
+      {/* Post-Import Verification Summary Modal (Rule 3) */}
+      <ImportVerificationModal
+        report={importReport}
+        retrying={cloudSyncing}
+        onRetryCloudSync={pendingRetryCatalog ? handleRetryPendingCloudImport : undefined}
+        onClose={() => setImportReport(null)}
       />
 
       {/* Non-intrusive Toast Notification */}

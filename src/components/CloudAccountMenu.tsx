@@ -237,10 +237,10 @@ export default function CloudAccountMenu({
                     <span>Syncing catalog with cloud...</span>
                   </>
                 ) : syncError ? (
-                  <>
-                    <CloudOff className="w-3.5 h-3.5 text-red-600 shrink-0" />
-                    <span className="text-red-700">{syncError}</span>
-                  </>
+                  <div className="flex items-start gap-2 min-w-0">
+                    <CloudOff className="w-3.5 h-3.5 text-red-600 shrink-0 mt-0.5" />
+                    <span className="text-red-700 break-words leading-snug">{syncError}</span>
+                  </div>
                 ) : sharedConnection ? (
                   <>
                     <Cloud className="w-3.5 h-3.5 text-emerald-600 shrink-0" />

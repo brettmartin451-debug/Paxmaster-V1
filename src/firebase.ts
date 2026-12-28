@@ -39,6 +39,7 @@ export enum OperationType {
 }
 
 export interface FirestoreErrorInfo {
+  code?: string;
   error: string;
   operationType: OperationType;
   path: string | null;
@@ -57,12 +58,77 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export interface ParsedFirestoreError {
+  code: string;
+  message: string;
+  path: string | null;
+  operationType: string | null;
+}
+
+export function extractFirestoreErrorDetails(error: unknown): ParsedFirestoreError {
+  if (error && typeof error === 'object') {
+    const rec = error as Record<string, unknown>;
+    if (typeof rec.code === 'string' && typeof rec.firestoreMessage === 'string') {
+      return {
+        code: rec.code,
+        message: rec.firestoreMessage,
+        path: typeof rec.path === 'string' ? rec.path : null,
+        operationType: typeof rec.phase === 'string' ? rec.phase : null,
+      };
+    }
+    if (typeof rec.code === 'string' && typeof rec.message === 'string') {
+      return {
+        code: rec.code,
+        message: rec.message,
+        path: null,
+        operationType: null,
+      };
+    }
+  }
+
+  if (error instanceof Error) {
+    try {
+      const parsed = JSON.parse(error.message) as Partial<FirestoreErrorInfo>;
+      if (parsed && typeof parsed.error === 'string') {
+        const codeMatch = parsed.error.match(/\(([^)]+)\)/);
+        return {
+          code: parsed.code || (codeMatch ? codeMatch[1] : 'firestore-error'),
+          message: parsed.error,
+          path: parsed.path ?? null,
+          operationType: parsed.operationType ?? null,
+        };
+      }
+    } catch {
+      // Plain error message
+    }
+    const codeMatch = error.message.match(/\[([a-z0-9/_-]+)\]/i) || error.message.match(/\(([^)]+)\)/);
+    return {
+      code: codeMatch ? codeMatch[1] : 'unknown',
+      message: error.message,
+      path: null,
+      operationType: null,
+    };
+  }
+
+  return {
+    code: 'unknown',
+    message: String(error),
+    path: null,
+    operationType: null,
+  };
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): never {
+  const rawCode =
+    error && typeof error === 'object' && 'code' in error && typeof (error as { code: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : undefined;
   const errInfo: FirestoreErrorInfo = {
+    code: rawCode,
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
       userId: auth.currentUser?.uid,
