@@ -22,26 +22,30 @@ import type { DailyAuditUiState } from './WorkbenchView';
 
 interface NotificationsMenuProps {
   notifications: AppNotification[];
-  quarantinedCount: number;
+  reviewQueueCount: number;
+  pendingProposalCount: number;
   pendingPriceLabelCount: number;
   dailyAudit: DailyAuditUiState;
   onMarkAllRead: () => void;
   onClearAll: () => void;
   onClickNotification: (notif: AppNotification) => void;
   onOpenWorkbenchReview: () => void;
+  onOpenWorkbenchProposals: () => void;
   onOpenLabels: () => void;
   onRunDailyCheck: () => void;
 }
 
 export default function NotificationsMenu({
   notifications,
-  quarantinedCount,
+  reviewQueueCount,
+  pendingProposalCount,
   pendingPriceLabelCount,
   dailyAudit,
   onMarkAllRead,
   onClearAll,
   onClickNotification,
   onOpenWorkbenchReview,
+  onOpenWorkbenchProposals,
   onOpenLabels,
   onRunDailyCheck,
 }: NotificationsMenuProps) {
@@ -56,7 +60,11 @@ export default function NotificationsMenu({
   });
 
   const unreadCount = notifications.filter((n) => !n.read).length;
-  const totalBadge = unreadCount + (quarantinedCount > 0 ? 1 : 0) + (pendingPriceLabelCount > 0 ? 1 : 0);
+  const totalBadge =
+    unreadCount +
+    (reviewQueueCount > 0 ? 1 : 0) +
+    (pendingProposalCount > 0 ? 1 : 0) +
+    (pendingPriceLabelCount > 0 ? 1 : 0);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -140,7 +148,10 @@ export default function NotificationsMenu({
         }`}
       >
         <Bell className="w-4 h-4" />
-        {(unreadCount > 0 || quarantinedCount > 0 || pendingPriceLabelCount > 0) && (
+        {(unreadCount > 0 ||
+          reviewQueueCount > 0 ||
+          pendingProposalCount > 0 ||
+          pendingPriceLabelCount > 0) && (
           <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[var(--pm-accent)] text-white font-mono text-[10px] font-bold flex items-center justify-center tabular-nums shadow-sm">
             {unreadCount > 0 ? (unreadCount > 99 ? '99+' : unreadCount) : '!'}
           </span>
@@ -197,9 +208,30 @@ export default function NotificationsMenu({
           </div>
 
           {/* Pinned Actionable Alerts */}
-          {(quarantinedCount > 0 || pendingPriceLabelCount > 0) && (
+          {(pendingProposalCount > 0 || reviewQueueCount > 0 || pendingPriceLabelCount > 0) && (
             <div className="p-2.5 bg-[var(--pm-surface-muted)]/60 border-b border-[var(--pm-border-subtle)] space-y-1.5">
-              {quarantinedCount > 0 && (
+              {pendingProposalCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpen(false);
+                    onOpenWorkbenchProposals();
+                  }}
+                  className="w-full px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800/60 hover:bg-emerald-100/80 dark:hover:bg-emerald-950/55 text-left flex items-center justify-between gap-2 transition-colors"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <TrendingUp className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
+                    <span className="text-xs font-semibold text-emerald-900 dark:text-emerald-200 truncate">
+                      {pendingProposalCount} market price{' '}
+                      {pendingProposalCount === 1 ? 'proposal' : 'proposals'} ready to review
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 shrink-0">
+                    Review →
+                  </span>
+                </button>
+              )}
+              {reviewQueueCount > 0 && (
                 <button
                   type="button"
                   onClick={() => {
@@ -211,8 +243,8 @@ export default function NotificationsMenu({
                   <div className="flex items-center gap-2 min-w-0">
                     <Wrench className="w-4 h-4 text-[#E04F26] dark:text-[#FB923C] shrink-0" />
                     <span className="text-xs font-semibold text-[#991B1B] dark:text-[#FCA5A5] truncate">
-                      {quarantinedCount} {quarantinedCount === 1 ? 'card' : 'cards'} held in
-                      Workbench for link/photo review
+                      {reviewQueueCount} {reviewQueueCount === 1 ? 'card' : 'cards'} flagged for
+                      paired link / photo review
                     </span>
                   </div>
                   <span className="text-[11px] font-bold text-[#E04F26] dark:text-[#FB923C] shrink-0">Review →</span>

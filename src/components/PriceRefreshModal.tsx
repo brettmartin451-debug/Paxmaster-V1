@@ -35,6 +35,7 @@ import {
 } from '../utils/tcgcsv';
 import {
   type CardVerificationMap,
+  evaluatePriceProposal,
   isSafeExternalHref,
   verifyCardViaServer,
 } from '../utils/cardVerification';
@@ -229,8 +230,17 @@ export default function PriceRefreshModal({
             continue;
           }
 
-          const newMarket = Math.round((selection.row.marketPrice as number) * 100) / 100;
-          const oldMarket = card.market ?? 0;
+          const evaluated = evaluatePriceProposal(card, selection.row.marketPrice as number);
+          const newMarket = evaluated.adjustedPrice;
+          const oldMarket = evaluated.currentMarket;
+          const condTag = evaluated.conditionAdjusted
+            ? ` (${evaluated.conditionCode} ${Math.round(evaluated.conditionMultiplier * 100)}% of ${formatCurrency(evaluated.rawNmPrice)} NM)`
+            : '';
+          const displaySubType = `${selection.row.subTypeName || 'Normal'}${condTag}${
+            evaluated.isVariantProtected
+              ? ` · VARIANT PROTECTED (${evaluated.variantReasons.join(', ')})`
+              : ''
+          }`;
 
           // Sync verified artwork & paired link back to Catalog
           if (productImageUrl || productPageUrl) {
@@ -249,17 +259,20 @@ export default function PriceRefreshModal({
               matchedNumber: card.number || null,
               matchedFinish: selection.row.subTypeName || 'Normal',
               proposedMarket: newMarket,
+              rawNmMarket: evaluated.rawNmPrice,
+              proposalStatus: null,
+              proposalFlag: evaluated.proposalFlag,
               candidates: [],
               waterfallLog: [
-                `1) TCGplayer: Matched "${product.name}" in ${group.groupName} · Market $${newMarket.toFixed(2)}`,
+                `1) TCGplayer: Matched "${product.name}" in ${group.groupName} · Proposed $${newMarket.toFixed(2)}${condTag}`,
               ],
               lastCheckedAt: nowIso,
               manualOverride: existing?.manualOverride,
             };
           }
 
-          // Safety guard: flag outside 0.5x–2x current market as Price Suspect
-          if (isPriceSuspect(oldMarket, newMarket)) {
+          // Safety guard: flag outside 0.5x–2x current market OR protected variants for manual approval
+          if (evaluated.isSuspect || evaluated.isVariantProtected || isPriceSuspect(oldMarket, newMarket)) {
             const ratio = oldMarket > 0 ? newMarket / oldMarket : 1;
             const pctChange = oldMarket > 0 ? ((newMarket - oldMarket) / oldMarket) * 100 : 0;
             suspects.push({
@@ -269,7 +282,7 @@ export default function PriceRefreshModal({
               ratio,
               pctChange,
               productName: product.name,
-              subTypeName: selection.row.subTypeName || 'Normal',
+              subTypeName: displaySubType,
               source: 'TCGplayer',
               imageUrl: productImageUrl,
               productUrl: productPageUrl,
@@ -278,7 +291,14 @@ export default function PriceRefreshModal({
           }
 
           // Safe match — apply ONLY market, price_history, and market_source
-          const nextCard = applyMarketPriceUpdate(card, newMarket, 'TCGplayer', today);
+          const nextCard = applyMarketPriceUpdate(
+            card,
+            newMarket,
+            evaluated.conditionAdjusted
+              ? `TCGplayer (${evaluated.conditionCode} ${Math.round(evaluated.conditionMultiplier * 100)}%)`
+              : 'TCGplayer',
+            today
+          );
           updatedRecords.push(nextCard);
           updatedItems.push({
             cardId: card.id,
@@ -292,7 +312,7 @@ export default function PriceRefreshModal({
             delta: Math.round((newMarket - oldMarket) * 100) / 100,
             pctChange: oldMarket > 0 ? ((newMarket - oldMarket) / oldMarket) * 100 : null,
             productName: product.name,
-            subTypeName: selection.row.subTypeName || 'Normal',
+            subTypeName: displaySubType,
             source: 'TCGplayer',
             imageUrl: productImageUrl,
             productUrl: productPageUrl,
@@ -326,14 +346,19 @@ export default function PriceRefreshModal({
                 });
 
                 // Always sync verified metadata, artwork, and paired URL back into Catalog verifications
+                // Never quarantine `no_image` into `needs_review` — mark `unverified` in-place
                 if (res.status === 'verified' || (res.status === 'no_image' && res.pairedUrl)) {
+                  const previewEval =
+                    res.marketPrice !== null && res.marketPrice > 0
+                      ? evaluatePriceProposal(card, res.marketPrice)
+                      : null;
                   verificationUpdates[card.id] = {
                     cardId: card.id,
                     status: existing?.manualOverride
                       ? 'manual_approved'
                       : res.status === 'verified'
                       ? 'verified'
-                      : 'needs_review',
+                      : 'unverified',
                     issueType: res.status === 'verified' ? null : 'no_image',
                     reason: res.status === 'verified' ? null : res.reason,
                     source: res.source === 'None' ? existing?.source ?? 'None' : res.source,
@@ -344,7 +369,10 @@ export default function PriceRefreshModal({
                     matchedSet: res.matchedSet || existing?.matchedSet || card.set,
                     matchedNumber: res.matchedNumber || card.number || null,
                     matchedFinish: res.matchedFinish || existing?.matchedFinish || null,
-                    proposedMarket: res.marketPrice ?? existing?.proposedMarket ?? card.market ?? null,
+                    proposedMarket: previewEval?.adjustedPrice ?? existing?.proposedMarket ?? null,
+                    rawNmMarket: previewEval?.rawNmPrice ?? existing?.rawNmMarket ?? null,
+                    proposalStatus: null,
+                    proposalFlag: previewEval?.proposalFlag ?? null,
                     candidates: res.candidates,
                     waterfallLog: res.waterfallLog,
                     lastCheckedAt: nowIso,
@@ -352,19 +380,31 @@ export default function PriceRefreshModal({
                   };
                 }
 
-                // Case A: Live USD Market Price returned from any of the 7 waterfall APIs
+                // Case A: Live USD Market Price returned from any of the waterfall APIs
                 if (
                   (res.status === 'verified' || res.status === 'no_image') &&
                   res.marketPrice !== null &&
                   res.marketPrice > 0
                 ) {
-                  const newMarket = Math.round(res.marketPrice * 100) / 100;
-                  const oldMarket = card.market ?? 0;
+                  const evaluated = evaluatePriceProposal(card, res.marketPrice);
+                  const newMarket = evaluated.adjustedPrice;
+                  const oldMarket = evaluated.currentMarket;
                   const sourceLabel = res.source === 'None' ? 'Web Link' : res.source;
                   const matchedName = res.matchedTitle || card.name;
-                  const finishLabel = res.matchedFinish || 'Market Price';
+                  const condTag = evaluated.conditionAdjusted
+                    ? ` (${evaluated.conditionCode} ${Math.round(evaluated.conditionMultiplier * 100)}% of ${formatCurrency(evaluated.rawNmPrice)} NM)`
+                    : '';
+                  const finishLabel = `${res.matchedFinish || 'Market Price'}${condTag}${
+                    evaluated.isVariantProtected
+                      ? ` · VARIANT PROTECTED (${evaluated.variantReasons.join(', ')})`
+                      : ''
+                  }`;
 
-                  if (isPriceSuspect(oldMarket, newMarket)) {
+                  if (
+                    evaluated.isSuspect ||
+                    evaluated.isVariantProtected ||
+                    isPriceSuspect(oldMarket, newMarket)
+                  ) {
                     const ratio = oldMarket > 0 ? newMarket / oldMarket : 1;
                     const pctChange = oldMarket > 0 ? ((newMarket - oldMarket) / oldMarket) * 100 : 0;
                     suspects.push({
@@ -382,7 +422,14 @@ export default function PriceRefreshModal({
                     return;
                   }
 
-                  const nextCard = applyMarketPriceUpdate(card, newMarket, sourceLabel, today);
+                  const nextCard = applyMarketPriceUpdate(
+                    card,
+                    newMarket,
+                    evaluated.conditionAdjusted
+                      ? `${sourceLabel} (${evaluated.conditionCode} ${Math.round(evaluated.conditionMultiplier * 100)}%)`
+                      : sourceLabel,
+                    today
+                  );
                   updatedRecords.push(nextCard);
                   updatedItems.push({
                     cardId: card.id,
@@ -511,13 +558,18 @@ export default function PriceRefreshModal({
     item: TcgcsvAmbiguousItem,
     chosen: { subTypeName: string; marketPrice: number; url?: string | null; imageUrl?: string | null }
   ) => {
-    const newMarket = Math.round(chosen.marketPrice * 100) / 100;
-    const oldMarket = item.card.market ?? 0;
+    const evaluated = evaluatePriceProposal(item.card, chosen.marketPrice);
+    const newMarket = evaluated.adjustedPrice;
+    const oldMarket = evaluated.currentMarket;
     const sourceName = item.source || 'TCGplayer';
     const chosenImg = chosen.imageUrl || item.imageUrl;
     const chosenUrl = chosen.url || item.productUrl;
+    const condTag = evaluated.conditionAdjusted
+      ? ` (${evaluated.conditionCode} ${Math.round(evaluated.conditionMultiplier * 100)}% of ${formatCurrency(evaluated.rawNmPrice)} NM)`
+      : '';
+    const displaySubType = `${chosen.subTypeName}${condTag}`;
 
-    if (isPriceSuspect(oldMarket, newMarket)) {
+    if (evaluated.isSuspect || isPriceSuspect(oldMarket, newMarket)) {
       const ratio = oldMarket > 0 ? newMarket / oldMarket : 1;
       const pctChange = oldMarket > 0 ? ((newMarket - oldMarket) / oldMarket) * 100 : 0;
       setSummary((prev) => {
@@ -536,7 +588,7 @@ export default function PriceRefreshModal({
               ratio,
               pctChange,
               productName: item.productName,
-              subTypeName: chosen.subTypeName,
+              subTypeName: displaySubType,
               source: sourceName,
               imageUrl: chosenImg,
               productUrl: chosenUrl,
@@ -547,10 +599,17 @@ export default function PriceRefreshModal({
       return;
     }
 
-    const updatedCard = applyMarketPriceUpdate(item.card, newMarket, sourceName, todayISO());
+    const updatedCard = applyMarketPriceUpdate(
+      item.card,
+      newMarket,
+      evaluated.conditionAdjusted
+        ? `${sourceName} (${evaluated.conditionCode} ${Math.round(evaluated.conditionMultiplier * 100)}%)`
+        : sourceName,
+      todayISO()
+    );
     onApplyCardUpdates(
       [updatedCard],
-      `Updated ${item.card.id} (${chosen.subTypeName}) to ${formatCurrency(newMarket)} via ${sourceName}`
+      `Updated ${item.card.id} (${displaySubType}) to ${formatCurrency(newMarket)} via ${sourceName}`
     );
 
     setSummary((prev) => {

@@ -235,25 +235,19 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'cardId', 'status', 'issueType', 'reason', 'source', 'pairedUrl',
           'imageUrl', 'fallbackImageUrl', 'matchedTitle', 'matchedSet', 'matchedNumber',
-          'matchedFinish', 'proposedMarket', 'candidates', 'waterfallLog',
-          'lastCheckedAt', 'manualOverride', 'createdAt', 'updatedAt'
+          'matchedFinish', 'proposedMarket', 'rawNmMarket', 'proposalStatus', 'proposalFlag',
+          'candidates', 'waterfallLog', 'lastCheckedAt', 'manualOverride', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == userId
         && isValidId(data.ownerId)
         && data.cardId is string && data.cardId == cardId && isValidId(data.cardId) && data.cardId.size() <= 64
-        && data.status is string && data.status in ['verified', 'needs_review', 'manual_approved']
+        && data.status is string && data.status in ['verified', 'unverified', 'needs_review', 'manual_approved']
         && data.source is string && data.source.size() >= 1 && data.source.size() <= 40
         && data.lastCheckedAt is string && data.lastCheckedAt.size() >= 1 && data.lastCheckedAt.size() <= 40
-        && optStr(data, 'issueType', 32)
-        && optStr(data, 'reason', 600)
-        && optStr(data, 'pairedUrl', 1024)
-        && optStr(data, 'imageUrl', 1024)
-        && optStr(data, 'fallbackImageUrl', 1024)
-        && optStr(data, 'matchedTitle', 240)
-        && optStr(data, 'matchedSet', 240)
-        && optStr(data, 'matchedNumber', 64)
-        && optStr(data, 'matchedFinish', 80)
         && optNum(data, 'proposedMarket', 0, 1000000)
+        && optNum(data, 'rawNmMarket', 0, 1000000)
+        && optStr(data, 'proposalStatus', 24)
+        && optStr(data, 'proposalFlag', 32)
         && optBool(data, 'manualOverride')
         && isValidVerificationCandidates(data)
         && isValidWaterfallLog(data)
@@ -627,11 +621,12 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && hasWorkspaceAccess(userId)
           && (
-            // Action: Update verification match / Workbench approval
+            // Action: Update verification match / price proposal / Workbench approval
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'issueType', 'reason', 'source', 'pairedUrl',
               'imageUrl', 'fallbackImageUrl', 'matchedTitle', 'matchedSet',
-              'matchedNumber', 'matchedFinish', 'proposedMarket', 'candidates',
+              'matchedNumber', 'matchedFinish', 'proposedMarket', 'rawNmMarket',
+              'proposalStatus', 'proposalFlag', 'candidates',
               'waterfallLog', 'lastCheckedAt', 'manualOverride', 'updatedAt'
             ])
           )

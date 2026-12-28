@@ -589,9 +589,24 @@ function sanitizeWaterfallLog(log: string[] | undefined): string[] {
 
 function buildVerificationFields(rec: CardVerificationRecord): Record<string, unknown> {
   const status =
-    rec.status === 'verified' || rec.status === 'needs_review' || rec.status === 'manual_approved'
+    rec.status === 'verified' ||
+    rec.status === 'unverified' ||
+    rec.status === 'needs_review' ||
+    rec.status === 'manual_approved'
       ? rec.status
-      : 'needs_review';
+      : 'unverified';
+  const proposalStatus =
+    rec.proposalStatus === 'pending' ||
+    rec.proposalStatus === 'approved' ||
+    rec.proposalStatus === 'rejected'
+      ? rec.proposalStatus
+      : null;
+  const proposalFlag =
+    rec.proposalFlag === 'suspect' ||
+    rec.proposalFlag === 'variant_protected' ||
+    rec.proposalFlag === 'suspect_variant'
+      ? rec.proposalFlag
+      : null;
   return {
     status,
     issueType: optStr(rec.issueType, 32),
@@ -605,6 +620,9 @@ function buildVerificationFields(rec: CardVerificationRecord): Record<string, un
     matchedNumber: optStr(rec.matchedNumber, 64),
     matchedFinish: optStr(rec.matchedFinish, 80),
     proposedMarket: optNum(rec.proposedMarket, 0, 1000000),
+    rawNmMarket: optNum(rec.rawNmMarket, 0, 1000000),
+    proposalStatus,
+    proposalFlag,
     candidates: sanitizeCandidates(rec.candidates),
     waterfallLog: sanitizeWaterfallLog(rec.waterfallLog),
     lastCheckedAt: reqStr(rec.lastCheckedAt, 40, new Date().toISOString()),
@@ -702,9 +720,12 @@ function docToVerificationRecord(raw: Record<string, unknown>): CardVerification
   return {
     cardId: String(raw.cardId ?? ''),
     status:
-      raw.status === 'verified' || raw.status === 'needs_review' || raw.status === 'manual_approved'
+      raw.status === 'verified' ||
+      raw.status === 'unverified' ||
+      raw.status === 'needs_review' ||
+      raw.status === 'manual_approved'
         ? raw.status
-        : 'needs_review',
+        : 'unverified',
     issueType:
       typeof raw.issueType === 'string'
         ? (raw.issueType as CardVerificationRecord['issueType'])
@@ -721,6 +742,19 @@ function docToVerificationRecord(raw: Record<string, unknown>): CardVerification
     matchedNumber: typeof raw.matchedNumber === 'string' ? raw.matchedNumber : null,
     matchedFinish: typeof raw.matchedFinish === 'string' ? raw.matchedFinish : null,
     proposedMarket: typeof raw.proposedMarket === 'number' ? raw.proposedMarket : null,
+    rawNmMarket: typeof raw.rawNmMarket === 'number' ? raw.rawNmMarket : null,
+    proposalStatus:
+      raw.proposalStatus === 'pending' ||
+      raw.proposalStatus === 'approved' ||
+      raw.proposalStatus === 'rejected'
+        ? raw.proposalStatus
+        : null,
+    proposalFlag:
+      raw.proposalFlag === 'suspect' ||
+      raw.proposalFlag === 'variant_protected' ||
+      raw.proposalFlag === 'suspect_variant'
+        ? raw.proposalFlag
+        : null,
     candidates: Array.isArray(raw.candidates) ? (raw.candidates as VerifiedCandidate[]) : [],
     waterfallLog: Array.isArray(raw.waterfallLog) ? (raw.waterfallLog as string[]) : [],
     lastCheckedAt:
@@ -2850,6 +2884,44 @@ export async function wipeOwnerCloudWorkspace(
   );
 
   return { cards, bulkBoxes, verifications, setMappings, customPhotos };
+}
+
+export interface ResetVerificationStateResult {
+  deletedCount: number;
+  verifiedServerCount: number;
+}
+
+/**
+ * Owner / Co-Owner verification-state reset: deletes ONLY documents in
+ * `users/{workspaceOwnerId}/verifications` so stale review/quarantine records are cleared.
+ * NEVER reads, modifies, or deletes any card documents, bulk boxes, counters, or custom photos.
+ */
+export async function clearWorkspaceVerifications(
+  workspaceOwnerId: string
+): Promise<ResetVerificationStateResult> {
+  if (!isValidFirestoreDocId(workspaceOwnerId, 128)) {
+    throw new Error('Invalid workspace owner ID.');
+  }
+  ensureKnownUid(workspaceOwnerId);
+
+  const deletedCount = await deleteAllOwnerSubcollectionDocs(
+    workspaceOwnerId,
+    'verifications'
+  );
+  knownDocs.verifications.clear();
+
+  let verifiedServerCount = 0;
+  try {
+    const colRef = collection(db, 'users', workspaceOwnerId, 'verifications');
+    const countSnap = await getCountFromServer(
+      query(colRef, where('ownerId', '==', workspaceOwnerId))
+    );
+    verifiedServerCount = countSnap.data().count;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, `users/${workspaceOwnerId}/verifications`);
+  }
+
+  return { deletedCount, verifiedServerCount };
 }
 
 // ---- Live Shared Workspace Invites & Team Member Management ----

@@ -53,7 +53,9 @@ import {
 interface CatalogViewProps {
   cards: CardRecord[];
   bulkBoxes?: BulkBoxRecord[];
-  quarantinedCardIds: Set<string>;
+  reviewQueueCardIds: Set<string>;
+  unverifiedCardIds: Set<string>;
+  pendingProposalCount: number;
   dailyAuditRunning: boolean;
   pricingRules: PricingRules;
   canViewCostBasis?: boolean;
@@ -64,6 +66,7 @@ interface CatalogViewProps {
   onRunDailyCheck: () => void;
   onOpenSetMappings: () => void;
   onOpenWorkbenchReview: () => void;
+  onOpenWorkbenchProposals: () => void;
   onBatchUpdateCards: (updatedCards: CardRecord[], toastMessage?: string) => void;
   onCreateBulkBoxFromCards?: (
     box: BulkBoxRecord,
@@ -108,7 +111,9 @@ export function statusTextClass(status: string): string {
 export default function CatalogView({
   cards,
   bulkBoxes = [],
-  quarantinedCardIds,
+  reviewQueueCardIds,
+  unverifiedCardIds,
+  pendingProposalCount,
   dailyAuditRunning,
   pricingRules,
   canViewCostBasis = true,
@@ -119,6 +124,7 @@ export default function CatalogView({
   onRunDailyCheck,
   onOpenSetMappings,
   onOpenWorkbenchReview,
+  onOpenWorkbenchProposals,
   onBatchUpdateCards,
   onCreateBulkBoxFromCards,
 }: CatalogViewProps) {
@@ -212,13 +218,11 @@ export default function CatalogView({
     };
   }, [actionsMenuOpen]);
 
-  const locatedCards = useMemo(
-    () => cards.filter((c) => isLocatedCard(c) && !quarantinedCardIds.has(c.id)),
-    [cards, quarantinedCardIds]
-  );
-  const quarantinedCount = useMemo(
-    () => cards.filter((c) => isLocatedCard(c) && quarantinedCardIds.has(c.id)).length,
-    [cards, quarantinedCardIds]
+  // Never hide or quarantine cards out of Catalog — every located card stays visible and counted
+  const locatedCards = useMemo(() => cards.filter(isLocatedCard), [cards]);
+  const reviewQueueCount = useMemo(
+    () => locatedCards.filter((c) => reviewQueueCardIds.has(c.id)).length,
+    [locatedCards, reviewQueueCardIds]
   );
   const totals = useMemo(() => computeInStockTotals(locatedCards), [locatedCards]);
   const portfolioMargins = useMemo(
@@ -784,8 +788,33 @@ export default function CatalogView({
         </div>
       )}
 
-      {/* Compact Quarantine Notice (only shown when items need Workbench review) */}
-      {quarantinedCount > 0 && (
+      {/* Pending Price Proposals Notice */}
+      {pendingProposalCount > 0 && (
+        <div
+          role="status"
+          className="pm-card border border-emerald-500/40 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 text-sm min-w-0">
+            <ShieldCheck className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
+            <p className="text-xs sm:text-sm font-medium text-[var(--pm-ink)]">
+              <strong>{pendingProposalCount}</strong> market price{' '}
+              {pendingProposalCount === 1 ? 'proposal is' : 'proposals are'} waiting for your
+              review in Workbench (no prices were applied automatically).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenWorkbenchProposals}
+            className="min-h-[36px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Wrench className="w-3.5 h-3.5" />
+            Review Proposals ({pendingProposalCount})
+          </button>
+        </div>
+      )}
+
+      {/* Non-Destructive Link Review Notice (cards stay visible in Catalog) */}
+      {reviewQueueCount > 0 && (
         <div
           role="status"
           className="pm-card border border-[var(--pm-accent)]/40 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
@@ -793,9 +822,9 @@ export default function CatalogView({
           <div className="flex items-center gap-2.5 text-sm min-w-0">
             <AlertTriangle className="w-4 h-4 text-[var(--pm-accent)] shrink-0" />
             <p className="text-xs sm:text-sm font-medium text-[var(--pm-ink)]">
-              <strong>{quarantinedCount}</strong>{' '}
-              {quarantinedCount === 1 ? 'card needs' : 'cards need'} link or image review in
-              Workbench.
+              <strong>{reviewQueueCount}</strong>{' '}
+              {reviewQueueCount === 1 ? 'card is' : 'cards are'} flagged for paired link or photo
+              review in Workbench (all cards remain visible in Catalog).
             </p>
           </div>
           <button
@@ -804,7 +833,7 @@ export default function CatalogView({
             className="min-h-[36px] px-3.5 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
           >
             <Wrench className="w-3.5 h-3.5" />
-            Review ({quarantinedCount})
+            Link Review ({reviewQueueCount})
           </button>
         </div>
       )}
@@ -1539,6 +1568,27 @@ export default function CatalogView({
                                 <span className="truncate max-w-[240px]">{card.variant}</span>
                               </>
                             )}
+                            {reviewQueueCardIds.has(card.id) ? (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span
+                                  title="Paired link or photo flagged for review in Workbench"
+                                  className="font-semibold text-[var(--pm-accent)]"
+                                >
+                                  Link Review
+                                </span>
+                              </>
+                            ) : unverifiedCardIds.has(card.id) ? (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span
+                                  title="No automatic external match found — kept in Catalog"
+                                  className="font-medium text-amber-700 dark:text-amber-400"
+                                >
+                                  Unverified
+                                </span>
+                              </>
+                            ) : null}
                           </div>
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap align-middle font-mono text-xs font-semibold text-[var(--pm-ink)]">
@@ -1715,6 +1765,21 @@ export default function CatalogView({
                         <span className={statusTextClass(card.status)}>
                           {formatStatus(card.status)}
                         </span>
+                        {reviewQueueCardIds.has(card.id) ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-semibold text-[var(--pm-accent)]">
+                              Link Review
+                            </span>
+                          </>
+                        ) : unverifiedCardIds.has(card.id) ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-medium text-amber-700 dark:text-amber-400">
+                              Unverified
+                            </span>
+                          </>
+                        ) : null}
                       </div>
                       {showMarginData &&
                         margin &&

@@ -11,6 +11,7 @@ import {
   Loader2,
   Printer,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Sliders,
   Tag,
@@ -35,11 +36,13 @@ import {
 import WorkbenchCardReviewPanel, {
   type ApproveReviewedCardPayload,
 } from './WorkbenchCardReviewPanel';
+import WorkbenchPriceProposalsPanel from './WorkbenchPriceProposalsPanel';
 import PricingRulesModal from './PricingRulesModal';
 import type { PricingRules } from '../utils/pricingRules';
 
 export type WorkbenchTab =
   | 'all'
+  | 'proposals'
   | 'review'
   | 'labels'
   | 'price_moves'
@@ -62,6 +65,11 @@ interface WorkbenchViewProps {
   customPhotos: CustomCardPhotoMap;
   setMappings: SetMappingMap;
   dailyAudit: DailyAuditUiState;
+  autoDailyAuditEnabled: boolean;
+  onToggleAutoDailyAudit: (enabled: boolean) => void;
+  canResetVerificationState: boolean;
+  resettingVerifications: boolean;
+  onResetVerificationState: () => Promise<void>;
   initialTab?: WorkbenchTab;
   onSelectCard: (cardId: string) => void;
   onPreviewCard: (card: CardRecord) => void;
@@ -72,6 +80,9 @@ interface WorkbenchViewProps {
   onSyncAllPriceLabels: (items: LabelPriceUpdateItem[]) => void;
   onApproveReviewedCard: (payload: ApproveReviewedCardPayload) => void;
   onSingleCardVerified: (card: CardRecord, result: ServerVerifyResult) => void;
+  onApprovePriceProposal: (cardId: string) => void;
+  onRejectPriceProposal: (cardId: string) => void;
+  onBulkApproveSafeProposals: (cardIds: string[]) => void;
   onOpenLabels: () => void;
   pricingRules: PricingRules;
   canEditPricingRules?: boolean;
@@ -85,6 +96,11 @@ export default function WorkbenchView({
   customPhotos,
   setMappings,
   dailyAudit,
+  autoDailyAuditEnabled,
+  onToggleAutoDailyAudit,
+  canResetVerificationState,
+  resettingVerifications,
+  onResetVerificationState,
   initialTab,
   onSelectCard,
   onPreviewCard,
@@ -95,12 +111,16 @@ export default function WorkbenchView({
   onSyncAllPriceLabels,
   onApproveReviewedCard,
   onSingleCardVerified,
+  onApprovePriceProposal,
+  onRejectPriceProposal,
+  onBulkApproveSafeProposals,
   onOpenLabels,
   pricingRules,
   canEditPricingRules = true,
   onUpdatePricingRules,
 }: WorkbenchViewProps) {
   const [activeTab, setActiveTab] = useState<WorkbenchTab>(initialTab || 'all');
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [slowDays, setSlowDays] = useState<number>(30);
   const [onlineMinMarket, setOnlineMinMarket] = useState<number>(35);
   const [gradingMinMarket, setGradingMinMarket] = useState<number>(25);
@@ -113,11 +133,26 @@ export default function WorkbenchView({
     }
   }, [initialTab]);
 
-  const quarantinedCount = useMemo(
+  const reviewQueueCount = useMemo(
     () =>
       cards.filter((c) => isLocatedCard(c) && verifications[c.id]?.status === 'needs_review')
         .length,
     [cards, verifications]
+  );
+
+  const pendingProposalCount = useMemo(
+    () =>
+      cards.filter((c) => {
+        if (!isLocatedCard(c)) return false;
+        const rec = verifications[c.id];
+        return Boolean(rec && rec.proposalStatus === 'pending' && rec.proposedMarket !== null);
+      }).length,
+    [cards, verifications]
+  );
+
+  const totalVerificationRecords = useMemo(
+    () => Object.keys(verifications).length,
+    [verifications]
   );
 
   const analysis = useMemo(
@@ -146,8 +181,8 @@ export default function WorkbenchView({
           <div>
             <h1 className="font-display text-2xl font-bold text-[var(--pm-ink)]">Workbench</h1>
             <p className="mt-1 text-sm text-[var(--pm-ink-muted)]">
-              Review quarantined links &amp; photos, pair direct card pages, update price labels,
-              and act on market shifts, velocity, online picks, and grading ROI.
+              Review condition-adjusted market price proposals, fix broken paired links or photos,
+              update price labels, and act on velocity, online picks, and grading ROI.
             </p>
           </div>
 
@@ -203,20 +238,105 @@ export default function WorkbenchView({
           />
         )}
 
-        {/* Daily Check Status & Progress Strip */}
-        <div className="pt-2 border-t border-[var(--pm-border-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--pm-ink-muted)]">
-          <span>
-            Waterfall:{' '}
-            <strong className="text-[var(--pm-ink)]">
-              TCGplayer → PriceCharting → Bulbapedia → Limitless TCG → Pokémon TCG API → TCGdex
-            </strong>{' '}
-            (Pokémon any language · Market Price only · auto-runs every 24h)
-          </span>
-          <span className="font-mono tabular-nums">
-            Last full check:{' '}
-            <strong className="text-[var(--pm-ink)]">{formatRelativeCheckTime(dailyAudit.lastRunAt)}</strong>
-          </span>
+        {/* Daily Check Status, Opt-In Auto-Run Toggle & Owner Verification Reset */}
+        <div className="pt-2.5 border-t border-[var(--pm-border-subtle)] flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs text-[var(--pm-ink-muted)]">
+          <div className="space-y-1">
+            <p>
+              Waterfall:{' '}
+              <strong className="text-[var(--pm-ink)]">
+                TCGplayer → PriceCharting → Bulbapedia → Limitless TCG → Pokémon TCG API → TCGdex
+              </strong>{' '}
+              (proposals only · condition-adjusted · never auto-applies prices)
+            </p>
+            <p className="font-mono tabular-nums">
+              Last full check:{' '}
+              <strong className="text-[var(--pm-ink)]">{formatRelativeCheckTime(dailyAudit.lastRunAt)}</strong>
+              {totalVerificationRecords > 0 && (
+                <>
+                  {' '}
+                  ·{' '}
+                  <span>{totalVerificationRecords.toLocaleString()} verification records</span>
+                </>
+              )}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            {/* Opt-in 24h Automatic Sweep Toggle (OFF by default) */}
+            <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoDailyAuditEnabled}
+                onChange={(e) => onToggleAutoDailyAudit(e.target.checked)}
+                className="w-3.5 h-3.5 rounded accent-[var(--pm-accent)]"
+              />
+              <span className="font-semibold">Auto-run every 24h</span>
+              <span className="font-mono text-[11px] text-[var(--pm-ink-muted)]">
+                ({autoDailyAuditEnabled ? 'ON' : 'OFF'})
+              </span>
+            </label>
+
+            {/* Owner / Co-Owner Verification-State Reset Control (Task 1) */}
+            {canResetVerificationState && (
+              <button
+                type="button"
+                disabled={resettingVerifications || dailyAudit.running}
+                onClick={() => setConfirmResetOpen((v) => !v)}
+                className="min-h-[34px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] disabled:opacity-45 text-[var(--pm-ink)] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+              >
+                {resettingVerifications ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--pm-accent)]" />
+                ) : (
+                  <RotateCcw className="w-3.5 h-3.5 text-[var(--pm-accent)]" />
+                )}
+                Reset Verification State
+              </button>
+            )}
+          </div>
         </div>
+
+        {/* Inline Confirmation Panel for Reset Verification State */}
+        {canResetVerificationState && confirmResetOpen && (
+          <div className="rounded-xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/80 dark:bg-amber-950/35 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <div className="space-y-0.5 text-amber-950 dark:text-amber-200">
+              <p className="font-bold">
+                Clear all {totalVerificationRecords.toLocaleString()} verification records for this
+                workspace?
+              </p>
+              <p>
+                Removes all review flags ({reviewQueueCount}), pending proposals (
+                {pendingProposalCount}), and unverified/paired check records so the Review queue
+                resets to 0. <strong>0 card documents, prices, or photos will be modified.</strong>
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={resettingVerifications}
+                onClick={async () => {
+                  await onResetVerificationState();
+                  setConfirmResetOpen(false);
+                }}
+                className="min-h-[36px] px-3.5 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-50 text-white font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                {resettingVerifications ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="w-3.5 h-3.5" />
+                )}
+                {resettingVerifications ? 'Resetting...' : 'Confirm Reset'}
+              </button>
+              <button
+                type="button"
+                disabled={resettingVerifications}
+                onClick={() => setConfirmResetOpen(false)}
+                className="min-h-[36px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] font-semibold"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
 
         {dailyAudit.running && dailyAudit.total > 0 && (
           <div className="w-full h-2 bg-[var(--pm-surface-muted)] rounded-full overflow-hidden">
@@ -230,19 +350,19 @@ export default function WorkbenchView({
         )}
       </section>
 
-      {/* Quarantine Alert Banner */}
-      {quarantinedCount > 0 && activeTab !== 'review' && (
+      {/* Link Review Alert Banner (cards remain visible in Catalog) */}
+      {reviewQueueCount > 0 && activeTab !== 'review' && (
         <div className="bg-amber-50 dark:bg-amber-950/35 border border-amber-300/80 dark:border-amber-700/60 rounded-2xl px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-2.5 text-sm">
             <AlertTriangle className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
             <div>
               <p className="font-bold text-[var(--pm-ink)]">
-                {quarantinedCount} {quarantinedCount === 1 ? 'card needs' : 'cards need'} link
-                pairing or photo approval to return to Catalog
+                {reviewQueueCount} {reviewQueueCount === 1 ? 'card is' : 'cards are'} flagged for
+                paired link or photo review
               </p>
               <p className="text-xs text-[var(--pm-ink-muted)]">
-                Review mismatches, paste a direct card URL to auto-pair, or upload your own photo
-                for Chinese/foreign variants.
+                All cards stay visible in your Catalog. Review broken paired links, paste a direct
+                card URL, or upload your own photo here.
               </p>
             </div>
           </div>
@@ -251,7 +371,7 @@ export default function WorkbenchView({
             onClick={() => setActiveTab('review')}
             className="min-h-[38px] px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-xs font-bold whitespace-nowrap shrink-0"
           >
-            Open Review Queue ({quarantinedCount})
+            Open Link Review ({reviewQueueCount})
           </button>
         </div>
       )}
@@ -328,7 +448,8 @@ export default function WorkbenchView({
         {(
           [
             ['all', 'All Alerts', null],
-            ['review', 'Card Review & Pairing', quarantinedCount],
+            ['proposals', 'Price Proposals', pendingProposalCount],
+            ['review', 'Link & Photo Review', reviewQueueCount],
             ['labels', 'Price Labels', analysis.totalLabelAlertCount],
             ['price_moves', 'Price Changes', analysis.priceChanges.length],
             ['slow', 'Slow Movers', analysis.slowMovers.length],
@@ -357,7 +478,7 @@ export default function WorkbenchView({
                   className={`ml-1.5 font-mono tabular-nums ${
                     active
                       ? 'opacity-80'
-                      : (id === 'labels' || id === 'review') && count > 0
+                      : (id === 'proposals' || id === 'labels' || id === 'review') && count > 0
                       ? 'text-[var(--pm-accent)] font-bold'
                       : 'text-[var(--pm-ink-subtle)]'
                   }`}
@@ -370,7 +491,20 @@ export default function WorkbenchView({
         })}
       </div>
 
-      {/* SECTION 0: Card Review, Direct URL Auto-Pairing & Photo Upload */}
+      {/* SECTION 0A: Price Proposals Review (Condition-Adjusted, Never Auto-Applied) */}
+      {showSection('proposals') && (
+        <WorkbenchPriceProposalsPanel
+          cards={cards}
+          verifications={verifications}
+          onApproveProposal={onApprovePriceProposal}
+          onRejectProposal={onRejectPriceProposal}
+          onBulkApproveSafe={onBulkApproveSafeProposals}
+          onSelectCard={onSelectCard}
+          onPreviewCard={onPreviewCard}
+        />
+      )}
+
+      {/* SECTION 0B: Card Link Pairing & Photo Uploads */}
       {showSection('review') && (
         <WorkbenchCardReviewPanel
           cards={cards}

@@ -25,7 +25,9 @@ import {
   type ServerPairUrlResult,
   type ServerVerifyResult,
   type VerifiedCandidate,
+  applyConditionMultiplier,
   compressCardPhotoFile,
+  getConditionMultiplier,
   isChineseOrForeignVariant,
   isSafeExternalHref,
   pairCardUrlViaServer,
@@ -125,6 +127,8 @@ function ReviewCardEditor({
   const fileRef = useRef<HTMLInputElement>(null);
 
   const isChineseOrForeign = isChineseOrForeignVariant(card);
+  const isGradedSlab = card.id.startsWith('SLB-') || Boolean(card.grader);
+  const condInfo = getConditionMultiplier(card.condition, { isGradedSlab });
   const externalLinks = buildExternalCardLinks(card);
 
   // Sync if card changes
@@ -169,8 +173,11 @@ function ReviewCardEditor({
         setSelectedFinish(res.matchedFinish || '');
         setSelectedSource(res.source === 'Unknown' ? 'Manual' : res.source);
         if (res.marketPrice !== null && res.marketPrice > 0) {
-          setEditMarket(String(res.marketPrice));
-          if (Math.abs(res.marketPrice - (card.market ?? 0)) >= 0.5) {
+          const adjPrice = applyConditionMultiplier(res.marketPrice, card.condition, {
+            isGradedSlab,
+          });
+          setEditMarket(String(adjPrice));
+          if (Math.abs(adjPrice - (card.market ?? 0)) >= 0.5) {
             setRepriceLabel(true);
           }
         }
@@ -202,7 +209,10 @@ function ReviewCardEditor({
       if (res.matchedFinish) setSelectedFinish(res.matchedFinish);
       if (res.source !== 'None') setSelectedSource(res.source);
       if (res.marketPrice !== null && res.marketPrice > 0) {
-        setEditMarket(String(res.marketPrice));
+        const adjPrice = applyConditionMultiplier(res.marketPrice, card.condition, {
+          isGradedSlab,
+        });
+        setEditMarket(String(adjPrice));
       }
     } catch (err) {
       setPairError(err instanceof Error ? err.message : 'Auto-check failed.');
@@ -219,17 +229,29 @@ function ReviewCardEditor({
     setPairedSet(c.subtitle);
     setSelectedFinish(c.finish || '');
     setSelectedSource(c.source);
-    if (c.marketPrice !== null && c.marketPrice > 0) {
-      setEditMarket(String(c.marketPrice));
-      if (Math.abs(c.marketPrice - (card.market ?? 0)) >= 0.5) {
+    const adjPrice =
+      c.marketPrice !== null && c.marketPrice > 0
+        ? applyConditionMultiplier(c.marketPrice, card.condition, { isGradedSlab })
+        : null;
+    if (adjPrice !== null) {
+      setEditMarket(String(adjPrice));
+      if (Math.abs(adjPrice - (card.market ?? 0)) >= 0.5) {
         setRepriceLabel(true);
       }
     }
     setPairResult({
       paired: true,
       statusMessage: `Selected "${c.title}" (${c.source}${
-        c.marketPrice !== null ? ` · Market ${formatCurrency(c.marketPrice)}` : ''
-      }). Review details and click Approve & Return to Catalog.`,
+        adjPrice !== null
+          ? ` · ${formatCurrency(adjPrice)}${
+              condInfo.adjusted && c.marketPrice !== null
+                ? ` (${condInfo.code} ${Math.round(
+                    condInfo.multiplier * 100
+                  )}% of ${formatCurrency(c.marketPrice)} NM)`
+                : ''
+            }`
+          : ''
+      }). Review details and click Approve to save.`,
       source: c.source,
       pairedUrl: c.url,
       imageUrl: c.imageUrl,
@@ -334,11 +356,11 @@ function ReviewCardEditor({
             </span>
             {isQuarantined ? (
               <span className="text-xs font-bold text-red-700 dark:text-red-400">
-                Removed from Catalog · Needs Review
+                In Catalog · Link / Photo Review
               </span>
             ) : (
               <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                Active in Catalog · Manual Re-Pair
+                In Catalog · Manual Re-Pair
               </span>
             )}
             {isChineseOrForeign && (
@@ -437,7 +459,19 @@ function ReviewCardEditor({
                   <p className="text-xs font-semibold text-[var(--pm-ink)] line-clamp-2">{cand.title}</p>
                   <p className="text-[11px] text-[var(--pm-ink-muted)] truncate">{cand.subtitle}</p>
                   <p className="text-xs font-mono font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
-                    {cand.marketPrice !== null ? `Mkt ${formatCurrency(cand.marketPrice)}` : 'No price'}
+                    {cand.marketPrice !== null
+                      ? `${formatCurrency(
+                          applyConditionMultiplier(cand.marketPrice, card.condition, {
+                            isGradedSlab,
+                          })
+                        )}${
+                          condInfo.adjusted
+                            ? ` (${condInfo.code} ${Math.round(
+                                condInfo.multiplier * 100
+                              )}% of ${formatCurrency(cand.marketPrice)})`
+                            : ''
+                        }`
+                      : 'No price'}
                   </p>
                   <button
                     type="button"
@@ -615,23 +649,29 @@ function ReviewCardEditor({
                   pairResult.finishOptions.length > 1 && (
                     <div className="pt-1 flex flex-wrap items-center gap-1.5">
                       <span className="font-semibold text-[var(--pm-ink)]">Finish Market Price:</span>
-                      {pairResult.finishOptions.map((opt) => (
-                        <button
-                          key={opt.subTypeName}
-                          type="button"
-                          onClick={() => {
-                            setSelectedFinish(opt.subTypeName);
-                            setEditMarket(String(opt.marketPrice));
-                          }}
-                          className={`px-2 py-0.5 rounded-md border text-[11px] font-mono ${
-                            selectedFinish === opt.subTypeName
-                              ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)] border-[var(--pm-primary)]'
-                              : 'bg-[var(--pm-surface)] text-[var(--pm-ink)] border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)]'
-                          }`}
-                        >
-                          {opt.subTypeName}: {formatCurrency(opt.marketPrice)}
-                        </button>
-                      ))}
+                      {pairResult.finishOptions.map((opt) => {
+                        const adjOpt = applyConditionMultiplier(opt.marketPrice, card.condition, {
+                          isGradedSlab,
+                        });
+                        return (
+                          <button
+                            key={opt.subTypeName}
+                            type="button"
+                            onClick={() => {
+                              setSelectedFinish(opt.subTypeName);
+                              setEditMarket(String(adjOpt));
+                            }}
+                            className={`px-2 py-0.5 rounded-md border text-[11px] font-mono ${
+                              selectedFinish === opt.subTypeName
+                                ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)] border-[var(--pm-primary)]'
+                                : 'bg-[var(--pm-surface)] text-[var(--pm-ink)] border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)]'
+                            }`}
+                          >
+                            {opt.subTypeName}: {formatCurrency(adjOpt)}
+                            {condInfo.adjusted ? ` (${condInfo.code})` : ''}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -711,7 +751,7 @@ function ReviewCardEditor({
                   onChange={(e) => setManualOverride(e.target.checked)}
                   className="w-4 h-4 rounded accent-[var(--pm-primary)]"
                 />
-                <span>Keep manually approved (skip auto-quarantine)</span>
+                <span>Keep manually approved on future link checks</span>
               </label>
             </div>
 
@@ -721,13 +761,13 @@ function ReviewCardEditor({
               disabled={!canApprove}
               title={
                 canApprove
-                  ? 'Approve card details and return it to the active Catalog'
-                  : 'Pair a verified link, upload your own photo, or check manual approval to return to Catalog'
+                  ? 'Approve card pairing and clear review flag'
+                  : 'Pair a verified link, upload your own photo, or check manual approval'
               }
               className="min-h-[42px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
             >
               <CheckCircle2 className="w-4 h-4" />
-              {isQuarantined ? 'Approve & Return to Catalog' : 'Save Pairing & Updates'}
+              {isQuarantined ? 'Approve & Clear Flag' : 'Save Pairing & Updates'}
             </button>
           </div>
 
@@ -804,12 +844,11 @@ export default function WorkbenchCardReviewPanel({
           <Upload className="w-5 h-5 text-[var(--pm-accent)] shrink-0 mt-0.5" />
           <div>
             <h2 className="font-display text-base font-bold text-[var(--pm-ink)]">
-              Card Review, Link Pairing &amp; Photo Uploads ({quarantinedCards.length} pending)
+              Link Pairing &amp; Photo Review ({quarantinedCards.length} flagged)
             </h2>
             <p className="text-xs text-[var(--pm-ink-muted)]">
-              Cards with broken links, ambiguous matches, or missing artwork are held off Catalog
-              here. Paste a direct link to auto-pair or upload your own photo (ideal for Chinese
-              variants), then approve to restore to Catalog.
+              Cards with broken user-supplied links or manual flags appear here while remaining
+              visible in your Catalog. Paste a direct link to auto-pair or upload your own photo.
             </p>
           </div>
         </div>
@@ -852,8 +891,8 @@ export default function WorkbenchCardReviewPanel({
           <div className="flex items-center gap-2.5">
             <CheckCircle2 className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0" />
             <span>
-              No cards are currently quarantined for link or artwork errors. Use the search box
-              above to manually pair any card or upload a custom photo.
+              Review queue is clear (0 flagged cards). Use the search box above anytime to pair a
+              direct link or upload a custom photo.
             </span>
           </div>
         </div>

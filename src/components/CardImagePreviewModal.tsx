@@ -17,6 +17,8 @@ import { buildExternalCardLinks } from '../utils/cardImages';
 import {
   type CardVerificationRecord,
   type ServerVerifyResult,
+  applyConditionMultiplier,
+  getConditionMultiplier,
   isSafeExternalHref,
   verifyCardViaServer,
 } from '../utils/cardVerification';
@@ -132,22 +134,30 @@ export default function CardImagePreviewModal({
   const activeSubtitle =
     liveResult?.matchedSet || verification?.matchedSet || card.set;
   const activePairedUrl = liveResult?.pairedUrl || verification?.pairedUrl || null;
+  const isGradedSlab = card.id.startsWith('SLB-') || Boolean(card.grader);
+  const condInfo = getConditionMultiplier(card.condition, { isGradedSlab });
+  const rawNmMarket = liveResult?.marketPrice ?? verification?.rawNmMarket ?? null;
   const activeMarket =
-    liveResult?.marketPrice ?? verification?.proposedMarket ?? null;
+    liveResult?.marketPrice !== null && liveResult?.marketPrice !== undefined
+      ? applyConditionMultiplier(liveResult.marketPrice, card.condition, { isGradedSlab })
+      : verification?.proposedMarket ?? null;
   const activeFinish =
     liveResult?.matchedFinish || verification?.matchedFinish || null;
 
   const issueReason =
     fetchError ||
     liveResult?.reason ||
-    (verification?.status === 'needs_review' ? verification.reason : null) ||
+    (verification?.status === 'needs_review' || verification?.status === 'unverified'
+      ? verification.reason
+      : null) ||
     (imgFailed ? 'Card artwork failed to load from the paired link.' : null);
 
   const isProblem =
     Boolean(fetchError) ||
     imgFailed ||
     (liveResult !== null && liveResult.status !== 'verified') ||
-    (!customPhotoUrl && verification?.status === 'needs_review');
+    (!customPhotoUrl &&
+      (verification?.status === 'needs_review' || verification?.status === 'unverified'));
 
   const waterfallLog = liveResult?.waterfallLog ?? verification?.waterfallLog ?? [];
 
@@ -267,7 +277,15 @@ export default function CardImagePreviewModal({
                   Paired via <strong className="text-[#14213D]">{activeSource}</strong>
                   {activeSubtitle ? ` · ${activeSubtitle}` : ''}
                   {activeFinish ? ` · ${activeFinish}` : ''}
-                  {activeMarket !== null ? ` · Market ${formatCurrency(activeMarket)}` : ''}
+                  {activeMarket !== null
+                    ? ` · Proposed ${formatCurrency(activeMarket)}${
+                        condInfo.adjusted && rawNmMarket !== null
+                          ? ` (${condInfo.code} ${Math.round(
+                              condInfo.multiplier * 100
+                            )}% of ${formatCurrency(rawNmMarket)} NM)`
+                          : ''
+                      }`
+                    : ''}
                 </p>
               </div>
               {isSafeExternalHref(activePairedUrl) && (

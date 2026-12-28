@@ -307,7 +307,7 @@
         },
         "status": {
           "type": "string",
-          "enum": ["verified", "needs_review", "manual_approved"]
+          "enum": ["verified", "unverified", "needs_review", "manual_approved"]
         },
         "issueType": {
           "type": "string",
@@ -351,6 +351,17 @@
         },
         "proposedMarket": {
           "type": "number"
+        },
+        "rawNmMarket": {
+          "type": "number"
+        },
+        "proposalStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "proposalFlag": {
+          "type": "string",
+          "enum": ["suspect", "variant_protected", "suspect_variant"]
         },
         "candidates": {
           "type": "array",

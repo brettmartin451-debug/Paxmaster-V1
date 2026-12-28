@@ -26,6 +26,7 @@ import {
 } from './firebase';
 import {
   CloudBatchSyncError,
+  clearWorkspaceVerifications,
   ensureUserWorkspaceAndMigrate,
   leaveSharedWorkspace,
   loadUserActiveSharedWorkspace,
@@ -135,10 +136,13 @@ import {
   type CardVerificationRecord,
   type CustomCardPhotoMap,
   type ServerVerifyResult,
+  evaluatePriceProposal,
   isDailyAuditDue,
+  loadAutoDailyAuditEnabled,
   loadCardVerifications,
   loadCustomCardPhotos,
   loadLastDailyAuditAt,
+  saveAutoDailyAuditEnabled,
   saveCardVerifications,
   saveCustomCardPhotos,
   saveLastDailyAuditAt,
@@ -219,6 +223,10 @@ export default function App() {
     total: 0,
     lastRunAt: loadLastDailyAuditAt(),
   }));
+  const [autoDailyAuditEnabled, setAutoDailyAuditEnabled] = useState<boolean>(() =>
+    loadAutoDailyAuditEnabled()
+  );
+  const [resettingVerifications, setResettingVerifications] = useState<boolean>(false);
   const [workbenchTabRequest, setWorkbenchTabRequest] = useState<WorkbenchTab | undefined>(
     undefined
   );
@@ -1687,7 +1695,10 @@ export default function App() {
     [updateCatalog, updatePriceNotices, showToast, pushNotification, runCloudWrite]
   );
 
-  // Build CardVerificationRecord from server waterfall verification result
+  // Build CardVerificationRecord from server waterfall verification result.
+  // - Verified matches with a price difference create a condition-adjusted PRICE PROPOSAL (never auto-applied).
+  // - Only broken user-supplied paired links route to Review (`needs_review`); missing/ambiguous matches
+  //   receive an in-place `unverified` flag and remain in the Catalog.
   const toVerificationRecord = useCallback(
     (
       card: CardRecord,
@@ -1696,6 +1707,21 @@ export default function App() {
     ): CardVerificationRecord => {
       const nowIso = new Date().toISOString();
       if (result.status === 'verified') {
+        let proposedMarket: number | null = null;
+        let rawNmMarket: number | null = null;
+        let proposalStatus: CardVerificationRecord['proposalStatus'] = null;
+        let proposalFlag: CardVerificationRecord['proposalFlag'] = null;
+
+        if (result.marketPrice !== null && result.marketPrice > 0) {
+          const evaluated = evaluatePriceProposal(card, result.marketPrice);
+          proposedMarket = evaluated.adjustedPrice;
+          rawNmMarket = evaluated.rawNmPrice;
+          if (Math.abs(evaluated.adjustedPrice - evaluated.currentMarket) >= 0.01) {
+            proposalStatus = 'pending';
+            proposalFlag = evaluated.proposalFlag;
+          }
+        }
+
         return {
           cardId: card.id,
           status: 'verified',
@@ -1709,45 +1735,60 @@ export default function App() {
           matchedSet: result.matchedSet,
           matchedNumber: result.matchedNumber,
           matchedFinish: result.matchedFinish,
-          proposedMarket: result.marketPrice,
+          proposedMarket,
+          rawNmMarket,
+          proposalStatus,
+          proposalFlag,
           candidates: result.candidates,
           waterfallLog: result.waterfallLog,
           lastCheckedAt: nowIso,
           manualOverride: existing?.manualOverride,
         };
       }
+
+      // Only a broken user-supplied paired link enters the Review queue;
+      // not_found / no_image / ambiguous stay in Catalog with an in-place `unverified` flag.
+      const hasUserPairedUrl = Boolean(existing?.pairedUrl);
+      const isBrokenUserLink = result.status === 'broken_link' && hasUserPairedUrl;
+
       return {
         cardId: card.id,
-        status: 'needs_review',
+        status: isBrokenUserLink ? 'needs_review' : 'unverified',
         issueType: result.status,
         reason:
           result.reason ||
-          'Card link or image could not be verified — review and approve in Workbench.',
+          (isBrokenUserLink
+            ? 'Paired link failed verification — review or replace the link in Workbench.'
+            : 'No automatic external match found — card remains in Catalog with an Unverified flag.'),
         source: result.source,
         pairedUrl: result.pairedUrl ?? existing?.pairedUrl ?? null,
-        imageUrl: result.imageUrl,
-        fallbackImageUrl: result.fallbackImageUrl,
-        matchedTitle: result.matchedTitle,
-        matchedSet: result.matchedSet,
-        matchedNumber: result.matchedNumber,
-        matchedFinish: result.matchedFinish,
-        proposedMarket: result.marketPrice,
+        imageUrl: result.imageUrl ?? existing?.imageUrl ?? null,
+        fallbackImageUrl: result.fallbackImageUrl ?? existing?.fallbackImageUrl ?? null,
+        matchedTitle: result.matchedTitle ?? existing?.matchedTitle ?? null,
+        matchedSet: result.matchedSet ?? existing?.matchedSet ?? null,
+        matchedNumber: result.matchedNumber ?? existing?.matchedNumber ?? null,
+        matchedFinish: result.matchedFinish ?? existing?.matchedFinish ?? null,
+        proposedMarket: null,
+        rawNmMarket: null,
+        proposalStatus: null,
+        proposalFlag: null,
         candidates: result.candidates,
         waterfallLog: result.waterfallLog,
         lastCheckedAt: nowIso,
-        manualOverride: false,
+        manualOverride: existing?.manualOverride ?? false,
       };
     },
     []
   );
 
-  // Handle single-card verification result (from CardImagePreviewModal or Workbench single re-run)
+  // Handle single-card verification result (from CardImagePreviewModal or Workbench single re-run).
+  // NEVER auto-writes card.market — any price difference lands in Price Proposals for review.
   const handleSingleCardVerified = useCallback(
     (card: CardRecord, result: ServerVerifyResult) => {
       const existing = verificationsRef.current[card.id];
       const hasCustomPhoto = Boolean(customPhotosRef.current[card.id]);
 
-      // Keep custom-photo manual overrides on catalog even if online lookup doesn't exist (e.g. Chinese cards)
+      // Keep custom-photo manual overrides untouched if online lookup doesn't exist (e.g. foreign/custom cards)
       if (existing?.manualOverride && hasCustomPhoto && result.status !== 'verified') {
         updateVerifications((prev) => ({
           ...prev,
@@ -1766,52 +1807,42 @@ export default function App() {
         [card.id]: nextRecord,
       }));
 
-      // Apply verified Market Price update automatically when a verified source returns a live Market Price
-      if (
-        result.status === 'verified' &&
-        result.marketPrice !== null &&
-        result.marketPrice > 0 &&
-        Math.abs(result.marketPrice - (card.market ?? 0)) >= 0.01
-      ) {
-        const today = todayISO();
-        const srcTag = verificationSourceToSrcTag(result.source, 'web_link');
-        const updatedCard: CardRecord = {
-          ...card,
-          market: result.marketPrice,
-          market_source: `${result.source} Market Price ${today}`,
-          price_history: [
-            ...(card.price_history ?? []),
-            { date: today, market: result.marketPrice, src: srcTag },
-          ],
-        };
-        handleUpdateCard(updatedCard);
+      if (nextRecord.proposalStatus === 'pending' && nextRecord.proposedMarket !== null) {
+        const flagSuffix =
+          nextRecord.proposalFlag === 'suspect_variant'
+            ? ' · SUSPECT & VARIANT PROTECTED'
+            : nextRecord.proposalFlag === 'suspect'
+            ? ' · SUSPECT (outside 0.5×–2.0×)'
+            : nextRecord.proposalFlag === 'variant_protected'
+            ? ' · VARIANT PROTECTED'
+            : '';
         pushNotification({
           type: 'price',
-          title: `Market Price Updated (${card.id})`,
+          title: `Price Proposal Ready (${card.id})`,
           message: `${card.name}: ${formatCurrency(card.market)} → ${formatCurrency(
-            result.marketPrice
-          )} via ${result.source}.`,
+            nextRecord.proposedMarket
+          )} proposed via ${result.source}${flagSuffix}. Review in Workbench before applying.`,
           actionView: 'workbench',
-          actionLabel: 'Check Price Labels',
+          actionLabel: 'Review Proposal',
           cardId: card.id,
         });
-      } else if (result.status !== 'verified') {
+      } else if (nextRecord.status === 'needs_review') {
         pushNotification({
           type: 'warning',
-          title: `Moved to Workbench (${card.id})`,
-          message: `${card.name} was removed from Catalog: ${
-            result.reason || 'Broken link or missing card image.'
+          title: `Broken Paired Link (${card.id})`,
+          message: `${card.name} stays in Catalog with a review flag: ${
+            result.reason || 'Paired link could not be reached.'
           }`,
           actionView: 'workbench',
-          actionLabel: 'Review in Workbench',
+          actionLabel: 'Review Link',
           cardId: card.id,
         });
       }
     },
-    [toVerificationRecord, updateVerifications, handleUpdateCard, pushNotification]
+    [toVerificationRecord, updateVerifications, pushNotification]
   );
 
-  // Manually send any card from Card View to Workbench review
+  // Manually flag a card from Card View for Workbench link/photo review (card remains in Catalog)
   const handleSendToWorkbench = useCallback(
     (card: CardRecord, reason: string) => {
       const existing = verificationsRef.current[card.id];
@@ -1830,7 +1861,10 @@ export default function App() {
           matchedSet: existing?.matchedSet ?? null,
           matchedNumber: existing?.matchedNumber ?? null,
           matchedFinish: existing?.matchedFinish ?? null,
-          proposedMarket: existing?.proposedMarket ?? card.market ?? null,
+          proposedMarket: existing?.proposedMarket ?? null,
+          rawNmMarket: existing?.rawNmMarket ?? null,
+          proposalStatus: existing?.proposalStatus ?? null,
+          proposalFlag: existing?.proposalFlag ?? null,
           candidates: existing?.candidates ?? [],
           waterfallLog: existing?.waterfallLog ?? [],
           lastCheckedAt: new Date().toISOString(),
@@ -1839,11 +1873,11 @@ export default function App() {
       }));
       setWorkbenchTabRequest('review');
       setActiveView('workbench');
-      showToast(`Sent ${card.id} to Workbench for pairing & review`);
+      showToast(`Flagged ${card.id} for Workbench link/photo review (card stays in Catalog)`);
       pushNotification({
         type: 'warning',
-        title: `Sent to Workbench (${card.id})`,
-        message: `${card.name} moved off Catalog for manual link/photo review.`,
+        title: `Flagged for Workbench (${card.id})`,
+        message: `${card.name} queued for manual link/photo review while remaining visible in Catalog.`,
         actionView: 'workbench',
         actionLabel: 'Open Review Queue',
         cardId: card.id,
@@ -1852,7 +1886,7 @@ export default function App() {
     [updateVerifications, showToast, pushNotification]
   );
 
-  // Approve reviewed/paired card in Workbench and return it to active Catalog
+  // Approve reviewed/paired card in Workbench and clear its review flag
   const handleApproveReviewedCard = useCallback(
     (payload: ApproveReviewedCardPayload) => {
       const existingCard = catalogRef.current?.cards.find((c) => c.id === payload.cardId);
@@ -1880,10 +1914,14 @@ export default function App() {
         runCloudWrite((uid, role) => syncCustomPhoto(uid, payload.cardId, photoDraft, role));
       }
 
-      // 2. Persist verified / manually approved status (restores card to active Catalog!)
+      // 2. Persist verified / manually approved status
       updateVerifications((prev) => ({
         ...prev,
-        [payload.cardId]: payload.verification,
+        [payload.cardId]: {
+          ...payload.verification,
+          proposalStatus: payload.verification.proposalStatus ?? null,
+          proposalFlag: payload.verification.proposalFlag ?? null,
+        },
       }));
 
       // 3. Apply clean CardPax-schema edits + append-only price_history if market changed
@@ -1934,14 +1972,11 @@ export default function App() {
           : {}),
       };
 
-      handleUpdateCard(
-        updatedCard,
-        `Approved ${updatedCard.id} — restored to Catalog`
-      );
+      handleUpdateCard(updatedCard, `Approved ${updatedCard.id} — review flag cleared`);
 
       pushNotification({
         type: 'success',
-        title: `Approved & Returned to Catalog (${updatedCard.id})`,
+        title: `Card Review Approved (${updatedCard.id})`,
         message: `${updatedCard.name} paired via ${payload.verification.source} · Market ${formatCurrency(
           updatedCard.market
         )}.`,
@@ -1953,7 +1988,220 @@ export default function App() {
     [updateVerifications, handleUpdateCard, showToast, pushNotification, runCloudWrite]
   );
 
-  // Automated Daily Link, Image & Market Price Sweep (7-source Pokémon waterfall)
+  // Explicitly approve a single price proposal (applies condition-adjusted price to card.market & price_history)
+  const handleApprovePriceProposal = useCallback(
+    (cardId: string, overridePrice?: number) => {
+      const existingCard = catalogRef.current?.cards.find((c) => c.id === cardId);
+      const rec = verificationsRef.current[cardId];
+      if (!existingCard || !rec) return;
+
+      const candidatePrice =
+        typeof overridePrice === 'number' && Number.isFinite(overridePrice) && overridePrice >= 0
+          ? Math.round(overridePrice * 100) / 100
+          : rec.proposedMarket;
+      if (candidatePrice === null || !Number.isFinite(candidatePrice)) return;
+
+      const today = todayISO();
+      const srcTag = verificationSourceToSrcTag(rec.source, 'web_link');
+      const evalInfo =
+        rec.rawNmMarket && rec.rawNmMarket > 0
+          ? evaluatePriceProposal(existingCard, rec.rawNmMarket)
+          : null;
+      const condNote =
+        evalInfo && evalInfo.conditionAdjusted
+          ? ` (${evalInfo.conditionCode} ${Math.round(evalInfo.conditionMultiplier * 100)}%)`
+          : '';
+
+      const updatedCard: CardRecord = {
+        ...existingCard,
+        market: candidatePrice,
+        market_source: `${rec.source} Market${condNote} ${today}`,
+        price_history: [
+          ...(existingCard.price_history ?? []),
+          { date: today, market: candidatePrice, src: srcTag },
+        ],
+      };
+
+      handleUpdateCard(
+        updatedCard,
+        `Applied market price ${formatCurrency(candidatePrice)} to ${existingCard.id}`
+      );
+      updateVerifications((prev) => {
+        const cur = prev[cardId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [cardId]: {
+            ...cur,
+            proposedMarket: candidatePrice,
+            proposalStatus: 'approved',
+          },
+        };
+      });
+    },
+    [handleUpdateCard, updateVerifications]
+  );
+
+  // Reject a single price proposal without modifying the card record
+  const handleRejectPriceProposal = useCallback(
+    (cardId: string) => {
+      updateVerifications((prev) => {
+        const cur = prev[cardId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [cardId]: {
+            ...cur,
+            proposalStatus: 'rejected',
+          },
+        };
+      });
+      showToast(`Rejected price proposal for ${cardId} — market price unchanged`);
+    },
+    [updateVerifications, showToast]
+  );
+
+  // Bulk-approve ONLY safe proposals: strictly excludes SUSPECT (outside [0.5x, 2.0x])
+  // and VARIANT PROTECTED cards even if passed in cardIds.
+  const handleBulkApproveSafeProposals = useCallback(
+    (cardIds: string[]) => {
+      const currentCatalog = catalogRef.current;
+      if (!currentCatalog || cardIds.length === 0) return;
+
+      const cardMap = new Map(currentCatalog.cards.map((c) => [c.id, c]));
+      const today = todayISO();
+      const updatedCards: CardRecord[] = [];
+      const approvedVerificationUpdates: CardVerificationMap = {};
+      let blockedCount = 0;
+
+      for (const cardId of cardIds) {
+        const card = cardMap.get(cardId);
+        const rec = verificationsRef.current[cardId];
+        if (!card || !rec || rec.proposalStatus !== 'pending' || rec.proposedMarket === null) {
+          continue;
+        }
+
+        // Re-evaluate sanity band & variant protection defensively before any write
+        const evalCheck = evaluatePriceProposal(card, rec.rawNmMarket ?? rec.proposedMarket);
+        const isBlocked =
+          !evalCheck.canBulkApprove ||
+          rec.proposalFlag === 'suspect' ||
+          rec.proposalFlag === 'variant_protected' ||
+          rec.proposalFlag === 'suspect_variant';
+        if (isBlocked) {
+          blockedCount += 1;
+          continue;
+        }
+
+        const appliedPrice = evalCheck.adjustedPrice;
+        const srcTag = verificationSourceToSrcTag(rec.source, 'web_link');
+        const condNote = evalCheck.conditionAdjusted
+          ? ` (${evalCheck.conditionCode} ${Math.round(evalCheck.conditionMultiplier * 100)}%)`
+          : '';
+
+        updatedCards.push({
+          ...card,
+          market: appliedPrice,
+          market_source: `${rec.source} Market${condNote} ${today}`,
+          price_history: [
+            ...(card.price_history ?? []),
+            { date: today, market: appliedPrice, src: srcTag },
+          ],
+        });
+        approvedVerificationUpdates[cardId] = {
+          ...rec,
+          proposedMarket: appliedPrice,
+          proposalStatus: 'approved',
+        };
+      }
+
+      if (updatedCards.length === 0) {
+        showToast(
+          blockedCount > 0
+            ? `No eligible cards to bulk-approve (${blockedCount} flagged proposals require individual review).`
+            : 'No eligible safe proposals to approve.',
+          'error'
+        );
+        return;
+      }
+
+      handleBatchUpdateCards(
+        updatedCards,
+        `Approved ${updatedCards.length} safe price ${
+          updatedCards.length === 1 ? 'proposal' : 'proposals'
+        }${blockedCount > 0 ? ` (${blockedCount} flagged kept for individual review)` : ''}`
+      );
+      updateVerifications((prev) => ({
+        ...prev,
+        ...approvedVerificationUpdates,
+      }));
+    },
+    [handleBatchUpdateCards, updateVerifications, showToast]
+  );
+
+  // Task 1: Owner / Co-Owner verification-state reset.
+  // Deletes ONLY verification records (Firestore `verifications` subcollection + local cache).
+  // NEVER touches or modifies any card documents.
+  const handleResetVerificationState = useCallback(async () => {
+    if (!permissions.canImportReplaceDatabase || resettingVerifications) return;
+    setResettingVerifications(true);
+    try {
+      let deletedCount = Object.keys(verificationsRef.current).length;
+      let serverConfirmed = false;
+
+      if (cloudReadyRef.current && cloudUidRef.current) {
+        const res = await clearWorkspaceVerifications(cloudUidRef.current);
+        deletedCount = res.deletedCount;
+        serverConfirmed = res.verifiedServerCount === 0;
+        if (res.verifiedServerCount > 0) {
+          throw new Error(
+            `Verification reset incomplete: ${res.verifiedServerCount} verification records still remain on server.`
+          );
+        }
+      }
+
+      verificationsRef.current = {};
+      setCardVerifications({});
+      saveCardVerifications({});
+
+      const summaryMsg = serverConfirmed
+        ? `Cleared ${deletedCount.toLocaleString()} verification records (server verified: 0 remaining, 0 cards modified).`
+        : `Cleared ${deletedCount.toLocaleString()} local verification records (0 cards modified).`;
+
+      showToast(summaryMsg);
+      pushNotification({
+        type: 'success',
+        title: 'Verification State Reset',
+        message: summaryMsg,
+        actionView: 'catalog',
+        actionLabel: 'View Catalog',
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to reset verification state.';
+      showToast(msg, 'error');
+    } finally {
+      setResettingVerifications(false);
+    }
+  }, [permissions.canImportReplaceDatabase, resettingVerifications, showToast, pushNotification]);
+
+  const handleToggleAutoDailyAudit = useCallback(
+    (enabled: boolean) => {
+      setAutoDailyAuditEnabled(enabled);
+      saveAutoDailyAuditEnabled(enabled);
+      showToast(
+        enabled
+          ? 'Automatic 24h Daily Check enabled (proposals only — never auto-applies prices)'
+          : 'Automatic 24h Daily Check disabled — run manually anytime from Workbench'
+      );
+    },
+    [showToast]
+  );
+
+  // Daily Link, Image & Market Price Proposal Sweep (6-source Pokémon waterfall).
+  // NEVER writes card.market, price_history, or market_source automatically — all price changes
+  // land in the Workbench Price Proposals review list with condition adjustments & safety flags.
+  // NEVER quarantines unverifiable cards out of the Catalog.
   const runDailyVerificationSweep = useCallback(
     async (isManual = false) => {
       const currentCatalog = catalogRef.current;
@@ -1973,16 +2221,16 @@ export default function App() {
 
       if (isManual) {
         showToast(
-          `Running live Pokémon multi-language check (TCGplayer → PriceCharting → Bulbapedia → Limitless → Pokémon TCG API → TCGdex) on ${candidates.length} cards...`
+          `Running Link & Price Proposal Check on ${candidates.length} cards (read-only — no prices will be changed automatically)...`
         );
       }
 
-      const today = todayISO();
       const verificationUpdates: CardVerificationMap = {};
-      const cardUpdates: CardRecord[] = [];
       let verifiedCount = 0;
-      let priceUpdatedCount = 0;
-      let quarantinedCount = 0;
+      let proposalCount = 0;
+      let flaggedProposalCount = 0;
+      let unverifiedCount = 0;
+      let brokenLinkReviewCount = 0;
       let skippedManualCount = 0;
       let completed = 0;
 
@@ -1998,7 +2246,7 @@ export default function App() {
             const existing = currentVerifications[card.id];
             const hasCustomPhoto = Boolean(currentPhotos[card.id]);
 
-            // Respect manually approved Chinese/foreign cards with uploaded photos so they aren't repeatedly removed
+            // Respect manually approved cards with uploaded photos and no external link
             if (existing?.manualOverride && hasCustomPhoto && !existing.pairedUrl) {
               skippedManualCount += 1;
               completed += 1;
@@ -2022,31 +2270,22 @@ export default function App() {
                 const nextRec = toVerificationRecord(card, res, existing);
                 verificationUpdates[card.id] = nextRec;
 
-                if (res.status === 'verified') {
+                if (nextRec.status === 'verified') {
                   verifiedCount += 1;
-                  if (
-                    res.marketPrice !== null &&
-                    res.marketPrice > 0 &&
-                    Math.abs(res.marketPrice - (card.market ?? 0)) >= 0.01
-                  ) {
-                    const srcTag = verificationSourceToSrcTag(res.source, 'web_link');
-                    cardUpdates.push({
-                      ...card,
-                      market: res.marketPrice,
-                      market_source: `${res.source} Market Price ${today}`,
-                      price_history: [
-                        ...(card.price_history ?? []),
-                        { date: today, market: res.marketPrice, src: srcTag },
-                      ],
-                    });
-                    priceUpdatedCount += 1;
+                  if (nextRec.proposalStatus === 'pending' && nextRec.proposedMarket !== null) {
+                    proposalCount += 1;
+                    if (nextRec.proposalFlag !== null) {
+                      flaggedProposalCount += 1;
+                    }
                   }
+                } else if (nextRec.status === 'needs_review') {
+                  brokenLinkReviewCount += 1;
                 } else {
-                  quarantinedCount += 1;
+                  unverifiedCount += 1;
                 }
               }
             } catch {
-              // Network hiccup on a single card — do not falsely wipe existing good verification
+              // Network hiccup on a single card — do not falsely overwrite existing verification
             } finally {
               completed += 1;
               setDailyAudit((prev) => ({ ...prev, current: completed }));
@@ -2062,9 +2301,7 @@ export default function App() {
         }));
       }
 
-      if (cardUpdates.length > 0) {
-        handleBatchUpdateCards(cardUpdates);
-      }
+      // IMPORTANT: Zero automatic card.market / price_history / market_source writes!
 
       const finishedAt = new Date().toISOString();
       saveLastDailyAuditAt(finishedAt);
@@ -2081,22 +2318,31 @@ export default function App() {
 
       const summaryParts = [
         `${verifiedCount} verified`,
-        `${priceUpdatedCount} Market ${priceUpdatedCount === 1 ? 'price' : 'prices'} updated`,
+        `${proposalCount} price ${proposalCount === 1 ? 'proposal' : 'proposals'} ready${
+          flaggedProposalCount > 0 ? ` (${flaggedProposalCount} flagged)` : ''
+        }`,
       ];
-      if (quarantinedCount > 0) {
-        summaryParts.push(`${quarantinedCount} sent to Workbench for review`);
+      if (unverifiedCount > 0) {
+        summaryParts.push(`${unverifiedCount} unverified (kept in Catalog)`);
+      }
+      if (brokenLinkReviewCount > 0) {
+        summaryParts.push(`${brokenLinkReviewCount} broken paired ${brokenLinkReviewCount === 1 ? 'link' : 'links'}`);
       }
       if (skippedManualCount > 0) {
         summaryParts.push(`${skippedManualCount} manual photo cards kept`);
       }
 
       pushNotification({
-        type: quarantinedCount > 0 ? 'warning' : priceUpdatedCount > 0 ? 'price' : 'success',
-        title: isManual ? 'Link & Market Check Complete' : 'Daily Automatic Check Complete',
-        message: summaryParts.join(' · ') + '.',
-        actionView: quarantinedCount > 0 ? 'workbench' : 'catalog',
+        type: brokenLinkReviewCount > 0 ? 'warning' : proposalCount > 0 ? 'price' : 'success',
+        title: isManual ? 'Link & Price Proposal Check Complete' : 'Scheduled Price Proposal Check Complete',
+        message: `${summaryParts.join(' · ')}. Zero prices were changed automatically.`,
+        actionView: proposalCount > 0 || brokenLinkReviewCount > 0 ? 'workbench' : 'catalog',
         actionLabel:
-          quarantinedCount > 0 ? `Review ${quarantinedCount} Flagged Cards` : undefined,
+          proposalCount > 0
+            ? `Review ${proposalCount} Price Proposals`
+            : brokenLinkReviewCount > 0
+            ? `Review ${brokenLinkReviewCount} Broken Links`
+            : undefined,
       });
 
       if (isManual) {
@@ -2106,16 +2352,15 @@ export default function App() {
     [
       toVerificationRecord,
       updateVerifications,
-      handleBatchUpdateCards,
       pushNotification,
       showToast,
       runCloudWrite,
     ]
   );
 
-  // Trigger daily automated verification once per 24h when catalog loads
+  // Trigger daily automated verification ONLY if the user explicitly opted in (default OFF)
   useEffect(() => {
-    if (!catalog || loading || autoAuditTriggeredRef.current) return;
+    if (!autoDailyAuditEnabled || !catalog || loading || autoAuditTriggeredRef.current) return;
     if (isDailyAuditDue(dailyAudit.lastRunAt)) {
       autoAuditTriggeredRef.current = true;
       const timer = window.setTimeout(() => {
@@ -2123,7 +2368,7 @@ export default function App() {
       }, 1500);
       return () => window.clearTimeout(timer);
     }
-  }, [catalog, loading, dailyAudit.lastRunAt, runDailyVerificationSweep]);
+  }, [autoDailyAuditEnabled, catalog, loading, dailyAudit.lastRunAt, runDailyVerificationSweep]);
 
   const generateNextTxnId = useCallback((): string => {
     const todayCompact = todayISO().replace(/-/g, '');
@@ -2433,7 +2678,7 @@ export default function App() {
     return catalog.cards.filter((c) => isLocatedCard(c) && c.label_status === 'pending').length;
   }, [catalog]);
 
-  const quarantinedCardIds = useMemo(() => {
+  const reviewQueueCardIds = useMemo(() => {
     const ids = new Set<string>();
     if (!catalog) return ids;
     for (const c of catalog.cards) {
@@ -2442,6 +2687,34 @@ export default function App() {
       }
     }
     return ids;
+  }, [catalog, cardVerifications]);
+
+  const unverifiedCardIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!catalog) return ids;
+    for (const c of catalog.cards) {
+      if (isLocatedCard(c) && cardVerifications[c.id]?.status === 'unverified') {
+        ids.add(c.id);
+      }
+    }
+    return ids;
+  }, [catalog, cardVerifications]);
+
+  const pendingProposalCount = useMemo(() => {
+    if (!catalog) return 0;
+    let count = 0;
+    for (const c of catalog.cards) {
+      const rec = cardVerifications[c.id];
+      if (
+        isLocatedCard(c) &&
+        rec &&
+        rec.proposalStatus === 'pending' &&
+        rec.proposedMarket !== null
+      ) {
+        count += 1;
+      }
+    }
+    return count;
   }, [catalog, cardVerifications]);
 
   const workbenchAlerts = useMemo(() => {
@@ -2454,12 +2727,18 @@ export default function App() {
     return {
       totalLabelAlertCount: analysis.totalLabelAlertCount,
       pendingPriceIds: new Set(analysis.pendingPriceLabels.map((i) => i.card.id)),
-      totalBadgeCount: analysis.totalLabelAlertCount + quarantinedCardIds.size,
+      totalBadgeCount:
+        analysis.totalLabelAlertCount + reviewQueueCardIds.size + pendingProposalCount,
     };
-  }, [catalog, priceLabelNotices, quarantinedCardIds, pricingRules]);
+  }, [catalog, priceLabelNotices, reviewQueueCardIds, pendingProposalCount, pricingRules]);
 
   const openWorkbenchReview = useCallback(() => {
     setWorkbenchTabRequest('review');
+    setActiveView('workbench');
+  }, []);
+
+  const openWorkbenchProposals = useCallback(() => {
+    setWorkbenchTabRequest('proposals');
     setActiveView('workbench');
   }, []);
 
@@ -2484,7 +2763,9 @@ export default function App() {
         return next;
       });
       if (notif.actionView === 'workbench') {
-        if (notif.type === 'warning') {
+        if (notif.type === 'price' && notif.title.toLowerCase().includes('proposal')) {
+          setWorkbenchTabRequest('proposals');
+        } else if (notif.type === 'warning') {
           setWorkbenchTabRequest('review');
         }
         setActiveView('workbench');
@@ -2672,13 +2953,15 @@ export default function App() {
             </button>
             <NotificationsMenu
               notifications={notifications}
-              quarantinedCount={quarantinedCardIds.size}
+              reviewQueueCount={reviewQueueCardIds.size}
+              pendingProposalCount={pendingProposalCount}
               pendingPriceLabelCount={workbenchAlerts.totalLabelAlertCount}
               dailyAudit={dailyAudit}
               onMarkAllRead={handleMarkAllNotificationsRead}
               onClearAll={handleClearNotifications}
               onClickNotification={handleClickNotification}
               onOpenWorkbenchReview={openWorkbenchReview}
+              onOpenWorkbenchProposals={openWorkbenchProposals}
               onOpenLabels={() => setActiveView('labels')}
               onRunDailyCheck={() => runDailyVerificationSweep(true)}
             />
@@ -2859,7 +3142,9 @@ export default function App() {
               <CatalogView
                 cards={catalog.cards}
                 bulkBoxes={catalog.bulk_boxes ?? []}
-                quarantinedCardIds={quarantinedCardIds}
+                reviewQueueCardIds={reviewQueueCardIds}
+                unverifiedCardIds={unverifiedCardIds}
+                pendingProposalCount={pendingProposalCount}
                 dailyAuditRunning={dailyAudit.running}
                 pricingRules={pricingRules}
                 canViewCostBasis={permissions.canViewCostBasis}
@@ -2870,6 +3155,7 @@ export default function App() {
                 onRunDailyCheck={() => runDailyVerificationSweep(true)}
                 onOpenSetMappings={() => setSetMappingModalOpen(true)}
                 onOpenWorkbenchReview={openWorkbenchReview}
+                onOpenWorkbenchProposals={openWorkbenchProposals}
                 onBatchUpdateCards={handleBatchUpdateCards}
                 onCreateBulkBoxFromCards={handleCreateBulkBoxFromCards}
               />
@@ -2883,6 +3169,11 @@ export default function App() {
                 customPhotos={customCardPhotos}
                 setMappings={setMappings}
                 dailyAudit={dailyAudit}
+                autoDailyAuditEnabled={autoDailyAuditEnabled}
+                onToggleAutoDailyAudit={handleToggleAutoDailyAudit}
+                canResetVerificationState={permissions.canImportReplaceDatabase}
+                resettingVerifications={resettingVerifications}
+                onResetVerificationState={handleResetVerificationState}
                 initialTab={workbenchTabRequest}
                 onSelectCard={setSelectedCardId}
                 onPreviewCard={setPreviewCard}
@@ -2893,6 +3184,9 @@ export default function App() {
                 onSyncAllPriceLabels={handleSyncAllPriceLabels}
                 onApproveReviewedCard={handleApproveReviewedCard}
                 onSingleCardVerified={handleSingleCardVerified}
+                onApprovePriceProposal={handleApprovePriceProposal}
+                onRejectPriceProposal={handleRejectPriceProposal}
+                onBulkApproveSafeProposals={handleBulkApproveSafeProposals}
                 onOpenLabels={() => setActiveView('labels')}
                 pricingRules={pricingRules}
                 canEditPricingRules={permissions.canEditPricingRules}
