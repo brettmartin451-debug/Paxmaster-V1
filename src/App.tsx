@@ -157,8 +157,8 @@ import {
   type LabelPriceUpdateItem,
   type PriceLabelNoticeMap,
   appendPriceHistoryEntry,
+  buildProposalApprovalOutcomeSummary,
   computeWorkbenchAnalysis,
-  hasDistinctPriceHistoryMove,
   loadPriceLabelNotices,
   savePriceLabelNotices,
 } from './utils/workbenchAnalytics';
@@ -2731,69 +2731,58 @@ export default function App() {
           saveCardVerifications(nextVerifications);
         }
 
+        const outcomeSummary = buildProposalApprovalOutcomeSummary({
+          isBulk: options.isBulk,
+          preparedCount: prepared.length,
+          committed: committed.map((p) => ({
+            cardId: p.cardId,
+            cardName: p.oldCard.name,
+            oldCard: p.oldCard,
+            priceChanged: p.priceChanged,
+            appliedPrice: p.appliedPrice,
+          })),
+          failed: failedItems,
+          blockedCount,
+          formatPrice: formatCurrency,
+          formatFailureReason: (item) =>
+            formatUserFriendlyError(
+              { code: item.code, message: item.message },
+              { action: `Approving ${item.cardId}` }
+            ),
+        });
+
         if (failedItems.length > 0) {
           setApprovalFailureReport({
             succeededCount: committed.length,
             failed: failedItems,
             timestamp: new Date().toISOString(),
           });
-          const failedList = failedItems
-            .slice(0, 3)
-            .map((f) => f.cardId)
-            .join(', ');
-          const extraSuffix =
-            failedItems.length > 3 ? ` +${failedItems.length - 3} more` : '';
-          showToast(
-            committed.length > 0
-              ? `Saved ${committed.length} of ${prepared.length} approvals — ${failedItems.length} FAILED (${failedList}${extraSuffix}) and remain pending.`
-              : `Approval failed for ${failedItems.length} ${
-                  failedItems.length === 1 ? 'card' : 'cards'
-                } (${failedList}${extraSuffix}) — no prices were changed.`,
-            'error'
-          );
         } else {
           setApprovalFailureReport(null);
-          if (committed.length === 1) {
-            const one = committed[0];
-            showToast(
-              one.priceChanged
-                ? `Applied market price ${formatCurrency(one.appliedPrice)} to ${one.cardId}`
-                : `Approved proposal for ${one.cardId} (market already ${formatCurrency(one.appliedPrice)} — no duplicate history entry)`
-            );
-          } else {
-            const updatedItems = committed.filter((p) => p.priceChanged);
-            const alreadyHadMoveCount = updatedItems.filter((p) =>
-              hasDistinctPriceHistoryMove(p.oldCard)
-            ).length;
-            const newlyRecordedMoveCount = updatedItems.length - alreadyHadMoveCount;
-            const unchangedCount = committed.length - updatedItems.length;
-            const detailParts: string[] = [];
-            if (updatedItems.length > 0) {
-              if (alreadyHadMoveCount > 0) {
-                detailParts.push(
-                  `${newlyRecordedMoveCount.toLocaleString()} new + ${alreadyHadMoveCount.toLocaleString()} updated in Price Changes`
-                );
-              } else {
-                detailParts.push(
-                  `+${newlyRecordedMoveCount.toLocaleString()} recorded in Price Changes`
-                );
-              }
-            }
-            if (unchangedCount > 0) {
-              detailParts.push(`${unchangedCount.toLocaleString()} already at target market`);
-            }
-            if (blockedCount > 0) {
-              detailParts.push(
-                `${blockedCount.toLocaleString()} flagged kept for individual review`
-              );
-            }
-            showToast(
-              `Approved ${committed.length.toLocaleString()} safe price ${
-                committed.length === 1 ? 'proposal' : 'proposals'
-              }${detailParts.length > 0 ? ` (${detailParts.join('; ')})` : ''}`
-            );
-          }
         }
+
+        // Report #10 Task 1: Always record a durable Notifications entry (one per approval action)
+        // with the exact same figures shown in the completion toast, even if the toast is dismissed or missed.
+        pushNotification({
+          type: outcomeSummary.notificationType,
+          title: outcomeSummary.notificationTitle,
+          message: outcomeSummary.message,
+          details: outcomeSummary.failureDetailLines,
+          cardId: !options.isBulk && committed.length === 1 ? committed[0].cardId : undefined,
+          actionView: 'workbench',
+          actionLabel:
+            failedItems.length > 0
+              ? 'Review Pending Proposals'
+              : outcomeSummary.approvedCount > 0
+                ? 'Open Workbench'
+                : undefined,
+        });
+
+        showToast(
+          outcomeSummary.toastMessage,
+          outcomeSummary.toastType,
+          options.isBulk ? { persistent: true } : undefined
+        );
       } finally {
         for (const id of preparedIds) approvingCardIdsRef.current.delete(id);
         setApprovingCardIds(new Set(approvingCardIdsRef.current));
@@ -2803,7 +2792,7 @@ export default function App() {
         }
       }
     },
-    [updateCatalog, updatePriceNotices, showToast]
+    [updateCatalog, updatePriceNotices, pushNotification, showToast]
   );
 
   // Explicitly approve a single pending price proposal (atomic card + verification write)

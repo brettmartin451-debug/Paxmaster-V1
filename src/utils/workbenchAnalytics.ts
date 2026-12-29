@@ -253,6 +253,166 @@ export function hasDistinctPriceHistoryMove(card: CardRecord): boolean {
   return findLatestDistinctPriceMove(card.price_history, card.market) !== null;
 }
 
+export interface ProposalApprovalOutcomeItem {
+  cardId: string;
+  cardName: string;
+  oldCard: CardRecord;
+  priceChanged: boolean;
+  appliedPrice: number;
+}
+
+export interface ProposalApprovalFailureItem {
+  cardId: string;
+  cardName: string;
+  code: string;
+  message: string;
+}
+
+export interface ProposalApprovalOutcomeSummary {
+  approvedCount: number;
+  newPriceChangeCount: number;
+  updatedPriceChangeCount: number;
+  unchangedCount: number;
+  blockedCount: number;
+  failedCount: number;
+  notificationType: 'price' | 'warning';
+  notificationTitle: string;
+  message: string;
+  toastMessage: string;
+  toastType: 'success' | 'error';
+  failureDetailLines?: string[];
+}
+
+const MAX_APPROVAL_FAILURE_DETAIL_LINES = 50;
+
+/**
+ * Single source of truth for proposal approval completion accounting (Report #10 Task 1).
+ * Produces identical figures for both the durable Notifications record and the completion toast,
+ * covering both bulk approvals and single-card approvals (1 entry per approval action).
+ */
+export function buildProposalApprovalOutcomeSummary(params: {
+  isBulk: boolean;
+  preparedCount: number;
+  committed: ProposalApprovalOutcomeItem[];
+  failed: ProposalApprovalFailureItem[];
+  blockedCount: number;
+  formatPrice: (value: number) => string;
+  formatFailureReason: (item: ProposalApprovalFailureItem) => string;
+}): ProposalApprovalOutcomeSummary {
+  const { isBulk, preparedCount, committed, failed, blockedCount, formatPrice, formatFailureReason } =
+    params;
+
+  const approvedCount = committed.length;
+  const updatedItems = committed.filter((item) => item.priceChanged);
+  const updatedPriceChangeCount = updatedItems.filter((item) =>
+    hasDistinctPriceHistoryMove(item.oldCard)
+  ).length;
+  const newPriceChangeCount = updatedItems.length - updatedPriceChangeCount;
+  const unchangedCount = approvedCount - updatedItems.length;
+  const failedCount = failed.length;
+
+  const breakdown = `${newPriceChangeCount.toLocaleString()} new, ${updatedPriceChangeCount.toLocaleString()} updated, ${unchangedCount.toLocaleString()} unchanged in Price Changes`;
+  const blockedSuffix =
+    blockedCount > 0
+      ? `; ${blockedCount.toLocaleString()} flagged kept for individual review`
+      : '';
+
+  const failedPreviewIds = failed
+    .slice(0, 3)
+    .map((f) => f.cardId)
+    .join(', ');
+  const failedExtraSuffix =
+    failedCount > 3 ? ` +${(failedCount - 3).toLocaleString()} more` : '';
+  const failedPreview = `${failedPreviewIds}${failedExtraSuffix}`;
+
+  const failureDetailLines: string[] | undefined =
+    failedCount > 0
+      ? [
+          ...failed
+            .slice(0, MAX_APPROVAL_FAILURE_DETAIL_LINES)
+            .map((f) => `${f.cardId} (${f.cardName}): ${formatFailureReason(f)}`),
+          ...(failedCount > MAX_APPROVAL_FAILURE_DETAIL_LINES
+            ? [
+                `…and ${(failedCount - MAX_APPROVAL_FAILURE_DETAIL_LINES).toLocaleString()} more failed cards.`,
+              ]
+            : []),
+        ]
+      : undefined;
+
+  if (failedCount > 0) {
+    const notificationTitle = isBulk
+      ? approvedCount > 0
+        ? 'Bulk Price Approval Completed with Failures'
+        : 'Bulk Price Approval Failed'
+      : 'Price Proposal Approval Failed';
+
+    const message =
+      approvedCount > 0
+        ? `Approved ${approvedCount.toLocaleString()} of ${preparedCount.toLocaleString()} ${
+            isBulk ? 'safe ' : ''
+          }price ${approvedCount === 1 ? 'proposal' : 'proposals'} (${breakdown}${blockedSuffix}); ${failedCount.toLocaleString()} failed (${failedPreview}) and remain pending.`
+        : `${
+            isBulk ? 'Bulk approval' : 'Approval'
+          } failed for ${failedCount.toLocaleString()} ${
+            failedCount === 1 ? 'card' : 'cards'
+          } (${failedPreview}) — 0 approved (0 new, 0 updated, 0 unchanged in Price Changes).`;
+
+    return {
+      approvedCount,
+      newPriceChangeCount,
+      updatedPriceChangeCount,
+      unchangedCount,
+      blockedCount,
+      failedCount,
+      notificationType: 'warning',
+      notificationTitle,
+      message,
+      toastMessage: message,
+      toastType: 'error',
+      failureDetailLines,
+    };
+  }
+
+  if (!isBulk && approvedCount === 1) {
+    const one = committed[0];
+    const message = one.priceChanged
+      ? `Applied ${formatPrice(one.appliedPrice)} to ${one.cardId} (${one.cardName}) — 1 approved (${breakdown}).`
+      : `Approved proposal for ${one.cardId} (${one.cardName}) — market already ${formatPrice(one.appliedPrice)} (1 approved: ${breakdown}).`;
+
+    return {
+      approvedCount,
+      newPriceChangeCount,
+      updatedPriceChangeCount,
+      unchangedCount,
+      blockedCount,
+      failedCount: 0,
+      notificationType: 'price',
+      notificationTitle: 'Price Proposal Approved',
+      message,
+      toastMessage: message,
+      toastType: 'success',
+    };
+  }
+
+  const message = `Approved ${approvedCount.toLocaleString()} safe price ${
+    approvedCount === 1 ? 'proposal' : 'proposals'
+  } (${breakdown}${blockedSuffix}).`;
+
+  return {
+    approvedCount,
+    newPriceChangeCount,
+    updatedPriceChangeCount,
+    unchangedCount,
+    blockedCount,
+    failedCount: 0,
+    notificationType: 'price',
+    notificationTitle: 'Bulk Price Approval Complete',
+    message,
+    toastMessage: message,
+    toastType: 'success',
+  };
+}
+
 export function computeWorkbenchAnalysis(
   cards: CardRecord[],
   priceLabelNotices: PriceLabelNoticeMap,
