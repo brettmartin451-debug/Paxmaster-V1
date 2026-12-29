@@ -29,6 +29,7 @@ interface CardImagePreviewModalProps {
   verification?: CardVerificationRecord;
   customPhotoUrl?: string;
   onVerificationResult?: (card: CardRecord, result: ServerVerifyResult) => void;
+  onVerifyActivityChange?: (delta: 1 | -1) => void;
   onSendToWorkbench?: (card: CardRecord, reason: string) => void;
   onClose: () => void;
   onOpenDetail?: (cardId: string) => void;
@@ -40,6 +41,7 @@ export default function CardImagePreviewModal({
   verification,
   customPhotoUrl,
   onVerificationResult,
+  onVerifyActivityChange,
   onSendToWorkbench,
   onClose,
   onOpenDetail,
@@ -61,6 +63,7 @@ export default function CardImagePreviewModal({
     setLoading(true);
     setFetchError(null);
     setImgFailed(false);
+    onVerifyActivityChange?.(1);
     try {
       const res = await verifyCardViaServer(card, {
         pairedUrl: verification?.pairedUrl,
@@ -78,9 +81,10 @@ export default function CardImagePreviewModal({
     } catch (err) {
       setFetchError(err instanceof Error ? err.message : 'Live verification failed.');
     } finally {
+      onVerifyActivityChange?.(-1);
       setLoading(false);
     }
-  }, [card, verification?.pairedUrl, setMappings, customPhotoUrl, onVerificationResult]);
+  }, [card, verification?.pairedUrl, setMappings, customPhotoUrl, onVerificationResult, onVerifyActivityChange]);
 
   useEffect(() => {
     setImgFailed(false);

@@ -136,6 +136,23 @@ export function computeDefaultAskingPrice(market: number, isBin: boolean): numbe
 }
 
 /**
+ * Returns true when nextMarket differs from currentMarket by at least $0.01
+ * after cent-rounding. Prevents appending no-change entries to price_history.
+ */
+export function hasMarketPriceChanged(
+  currentMarket: number | null | undefined,
+  nextMarket: number
+): boolean {
+  if (!Number.isFinite(nextMarket)) return false;
+  const nextCents = Math.round(nextMarket * 100);
+  const currCents =
+    typeof currentMarket === 'number' && Number.isFinite(currentMarket)
+      ? Math.round(currentMarket * 100)
+      : 0;
+  return nextCents !== currCents;
+}
+
+/**
  * Append-only helper for price_history — never overwrites historical points.
  */
 export function appendPriceHistory(

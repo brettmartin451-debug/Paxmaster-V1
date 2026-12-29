@@ -75,6 +75,7 @@ export interface CloudWorkspaceProfile {
   themeScheme?: ColorSchemeId | null;
   themeWallpaper?: WallpaperId | null;
   lastDailyAuditAt?: string | null;
+  verificationResetAt?: string | null;
   displayName?: string | null;
   email?: string;
   extraCounters?: Record<string, unknown> | null;
@@ -163,6 +164,7 @@ export interface ReplaceCloudCatalogResult {
   deletedCards: number;
   writtenBoxes: number;
   deletedBoxes: number;
+  deletedVerifications: number;
   verifiedServerCardCount: number;
   verifiedServerBoxCount: number;
   verifiedSampleDocIds: string[];
@@ -229,6 +231,7 @@ interface KnownDocState {
   bulkBoxes: Set<string>;
   bulkBoxesLiveSynced: boolean;
   verifications: Set<string>;
+  verificationsLiveSynced: boolean;
   verificationSnapshots: Map<string, string>;
   setMappings: Set<string>;
   customPhotos: Set<string>;
@@ -244,6 +247,7 @@ const knownDocs: KnownDocState = {
   bulkBoxes: new Set<string>(),
   bulkBoxesLiveSynced: false,
   verifications: new Set<string>(),
+  verificationsLiveSynced: false,
   verificationSnapshots: new Map<string, string>(),
   setMappings: new Set<string>(),
   customPhotos: new Set<string>(),
@@ -259,6 +263,7 @@ export function resetKnownCloudDocs(uid: string | null = null): void {
   knownDocs.bulkBoxes.clear();
   knownDocs.bulkBoxesLiveSynced = false;
   knownDocs.verifications.clear();
+  knownDocs.verificationsLiveSynced = false;
   knownDocs.verificationSnapshots.clear();
   knownDocs.setMappings.clear();
   knownDocs.customPhotos.clear();
@@ -607,7 +612,8 @@ function buildVerificationFields(rec: CardVerificationRecord): Record<string, un
   const proposalStatus =
     rec.proposalStatus === 'pending' ||
     rec.proposalStatus === 'approved' ||
-    rec.proposalStatus === 'rejected'
+    rec.proposalStatus === 'rejected' ||
+    rec.proposalStatus === 'superseded'
       ? rec.proposalStatus
       : null;
   const proposalFlag =
@@ -826,7 +832,8 @@ function docToVerificationRecord(raw: Record<string, unknown>): CardVerification
     proposalStatus:
       raw.proposalStatus === 'pending' ||
       raw.proposalStatus === 'approved' ||
-      raw.proposalStatus === 'rejected'
+      raw.proposalStatus === 'rejected' ||
+      raw.proposalStatus === 'superseded'
         ? raw.proposalStatus
         : null,
     proposalFlag:
@@ -1821,6 +1828,8 @@ export function subscribeToCloudWorkspace(
           ownerLabel: typeof data.ownerLabel === 'string' ? data.ownerLabel : null,
           lastDailyAuditAt:
             typeof data.lastDailyAuditAt === 'string' ? data.lastDailyAuditAt : null,
+          verificationResetAt:
+            typeof data.verificationResetAt === 'string' ? data.verificationResetAt : null,
           extraCounters: isPlainObject(data.extra_counters) ? data.extra_counters : null,
           extraMeta: isPlainObject(data.extra_meta) ? data.extra_meta : null,
         });
@@ -1976,15 +1985,29 @@ export function subscribeToCloudWorkspace(
     )
   );
 
+  const LIVE_VERIFICATIONS_LIMIT = 10000;
   const verificationsPath = `users/${workspaceOwnerId}/verifications`;
+  let deliveredVerificationsInitial = false;
   unsubs.push(
     onSnapshot(
       query(
         collection(db, 'users', workspaceOwnerId, 'verifications'),
         where('ownerId', '==', workspaceOwnerId),
-        limit(10000)
+        limit(LIVE_VERIFICATIONS_LIMIT)
       ),
+      { includeMetadataChanges: true },
       (snap) => {
+        const isServerSyncedComplete =
+          !snap.metadata.fromCache && snap.size < LIVE_VERIFICATIONS_LIMIT;
+        if (deliveredVerificationsInitial && snap.docChanges().length === 0) {
+          if (isServerSyncedComplete) {
+            knownDocs.verificationsLiveSynced = true;
+          } else if (snap.size >= LIVE_VERIFICATIONS_LIMIT) {
+            knownDocs.verificationsLiveSynced = false;
+          }
+          return;
+        }
+        deliveredVerificationsInitial = true;
         const nextIds = new Set<string>();
         const nextSnapshots = new Map<string, string>();
         const map: CardVerificationMap = {};
@@ -2001,6 +2024,11 @@ export function subscribeToCloudWorkspace(
         });
         knownDocs.verifications = nextIds;
         knownDocs.verificationSnapshots = nextSnapshots;
+        if (isServerSyncedComplete) {
+          knownDocs.verificationsLiveSynced = true;
+        } else if (snap.size >= LIVE_VERIFICATIONS_LIMIT) {
+          knownDocs.verificationsLiveSynced = false;
+        }
         callbacks.onVerifications(map);
       },
       (error) => {
@@ -2082,6 +2110,7 @@ export function subscribeToCloudWorkspace(
     if (knownDocs.uid === workspaceOwnerId) {
       knownDocs.cardsLiveSynced = false;
       knownDocs.bulkBoxesLiveSynced = false;
+      knownDocs.verificationsLiveSynced = false;
     }
   };
 }
@@ -2307,6 +2336,197 @@ export async function syncUpsertVerifications(
   }
 }
 
+export interface AtomicProposalApprovalItem {
+  card: CardRecord;
+  verification: CardVerificationRecord;
+  /** When true (no-op price change), skips writing the card doc and only updates the verification doc. */
+  skipCardWrite?: boolean;
+}
+
+export interface AtomicProposalApprovalFailure {
+  cardId: string;
+  code: string;
+  message: string;
+}
+
+export interface AtomicProposalApprovalResult {
+  succeededCardIds: string[];
+  failed: AtomicProposalApprovalFailure[];
+}
+
+function commitBatchWithServerTimeout(
+  commitPromise: Promise<void>,
+  timeoutMs = 15000
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(
+        Object.assign(
+          new Error('Cloud write timed out waiting for server confirmation (network may be offline).'),
+          { code: 'deadline-exceeded' }
+        )
+      );
+    }, timeoutMs);
+    commitPromise.then(
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+/**
+ * Atomically commits each approved price proposal (card market update + verification
+ * proposalStatus='approved') in a SINGLE Firestore writeBatch per card so card and
+ * verification state can NEVER diverge on partial failure or mid-bulk connectivity loss.
+ *
+ * Updates `knownDocs` ONLY for items confirmed committed by the server.
+ */
+export async function syncApprovePriceProposalsAtomic(
+  workspaceOwnerId: string,
+  items: AtomicProposalApprovalItem[],
+  role: UserAccessRole = 'owner',
+  options?: { timeoutMs?: number }
+): Promise<AtomicProposalApprovalResult> {
+  ensureKnownUid(workspaceOwnerId);
+  const succeededCardIds: string[] = [];
+  const failed: AtomicProposalApprovalFailure[] = [];
+  const timeoutMs = options?.timeoutMs ?? 15000;
+
+  for (const item of items) {
+    const cardId = item.card.id;
+    if (!isValidFirestoreDocId(cardId, 64)) {
+      failed.push({
+        cardId: String(cardId || '(invalid)'),
+        code: 'invalid-argument',
+        message: 'Invalid card document ID.',
+      });
+      continue;
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      failed.push({
+        cardId,
+        code: 'unavailable',
+        message: 'Network offline — approval was not committed to cloud.',
+      });
+      continue;
+    }
+
+    const batch = writeBatch(db);
+    let createdCard = false;
+    let createdVerification = false;
+
+    if (!item.skipCardWrite) {
+      const cardRef = doc(db, 'users', workspaceOwnerId, 'cards', cardId);
+      const fullFields = buildCardFields(item.card);
+      if (knownDocs.cards.has(cardId)) {
+        if (role === 'assistant') {
+          const payloads = buildAssistantCardUpdatePayloads(cardId, fullFields);
+          const mergedAssistantFields: Record<string, unknown> = {};
+          for (const chunk of payloads) {
+            Object.assign(mergedAssistantFields, chunk);
+          }
+          if (Object.keys(mergedAssistantFields).length > 0) {
+            batch.update(cardRef, {
+              ...mergedAssistantFields,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } else {
+          batch.update(cardRef, {
+            ...fullFields,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else {
+        const createFields =
+          role === 'assistant'
+            ? omitNullFields(buildAssistantCreateCardFields(item.card))
+            : buildCardCreateFields(item.card);
+        batch.set(cardRef, {
+          ownerId: workspaceOwnerId,
+          id: cardId,
+          ...createFields,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        createdCard = true;
+      }
+    }
+
+    const verRef = doc(db, 'users', workspaceOwnerId, 'verifications', cardId);
+    const verFields = buildVerificationFields(item.verification);
+    const verFingerprint = getVerificationContentFingerprint(item.verification, {
+      includeLastCheckedAt: true,
+    });
+    if (knownDocs.verifications.has(cardId)) {
+      batch.update(verRef, {
+        ...verFields,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(verRef, {
+        ownerId: workspaceOwnerId,
+        cardId,
+        ...verFields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      createdVerification = true;
+    }
+
+    try {
+      await commitBatchWithServerTimeout(batch.commit(), timeoutMs);
+      if (createdCard) knownDocs.cards.add(cardId);
+      if (createdVerification) knownDocs.verifications.add(cardId);
+      knownDocs.verificationSnapshots.set(cardId, verFingerprint);
+      succeededCardIds.push(cardId);
+    } catch (error) {
+      const parsed = extractFirestoreErrorDetails(error);
+      failed.push({
+        cardId,
+        code: parsed.code,
+        message: parsed.message,
+      });
+    }
+  }
+
+  return { succeededCardIds, failed };
+}
+
+/**
+ * Deletes a single card AND its matching verification record (if present) atomically
+ * so deleted cards never leave orphaned verification records behind.
+ */
+export async function syncDeleteCardWithVerification(
+  workspaceOwnerId: string,
+  cardId: string
+): Promise<void> {
+  ensureKnownUid(workspaceOwnerId);
+  if (!isValidFirestoreDocId(cardId, 64)) return;
+  const path = `users/${workspaceOwnerId}/cards/${cardId}`;
+  const batch = writeBatch(db);
+  batch.delete(doc(db, 'users', workspaceOwnerId, 'cards', cardId));
+  if (knownDocs.verifications.has(cardId)) {
+    batch.delete(doc(db, 'users', workspaceOwnerId, 'verifications', cardId));
+  }
+  try {
+    await batch.commit();
+    knownDocs.cards.delete(cardId);
+    knownDocs.cardSnapshots.delete(cardId);
+    knownDocs.verifications.delete(cardId);
+    knownDocs.verificationSnapshots.delete(cardId);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function syncSetMappings(
   workspaceOwnerId: string,
   mappings: SetMappingMap,
@@ -2428,6 +2648,7 @@ export async function syncWorkspaceMeta(
     schema?: string;
     workspaceName?: string;
     lastDailyAuditAt?: string | null;
+    verificationResetAt?: string | null;
     extraCounters?: Record<string, unknown> | null;
     extraMeta?: Record<string, unknown> | null;
   },
@@ -2451,6 +2672,9 @@ export async function syncWorkspaceMeta(
       if (meta.schema) sharedPayload.schema = reqStr(meta.schema, 64, 'cardpax-inventory-v1');
       if (meta.workspaceName) {
         sharedPayload.workspaceName = reqStr(meta.workspaceName, 120, 'My Card Shop');
+      }
+      if (meta.verificationResetAt !== undefined) {
+        sharedPayload.verificationResetAt = optStr(meta.verificationResetAt, 40);
       }
       if (meta.extraCounters !== undefined) {
         sharedPayload.extra_counters = meta.extraCounters;
@@ -2516,12 +2740,30 @@ export async function syncWorkspaceTheme(
 }
 
 /**
+ * Fetches the authoritative server `verificationResetAt` timestamp directly from Firestore
+ * (bypassing local cache) so in-flight sweeps/checks can detect a reset triggered on another device.
+ */
+export async function fetchWorkspaceVerificationResetAt(
+  workspaceOwnerId: string
+): Promise<string | null> {
+  if (!isValidFirestoreDocId(workspaceOwnerId, 128)) return null;
+  try {
+    const snap = await getDocFromServer(doc(db, 'users', workspaceOwnerId, 'meta', 'workspace'));
+    if (!snap.exists()) return null;
+    const raw = snap.data().verificationResetAt;
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Fetches EVERY existing document ID in an owner-scoped subcollection using cursor pagination
  * (`startAfter`) so catalogs larger than 1,000 cards never truncate or misclassify existing docs.
  */
 async function fetchAllOwnerDocIds(
   workspaceOwnerId: string,
-  subcollection: 'cards' | 'bulkBoxes'
+  subcollection: 'cards' | 'bulkBoxes' | 'verifications'
 ): Promise<Set<string>> {
   const ids = new Set<string>();
   const colRef = collection(db, 'users', workspaceOwnerId, subcollection);
@@ -2594,21 +2836,28 @@ export async function replaceCloudCatalog(
 
   // Phase 1: Reuse server-confirmed live-subscribed document IDs when available;
   // fall back to paginated getDocs only when no live subscription state exists.
-  options?.onProgress?.({ phase: 'fetch_existing', done: 0, total: 2 });
+  options?.onProgress?.({ phase: 'fetch_existing', done: 0, total: 3 });
   const { ids: remoteCardIds } = await resolveExistingCollectionIds({
     uidMatch: knownDocs.uid === workspaceOwnerId,
     liveSynced: knownDocs.cardsLiveSynced,
     liveIds: knownDocs.cards,
     fetchFallback: () => fetchAllOwnerDocIds(workspaceOwnerId, 'cards'),
   });
-  options?.onProgress?.({ phase: 'fetch_existing', done: 1, total: 2 });
+  options?.onProgress?.({ phase: 'fetch_existing', done: 1, total: 3 });
   const { ids: remoteBoxIds } = await resolveExistingCollectionIds({
     uidMatch: knownDocs.uid === workspaceOwnerId,
     liveSynced: knownDocs.bulkBoxesLiveSynced,
     liveIds: knownDocs.bulkBoxes,
     fetchFallback: () => fetchAllOwnerDocIds(workspaceOwnerId, 'bulkBoxes'),
   });
-  options?.onProgress?.({ phase: 'fetch_existing', done: 2, total: 2 });
+  options?.onProgress?.({ phase: 'fetch_existing', done: 2, total: 3 });
+  const { ids: remoteVerificationIds } = await resolveExistingCollectionIds({
+    uidMatch: knownDocs.uid === workspaceOwnerId,
+    liveSynced: knownDocs.verificationsLiveSynced,
+    liveIds: knownDocs.verifications,
+    fetchFallback: () => fetchAllOwnerDocIds(workspaceOwnerId, 'verifications'),
+  });
+  options?.onProgress?.({ phase: 'fetch_existing', done: 3, total: 3 });
 
   // Deduplicate incoming cards (last-write-wins) so duplicate IDs in a file never collide set vs update
   const dedupedCards = new Map<string, CardRecord>();
@@ -2866,6 +3115,8 @@ export async function replaceCloudCatalog(
   const staleDeleteItems: BatchWriteItem[] = [];
   let deletedCards = 0;
   let deletedBoxes = 0;
+  let deletedVerifications = 0;
+  const removedVerificationIds: string[] = [];
 
   for (const oldId of remoteCardIds) {
     if (!nextCardIds.has(oldId)) {
@@ -2886,6 +3137,19 @@ export async function replaceCloudCatalog(
         docId: oldBoxId,
       });
       deletedBoxes += 1;
+    }
+  }
+
+  // Delete orphaned verification records whose card no longer exists in the replaced catalog
+  for (const oldVerId of remoteVerificationIds) {
+    if (!nextCardIds.has(oldVerId)) {
+      staleDeleteItems.push({
+        kind: 'delete',
+        ref: doc(db, 'users', workspaceOwnerId, 'verifications', oldVerId),
+        docId: oldVerId,
+      });
+      deletedVerifications += 1;
+      removedVerificationIds.push(oldVerId);
     }
   }
 
@@ -2933,6 +3197,10 @@ export async function replaceCloudCatalog(
 
   knownDocs.cards = nextCardIds;
   knownDocs.bulkBoxes = nextBoxIds;
+  for (const removedVerId of removedVerificationIds) {
+    knownDocs.verifications.delete(removedVerId);
+    knownDocs.verificationSnapshots.delete(removedVerId);
+  }
 
   return {
     targetWorkspaceOwnerId: workspaceOwnerId,
@@ -2940,6 +3208,7 @@ export async function replaceCloudCatalog(
     deletedCards,
     writtenBoxes: boxCommit.committedItems,
     deletedBoxes,
+    deletedVerifications,
     verifiedServerCardCount,
     verifiedServerBoxCount,
     verifiedSampleDocIds,
@@ -3042,11 +3311,16 @@ export async function wipeOwnerCloudWorkspace(
 export interface ResetVerificationStateResult {
   deletedCount: number;
   verifiedServerCount: number;
+  resetAt: string;
 }
 
 /**
- * Owner / Co-Owner verification-state reset: deletes ONLY documents in
- * `users/{workspaceOwnerId}/verifications` so stale review/quarantine records are cleared.
+ * Owner / Co-Owner verification-state reset:
+ * 1. Stamps `verificationResetAt` on `users/{workspaceOwnerId}/meta/workspace` BEFORE
+ *    deleting records so any in-flight sweep on another device detects the reset immediately
+ *    and discards pre-reset results instead of writing them back after the reset.
+ * 2. Deletes ONLY documents in `users/{workspaceOwnerId}/verifications` so stale
+ *    review/quarantine records are cleared.
  * NEVER reads, modifies, or deletes any card documents, bulk boxes, counters, or custom photos.
  */
 export async function clearWorkspaceVerifications(
@@ -3056,6 +3330,18 @@ export async function clearWorkspaceVerifications(
     throw new Error('Invalid workspace owner ID.');
   }
   ensureKnownUid(workspaceOwnerId);
+
+  const resetAt = new Date().toISOString();
+  const sharedMetaPath = `users/${workspaceOwnerId}/meta/workspace`;
+  try {
+    await updateDoc(doc(db, 'users', workspaceOwnerId, 'meta', 'workspace'), {
+      verificationResetAt: resetAt,
+      updatedAt: serverTimestamp(),
+    });
+    knownDocs.sharedMetaExists = true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, sharedMetaPath);
+  }
 
   const deletedCount = await deleteAllOwnerSubcollectionDocs(
     workspaceOwnerId,
@@ -3075,7 +3361,7 @@ export async function clearWorkspaceVerifications(
     handleFirestoreError(error, OperationType.LIST, `users/${workspaceOwnerId}/verifications`);
   }
 
-  return { deletedCount, verifiedServerCount };
+  return { deletedCount, verifiedServerCount, resetAt };
 }
 
 // ---- Live Shared Workspace Invites & Team Member Management ----

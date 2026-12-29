@@ -357,7 +357,7 @@
         },
         "proposalStatus": {
           "type": "string",
-          "enum": ["pending", "approved", "rejected"]
+          "enum": ["pending", "approved", "rejected", "superseded"]
         },
         "proposalFlag": {
           "type": "string",
@@ -491,6 +491,10 @@
           "description": "Auto-incrementing card_seq, bin_seq, and slab_seq counters."
         },
         "lastDailyAuditAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "verificationResetAt": {
           "type": "string",
           "maxLength": 40
         },

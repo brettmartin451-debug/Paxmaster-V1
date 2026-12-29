@@ -21,6 +21,7 @@ import {
   formatLabelStatus,
   formatPlacement,
   formatStatus,
+  hasMarketPriceChanged,
   todayISO,
 } from '../utils/catalogUtils';
 import { statusTextClass } from './CatalogView';
@@ -308,18 +309,25 @@ export default function CardDetailModal({
     e.preventDefault();
     const parsed = parseFloat(newPriceInput);
     if (Number.isNaN(parsed) || parsed < 0) return;
+    const rounded = Math.round(parsed * 100) / 100;
+
+    // Task 5: Never append to price_history or write card when price is unchanged
+    if (!hasMarketPriceChanged(card.market, rounded)) {
+      setNewPriceInput('');
+      return;
+    }
 
     const updated: CardRecord = {
       ...card,
-      market: parsed,
+      market: rounded,
       price_history: appendPriceHistory(
         card.price_history,
-        parsed,
+        rounded,
         todayISO(),
         newPriceSrc.trim() || 'manual'
       ),
     };
-    onUpdateCard(updated, `Logged new market price ${formatCurrency(parsed)} for ${card.id}`);
+    onUpdateCard(updated, `Logged new market price ${formatCurrency(rounded)} for ${card.id}`);
     setNewPriceInput('');
   };
 
@@ -389,11 +397,12 @@ export default function CardDetailModal({
       updated.sold_note = editDraft.sold_note.trim() || null;
     }
 
-    // Append-only price_history update whenever market price changed
-    if (nextMarket !== card.market) {
+    // Append-only price_history update ONLY when rounded market price actually changed (Task 5)
+    if (hasMarketPriceChanged(card.market, nextMarket)) {
+      updated.market = Math.round(nextMarket * 100) / 100;
       updated.price_history = appendPriceHistory(
         card.price_history,
-        nextMarket,
+        updated.market,
         todayISO(),
         'manual'
       );

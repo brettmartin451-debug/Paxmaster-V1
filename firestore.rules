@@ -133,7 +133,7 @@ service cloud.firestore {
       return data.keys().hasAll(['ownerId', 'workspaceName', 'schema', 'counters', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
           'ownerId', 'workspaceName', 'ownerLabel', 'schema', 'counters', 'lastDailyAuditAt',
-          'extra_counters', 'extra_meta', 'createdAt', 'updatedAt'
+          'verificationResetAt', 'extra_counters', 'extra_meta', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == userId
         && data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 120
@@ -141,6 +141,7 @@ service cloud.firestore {
         && data.schema is string && data.schema.size() >= 1 && data.schema.size() <= 64
         && isValidCounters(data.counters)
         && optStr(data, 'lastDailyAuditAt', 40)
+        && optStr(data, 'verificationResetAt', 40)
         && optMap(data, 'extra_counters', 30)
         && optMap(data, 'extra_meta', 40)
         && data.createdAt is timestamp
@@ -459,10 +460,10 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Tier 1: Owner / Co-Owner can update workspace name, ownerLabel, counters, schema, lossless meta, and audit timestamp
+            // Tier 1: Owner / Co-Owner can update workspace name, ownerLabel, counters, schema, lossless meta, audit and reset timestamps
             (hasOwnerPrivilege(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
               'workspaceName', 'ownerLabel', 'counters', 'schema', 'lastDailyAuditAt',
-              'extra_counters', 'extra_meta', 'updatedAt'
+              'verificationResetAt', 'extra_counters', 'extra_meta', 'updatedAt'
             ]))
             // Tier 2: Assistant can only increment sequence counters and audit timestamp
             || (isActiveMember(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['counters', 'lastDailyAuditAt', 'updatedAt']))

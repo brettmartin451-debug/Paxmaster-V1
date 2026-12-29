@@ -1,5 +1,5 @@
 import type { CardRecord } from '../types/catalog';
-import { appendPriceHistory, todayISO } from './catalogUtils';
+import { appendPriceHistory, hasMarketPriceChanged, todayISO } from './catalogUtils';
 
 export const SET_MAPPINGS_STORAGE_KEY = 'cardpax_tcgcsv_set_mappings_v1';
 
@@ -801,6 +801,9 @@ export function applyTcgcsvPriceUpdate(
   dateStr: string = todayISO()
 ): CardRecord {
   const rounded = Math.round(newMarketPrice * 100) / 100;
+  if (!hasMarketPriceChanged(card.market, rounded)) {
+    return card;
+  }
   return {
     ...card,
     market: rounded,
@@ -820,6 +823,9 @@ export function applyMarketPriceUpdate(
   dateStr: string = todayISO()
 ): CardRecord {
   const rounded = Math.round(newMarketPrice * 100) / 100;
+  if (!hasMarketPriceChanged(card.market, rounded)) {
+    return card;
+  }
   const srcTag =
     sourceName === 'TCGplayer'
       ? 'tcgplayer'

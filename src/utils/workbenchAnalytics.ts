@@ -197,17 +197,41 @@ export function computeWorkbenchAnalysis(
   const inStock = located.filter((c) => c.status === 'in_stock');
   const sold = located.filter((c) => c.status === 'sold');
 
+  const findLatestDistinctPriceMove = (
+    hist: CardRecord['price_history'],
+    fallbackMarket: number
+  ): {
+    latest: NonNullable<CardRecord['price_history']>[number];
+    prevMarket: number;
+    currMarket: number;
+    delta: number;
+  } | null => {
+    if (!Array.isArray(hist) || hist.length < 2) return null;
+    const latest = hist[hist.length - 1];
+    const currMarket =
+      typeof latest?.market === 'number' && Number.isFinite(latest.market)
+        ? Math.round(latest.market * 100) / 100
+        : Math.round(fallbackMarket * 100) / 100;
+    for (let i = hist.length - 2; i >= 0; i--) {
+      const candidate = hist[i];
+      const prevMarket =
+        typeof candidate?.market === 'number' && Number.isFinite(candidate.market)
+          ? Math.round(candidate.market * 100) / 100
+          : 0;
+      const delta = Math.round((currMarket - prevMarket) * 100) / 100;
+      if (Math.abs(delta) >= 0.01) {
+        return { latest, prevMarket, currMarket, delta };
+      }
+    }
+    return null;
+  };
+
   // 1. Market Price Changes (from append-only price_history)
   const priceChanges: PriceChangeNotice[] = [];
   for (const card of active) {
-    const hist = Array.isArray(card.price_history) ? card.price_history : [];
-    if (hist.length < 2) continue;
-    const latest = hist[hist.length - 1];
-    const prev = hist[hist.length - 2];
-    const prevMkt = typeof prev?.market === 'number' ? prev.market : 0;
-    const currMkt = typeof latest?.market === 'number' ? latest.market : card.market;
-    const delta = Math.round((currMkt - prevMkt) * 100) / 100;
-    if (Math.abs(delta) < 0.01) continue;
+    const move = findLatestDistinctPriceMove(card.price_history, card.market);
+    if (!move) continue;
+    const { latest, prevMarket: prevMkt, currMarket: currMkt, delta } = move;
     const pctChange = prevMkt > 0 ? (delta / prevMkt) * 100 : 100;
     const suggestedAsking = getSuggestedAsking(card, pricingRules);
     const currentAsking = card.asking_price ?? null;
@@ -236,10 +260,7 @@ export function computeWorkbenchAnalysis(
     const suggestedAsking = getSuggestedAsking(card, pricingRules);
     const currentAsking = card.asking_price ?? null;
     const notice = priceLabelNotices[card.id];
-    const hist = Array.isArray(card.price_history) ? card.price_history : [];
-    const hasPriceHistoryChange =
-      hist.length >= 2 &&
-      Math.abs((hist[hist.length - 1]?.market ?? 0) - (hist[hist.length - 2]?.market ?? 0)) >= 0.01;
+    const hasPriceHistoryChange = findLatestDistinctPriceMove(card.price_history, card.market) !== null;
 
     const stickerDiff =
       currentAsking !== null ? Math.round((suggestedAsking - currentAsking) * 100) / 100 : suggestedAsking;

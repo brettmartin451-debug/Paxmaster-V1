@@ -29,12 +29,14 @@ import {
   areVerificationsContentEqual,
   clearWorkspaceVerifications,
   ensureUserWorkspaceAndMigrate,
+  fetchWorkspaceVerificationResetAt,
   leaveSharedWorkspace,
   loadUserActiveSharedWorkspace,
   replaceCloudCatalog,
   resetKnownCloudDocs,
   saveUserActiveSharedWorkspace,
   subscribeToCloudWorkspace,
+  syncApprovePriceProposalsAtomic,
   syncCustomPhoto,
   syncSetMappings,
   syncUpsertBulkBox,
@@ -95,6 +97,7 @@ import {
   LOCAL_STORAGE_KEY,
   computeCatalogVerificationMetrics,
   formatCurrency,
+  hasMarketPriceChanged,
   isLocatedCard,
   todayISO,
   triggerCatalogDownload,
@@ -113,6 +116,7 @@ import type { BatchCardCreationItem } from './components/BulkIntakeWorkspace';
 import type { BundleSellItemInput } from './components/SellModeView';
 import type { DailyAuditUiState, WorkbenchTab } from './components/WorkbenchView';
 import type { ApproveReviewedCardPayload } from './components/WorkbenchCardReviewPanel';
+import type { ProposalApprovalFailureReport } from './components/WorkbenchPriceProposalsPanel';
 import {
   applyThemeToDocument,
   getWallpaperImageUrl,
@@ -137,18 +141,21 @@ import {
   type CardVerificationRecord,
   type CustomCardPhotoMap,
   type ServerVerifyResult,
-  evaluatePriceProposal,
+  buildVerificationRecordFromServerResult,
+  isCardEligibleForPriceProposal,
   isDailyAuditDue,
   loadAutoDailyAuditEnabled,
   loadCardVerifications,
   loadCustomCardPhotos,
   loadLastDailyAuditAt,
+  resolveEffectiveProposalEvaluation,
   saveAutoDailyAuditEnabled,
   saveCardVerifications,
   saveCustomCardPhotos,
   saveLastDailyAuditAt,
   verificationSourceToSrcTag,
   verifyCardViaServer,
+  wasVerificationResetDuringOperation,
 } from './utils/cardVerification';
 import {
   type AppNotification,
@@ -392,6 +399,126 @@ export default function App() {
   const auditRunningRef = useRef(false);
   const autoAuditTriggeredRef = useRef(false);
 
+  // Proposal approval in-flight tracking & failure reporting (Task 3)
+  const [approvingCardIds, setApprovingCardIds] = useState<ReadonlySet<string>>(() => new Set());
+  const approvingCardIdsRef = useRef<Set<string>>(new Set());
+  const [bulkApprovingProposals, setBulkApprovingProposals] = useState(false);
+  const bulkApprovingRef = useRef(false);
+  const [approvalFailureReport, setApprovalFailureReport] =
+    useState<ProposalApprovalFailureReport | null>(null);
+
+  // Verification reset guards across in-flight operations & devices (Task 4)
+  const verificationResetAtRef = useRef<string | null>(null);
+  const localResetCounterRef = useRef(0);
+  const [refreshRunning, setRefreshRunning] = useState(false);
+  const refreshRunningRef = useRef(false);
+  const [singleVerifyInFlightCount, setSingleVerifyInFlightCount] = useState(0);
+  const singleVerifyInFlightRef = useRef(0);
+  const lastSingleVerifyStartRef = useRef<{
+    startedAtIso: string;
+    initialResetAt: string | null;
+    initialLocalEpoch: number;
+  } | null>(null);
+
+  const handleRefreshRunningChange = useCallback((running: boolean) => {
+    refreshRunningRef.current = running;
+    setRefreshRunning(running);
+  }, []);
+
+  const handleVerifyActivityChange = useCallback((delta: 1 | -1) => {
+    if (delta === 1) {
+      lastSingleVerifyStartRef.current = {
+        startedAtIso: new Date().toISOString(),
+        initialResetAt: verificationResetAtRef.current,
+        initialLocalEpoch: localResetCounterRef.current,
+      };
+    }
+    const next = Math.max(0, singleVerifyInFlightRef.current + delta);
+    singleVerifyInFlightRef.current = next;
+    setSingleVerifyInFlightCount(next);
+  }, []);
+
+  const getResetBlockedReason = useCallback((): string | null => {
+    if (auditRunningRef.current) {
+      return 'Cannot reset verification state while the Daily Link & Price Check is running. Wait for it to finish, then try again.';
+    }
+    if (refreshRunningRef.current) {
+      return 'Cannot reset verification state while a Price Refresh check is running. Wait for it to finish or cancel it first.';
+    }
+    if (singleVerifyInFlightRef.current > 0) {
+      return 'Cannot reset verification state while a card verification check is in progress. Wait a moment for it to finish, then try again.';
+    }
+    if (bulkApprovingRef.current || approvingCardIdsRef.current.size > 0) {
+      return 'Cannot reset verification state while price proposal approvals are saving. Wait for the save to finish, then try again.';
+    }
+    return null;
+  }, []);
+
+  const resetBlockedReason = useMemo((): string | null => {
+    if (dailyAudit.running) {
+      return 'Cannot reset verification state while the Daily Link & Price Check is running. Wait for it to finish, then try again.';
+    }
+    if (refreshRunning) {
+      return 'Cannot reset verification state while a Price Refresh check is running. Wait for it to finish or cancel it first.';
+    }
+    if (singleVerifyInFlightCount > 0) {
+      return 'Cannot reset verification state while a card verification check is in progress. Wait a moment for it to finish, then try again.';
+    }
+    if (bulkApprovingProposals || approvingCardIds.size > 0) {
+      return 'Cannot reset verification state while price proposal approvals are saving. Wait for the save to finish, then try again.';
+    }
+    return null;
+  }, [
+    dailyAudit.running,
+    refreshRunning,
+    singleVerifyInFlightCount,
+    bulkApprovingProposals,
+    approvingCardIds.size,
+  ]);
+
+  const getCurrentResetToken = useCallback(() => verificationResetAtRef.current, []);
+
+  const checkWasVerificationResetSince = useCallback(
+    async (
+      startedAtIso: string,
+      initialResetAt: string | null,
+      initialLocalEpoch?: number
+    ): Promise<boolean> => {
+      if (
+        typeof initialLocalEpoch === 'number' &&
+        localResetCounterRef.current !== initialLocalEpoch
+      ) {
+        return true;
+      }
+      if (
+        wasVerificationResetDuringOperation({
+          initialResetAt,
+          serverResetAt: verificationResetAtRef.current,
+          operationStartedAt: startedAtIso,
+        })
+      ) {
+        return true;
+      }
+      if (cloudReadyRef.current && cloudUidRef.current) {
+        try {
+          const serverResetAt = await fetchWorkspaceVerificationResetAt(cloudUidRef.current);
+          if (serverResetAt) {
+            verificationResetAtRef.current = serverResetAt;
+          }
+          return wasVerificationResetDuringOperation({
+            initialResetAt,
+            serverResetAt,
+            operationStartedAt: startedAtIso,
+          });
+        } catch {
+          // If server lookup fails offline, fall back to already-checked local/live-listener timestamps
+        }
+      }
+      return false;
+    },
+    []
+  );
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) {
@@ -463,6 +590,8 @@ export default function App() {
     setSetMappings({});
     setPriceLabelNotices({});
     setNotifications([]);
+    setApprovalFailureReport(null);
+    verificationResetAtRef.current = null;
     setDailyAudit({ running: false, current: 0, total: 0, lastRunAt: null });
     try {
       localStorage.removeItem(LOCAL_STORAGE_KEY);
@@ -836,6 +965,10 @@ export default function App() {
                 );
               }
 
+              if (profile.verificationResetAt) {
+                verificationResetAtRef.current = profile.verificationResetAt;
+              }
+
               if (connectingAsSelfOwner && (profile.themeScheme || profile.themeWallpaper)) {
                 setThemePrefs((prev) => {
                   const nextScheme = profile.themeScheme ?? prev.scheme;
@@ -1046,6 +1179,39 @@ export default function App() {
     []
   );
 
+  const pruneOrphanedCardAuxState = useCallback((nextCards: CardRecord[]) => {
+    const validIds = new Set(nextCards.map((c) => c.id));
+    setCardVerifications((prev) => {
+      let removed = false;
+      const next: CardVerificationMap = {};
+      for (const [cardId, rec] of Object.entries(prev)) {
+        if (validIds.has(cardId)) {
+          next[cardId] = rec;
+        } else {
+          removed = true;
+        }
+      }
+      if (!removed) return prev;
+      verificationsRef.current = next;
+      saveCardVerifications(next);
+      return next;
+    });
+    setPriceLabelNotices((prev) => {
+      let removed = false;
+      const next: PriceLabelNoticeMap = {};
+      for (const [cardId, notice] of Object.entries(prev)) {
+        if (validIds.has(cardId)) {
+          next[cardId] = notice;
+        } else {
+          removed = true;
+        }
+      }
+      if (!removed) return prev;
+      savePriceLabelNotices(next);
+      return next;
+    });
+  }, []);
+
   const handlePushLocalToCloud = useCallback(async () => {
     const uid = cloudUidRef.current;
     if (!uid || !catalog || !permissions.canImportReplaceDatabase) return;
@@ -1060,6 +1226,7 @@ export default function App() {
         role: activeRoleRef.current,
         onProgress: setCloudSyncProgress,
       });
+      pruneOrphanedCardAuxState(catalog.cards);
       setCloudSyncError(null);
       setPendingRetryCatalog(null);
       setImportReport({
@@ -1099,6 +1266,7 @@ export default function App() {
     catalog,
     formatCloudSyncError,
     permissions.canImportReplaceDatabase,
+    pruneOrphanedCardAuxState,
     showToast,
   ]);
 
@@ -1208,6 +1376,7 @@ export default function App() {
           });
           setCatalog(validated.catalog);
           persistCatalog(validated.catalog);
+          pruneOrphanedCardAuxState(validated.catalog.cards);
           setSourceFilename(`Cloud Sync (${file.name})`);
           setSelectedCardId(null);
           setSessionSales([]);
@@ -1266,6 +1435,7 @@ export default function App() {
       // Offline / local-only session
       setCatalog(validated.catalog);
       persistCatalog(validated.catalog);
+      pruneOrphanedCardAuxState(validated.catalog.cards);
       setSourceFilename(file.name);
       setSelectedCardId(null);
       setSessionSales([]);
@@ -1292,6 +1462,7 @@ export default function App() {
       formatCloudSyncError,
       permissions.canImportReplaceDatabase,
       persistCatalog,
+      pruneOrphanedCardAuxState,
       pushNotification,
       showToast,
     ]
@@ -1314,6 +1485,7 @@ export default function App() {
       });
       setCatalog(pendingCat);
       persistCatalog(pendingCat);
+      pruneOrphanedCardAuxState(pendingCat.cards);
       setSourceFilename(`Cloud Sync (${filename})`);
       setSelectedCardId(null);
       setSessionSales([]);
@@ -1355,6 +1527,7 @@ export default function App() {
     formatCloudSyncError,
     pendingRetryCatalog,
     persistCatalog,
+    pruneOrphanedCardAuxState,
     showToast,
   ]);
 
@@ -1439,6 +1612,42 @@ export default function App() {
     []
   );
 
+  // Task 2b: Immediately retire pending/superseded proposals whenever a card is sold, written off, or unlocated.
+  const retireProposalsForIneligibleCards = useCallback(
+    (cardsToCheck: CardRecord[]) => {
+      const ineligibleIds = cardsToCheck
+        .filter((c) => !isCardEligibleForPriceProposal(c))
+        .map((c) => c.id);
+      if (ineligibleIds.length === 0) return;
+
+      const currentVerifications = verificationsRef.current;
+      const toRetire = ineligibleIds.filter((id) => {
+        const rec = currentVerifications[id];
+        return rec && (rec.proposalStatus === 'pending' || rec.proposalStatus === 'superseded');
+      });
+      if (toRetire.length === 0) return;
+
+      updateVerifications((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of toRetire) {
+          const cur = prev[id];
+          if (cur && (cur.proposalStatus === 'pending' || cur.proposalStatus === 'superseded')) {
+            next[id] = {
+              ...cur,
+              proposalStatus: null,
+              proposedMarket: null,
+              proposalFlag: null,
+            };
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    },
+    [updateVerifications]
+  );
+
   const handleUpdateCard = useCallback(
     (updated: CardRecord, toastMessage?: string) => {
       const existing = catalogRef.current?.cards.find((c) => c.id === updated.id);
@@ -1447,7 +1656,8 @@ export default function App() {
         cards: prev.cards.map((c) => (c.id === updated.id ? updated : c)),
       }));
       runCloudWrite((uid, role) => syncUpsertCard(uid, updated, role));
-      if (existing && Math.abs((existing.market ?? 0) - (updated.market ?? 0)) >= 0.01) {
+      retireProposalsForIneligibleCards([updated]);
+      if (existing && hasMarketPriceChanged(existing.market, updated.market)) {
         const suggestedAsking = computeCardRuleAsking(updated, pricingRulesRef.current);
         updatePriceNotices((prev) => ({
           ...prev,
@@ -1466,7 +1676,7 @@ export default function App() {
         showToast(toastMessage);
       }
     },
-    [updateCatalog, updatePriceNotices, showToast, runCloudWrite]
+    [updateCatalog, updatePriceNotices, retireProposalsForIneligibleCards, showToast, runCloudWrite]
   );
 
   const handleBatchUpdateCards = useCallback(
@@ -1479,6 +1689,7 @@ export default function App() {
         cards: prev.cards.map((c) => byId.get(c.id) ?? c),
       }));
       runCloudWrite((uid, role) => syncUpsertCardsBatch(uid, updatedCards, role));
+      retireProposalsForIneligibleCards(updatedCards);
 
       // Track market shifts so Workbench immediately flags stale stickers & label updates
       const today = todayISO();
@@ -1488,7 +1699,7 @@ export default function App() {
         for (const u of updatedCards) {
           const oldCard = prevById.get(u.id);
           if (!oldCard) continue;
-          if (Math.abs((oldCard.market ?? 0) - (u.market ?? 0)) >= 0.01) {
+          if (hasMarketPriceChanged(oldCard.market, u.market)) {
             next[u.id] = {
               cardId: u.id,
               oldMarket: oldCard.market ?? 0,
@@ -1508,7 +1719,7 @@ export default function App() {
         showToast(toastMessage);
       }
     },
-    [updateCatalog, updatePriceNotices, showToast, runCloudWrite]
+    [updateCatalog, updatePriceNotices, retireProposalsForIneligibleCards, showToast, runCloudWrite]
   );
 
   const handleUpdatePricingRules = useCallback(
@@ -1711,6 +1922,8 @@ export default function App() {
 
   // Build CardVerificationRecord from server waterfall verification result.
   // - Verified matches with a price difference create a condition-adjusted PRICE PROPOSAL (never auto-applied).
+  // - Existing pending proposals are NEVER silently dropped on non-verified or no-price re-checks, and are marked
+  //   visibly `superseded` if a later check returns a price matching current market.
   // - Only broken user-supplied paired links route to Review (`needs_review`); missing/ambiguous matches
   //   receive an in-place `unverified` flag and remain in the Catalog.
   const toVerificationRecord = useCallback(
@@ -1719,83 +1932,16 @@ export default function App() {
       result: ServerVerifyResult,
       existing?: CardVerificationRecord
     ): CardVerificationRecord => {
-      const nowIso = new Date().toISOString();
-      if (result.status === 'verified') {
-        let proposedMarket: number | null = null;
-        let rawNmMarket: number | null = null;
-        let proposalStatus: CardVerificationRecord['proposalStatus'] = null;
-        let proposalFlag: CardVerificationRecord['proposalFlag'] = null;
-
-        if (result.marketPrice !== null && result.marketPrice > 0) {
-          const evaluated = evaluatePriceProposal(card, result.marketPrice);
-          proposedMarket = evaluated.adjustedPrice;
-          rawNmMarket = evaluated.rawNmPrice;
-          if (Math.abs(evaluated.adjustedPrice - evaluated.currentMarket) >= 0.01) {
-            proposalStatus = 'pending';
-            proposalFlag = evaluated.proposalFlag;
-          }
-        }
-
-        const candidate: CardVerificationRecord = {
-          cardId: card.id,
-          status: 'verified',
-          issueType: null,
-          reason: null,
-          source: result.source,
-          pairedUrl: result.pairedUrl,
-          imageUrl: result.imageUrl,
-          fallbackImageUrl: result.fallbackImageUrl,
-          matchedTitle: result.matchedTitle,
-          matchedSet: result.matchedSet,
-          matchedNumber: result.matchedNumber,
-          matchedFinish: result.matchedFinish,
-          proposedMarket,
-          rawNmMarket,
-          proposalStatus,
-          proposalFlag,
-          candidates: result.candidates,
-          waterfallLog: result.waterfallLog,
-          lastCheckedAt: nowIso,
-          manualOverride: existing?.manualOverride,
-        };
-        if (existing && areVerificationsContentEqual(existing, candidate, { includeLastCheckedAt: false })) {
-          return existing;
-        }
-        return candidate;
-      }
-
-      // Only a broken user-supplied paired link enters the Review queue;
-      // not_found / no_image / ambiguous stay in Catalog with an in-place `unverified` flag.
-      const hasUserPairedUrl = Boolean(existing?.pairedUrl);
-      const isBrokenUserLink = result.status === 'broken_link' && hasUserPairedUrl;
-
-      const candidate: CardVerificationRecord = {
-        cardId: card.id,
-        status: isBrokenUserLink ? 'needs_review' : 'unverified',
-        issueType: result.status,
-        reason:
-          result.reason ||
-          (isBrokenUserLink
-            ? 'Paired link failed verification — review or replace the link in Workbench.'
-            : 'No automatic external match found — card remains in Catalog with an Unverified flag.'),
-        source: result.source,
-        pairedUrl: result.pairedUrl ?? existing?.pairedUrl ?? null,
-        imageUrl: result.imageUrl ?? existing?.imageUrl ?? null,
-        fallbackImageUrl: result.fallbackImageUrl ?? existing?.fallbackImageUrl ?? null,
-        matchedTitle: result.matchedTitle ?? existing?.matchedTitle ?? null,
-        matchedSet: result.matchedSet ?? existing?.matchedSet ?? null,
-        matchedNumber: result.matchedNumber ?? existing?.matchedNumber ?? null,
-        matchedFinish: result.matchedFinish ?? existing?.matchedFinish ?? null,
-        proposedMarket: null,
-        rawNmMarket: null,
-        proposalStatus: null,
-        proposalFlag: null,
-        candidates: result.candidates,
-        waterfallLog: result.waterfallLog,
-        lastCheckedAt: nowIso,
-        manualOverride: existing?.manualOverride ?? false,
-      };
-      if (existing && areVerificationsContentEqual(existing, candidate, { includeLastCheckedAt: false })) {
+      const candidate = buildVerificationRecordFromServerResult(
+        card,
+        result,
+        existing,
+        new Date().toISOString()
+      );
+      if (
+        existing &&
+        areVerificationsContentEqual(existing, candidate, { includeLastCheckedAt: false })
+      ) {
         return existing;
       }
       return candidate;
@@ -1805,8 +1951,24 @@ export default function App() {
 
   // Handle single-card verification result (from CardImagePreviewModal or Workbench single re-run).
   // NEVER auto-writes card.market — any price difference lands in Price Proposals for review.
+  // Respects same-device and cross-device verification resets so stale results cannot resurrect cleared state.
   const handleSingleCardVerified = useCallback(
-    (card: CardRecord, result: ServerVerifyResult) => {
+    async (card: CardRecord, result: ServerVerifyResult) => {
+      const startSnap = lastSingleVerifyStartRef.current;
+      if (startSnap) {
+        const wasReset = await checkWasVerificationResetSince(
+          startSnap.startedAtIso,
+          startSnap.initialResetAt,
+          startSnap.initialLocalEpoch
+        );
+        if (wasReset) {
+          showToast(
+            `Discarded verification result for ${card.id} because verification state was reset during the check.`
+          );
+          return;
+        }
+      }
+
       const existing = verificationsRef.current[card.id];
       const hasCustomPhoto = Boolean(customPhotosRef.current[card.id]);
 
@@ -1833,6 +1995,8 @@ export default function App() {
       }));
 
       if (nextRecord.proposalStatus === 'pending' && nextRecord.proposedMarket !== null) {
+        const evalInfo = resolveEffectiveProposalEvaluation(card, nextRecord);
+        const displayPrice = evalInfo?.effectivePrice ?? nextRecord.proposedMarket;
         const flagSuffix =
           nextRecord.proposalFlag === 'suspect_variant'
             ? ' · SUSPECT & VARIANT PROTECTED'
@@ -1845,7 +2009,7 @@ export default function App() {
           type: 'price',
           title: `Price Proposal Ready (${card.id})`,
           message: `${card.name}: ${formatCurrency(card.market)} → ${formatCurrency(
-            nextRecord.proposedMarket
+            displayPrice
           )} proposed via ${result.source}${flagSuffix}. Review in Workbench before applying.`,
           actionView: 'workbench',
           actionLabel: 'Review Proposal',
@@ -1864,7 +2028,7 @@ export default function App() {
         });
       }
     },
-    [toVerificationRecord, updateVerifications, pushNotification]
+    [checkWasVerificationResetSince, toVerificationRecord, updateVerifications, pushNotification, showToast]
   );
 
   // Manually flag a card from Card View for Workbench link/photo review (card remains in Catalog)
@@ -1949,16 +2113,16 @@ export default function App() {
         },
       }));
 
-      // 3. Apply clean CardPax-schema edits + append-only price_history if market changed
+      // 3. Apply clean CardPax-schema edits + append-only price_history ONLY if market actually changed (Task 5)
       const today = todayISO();
-      const marketChanged =
-        Math.abs((existingCard.market ?? 0) - payload.edits.market) >= 0.01;
+      const roundedMarket = Math.round(payload.edits.market * 100) / 100;
+      const marketChanged = hasMarketPriceChanged(existingCard.market, roundedMarket);
       const isBin =
         existingCard.id.startsWith('BIN-') ||
-        (payload.edits.market > 0 && payload.edits.market < 1);
+        (roundedMarket > 0 && roundedMarket < 1);
       const nextAsking = payload.edits.repriceAndQueueLabel
         ? computeRuleAskingPrice(
-            payload.edits.market,
+            roundedMarket,
             isBin,
             existingCard.cost_basis,
             pricingRulesRef.current
@@ -1971,7 +2135,7 @@ export default function App() {
         set: payload.edits.set,
         number: payload.edits.number || null,
         variant: payload.edits.variant || null,
-        market: payload.edits.market,
+        market: roundedMarket,
         ...(marketChanged
           ? {
               market_source: `${payload.edits.marketSourceLabel || 'Workbench Review'} ${today}`,
@@ -1979,7 +2143,7 @@ export default function App() {
                 ...(existingCard.price_history ?? []),
                 {
                   date: today,
-                  market: payload.edits.market,
+                  market: roundedMarket,
                   src: verificationSourceToSrcTag(
                     payload.verification.source,
                     'workbench_manual'
@@ -2013,70 +2177,251 @@ export default function App() {
     [updateVerifications, handleUpdateCard, showToast, pushNotification, runCloudWrite]
   );
 
-  // Explicitly approve a single price proposal (applies condition-adjusted price to card.market & price_history)
-  const handleApprovePriceProposal = useCallback(
-    (cardId: string, overridePrice?: number) => {
-      const existingCard = catalogRef.current?.cards.find((c) => c.id === cardId);
-      const rec = verificationsRef.current[cardId];
-      if (!existingCard || !rec) return;
+  // Shared atomic proposal approval commit helper (Tasks 2b, 2c, 3, 5).
+  // - Uses one canonical price evaluator (`resolveEffectiveProposalEvaluation`) identical to UI display.
+  // - Rejects any non-pending, ineligible, or in-flight card.
+  // - Skips card write & price_history append if effective price matches current market (`!hasMarketPriceChanged`).
+  // - Commits card + verification atomically per item to Firestore BEFORE mutating local state.
+  // - Reconciles local state STRICTLY for items that committed, and surfaces exact failures honestly.
+  const commitProposalApprovals = useCallback(
+    async (
+      requestedCardIds: string[],
+      options: { isBulk: boolean }
+    ): Promise<void> => {
+      const currentCatalog = catalogRef.current;
+      if (!currentCatalog || requestedCardIds.length === 0) return;
 
-      const candidatePrice =
-        typeof overridePrice === 'number' && Number.isFinite(overridePrice) && overridePrice >= 0
-          ? Math.round(overridePrice * 100) / 100
-          : rec.proposedMarket;
-      if (candidatePrice === null || !Number.isFinite(candidatePrice)) return;
-
+      const uniqueIds = Array.from(new Set(requestedCardIds));
+      const cardMap = new Map(currentCatalog.cards.map((c) => [c.id, c]));
       const today = todayISO();
-      const srcTag = verificationSourceToSrcTag(rec.source, 'web_link');
-      const evalInfo =
-        rec.rawNmMarket && rec.rawNmMarket > 0
-          ? evaluatePriceProposal(existingCard, rec.rawNmMarket)
-          : null;
-      const condNote =
-        evalInfo && evalInfo.conditionAdjusted
+
+      interface PreparedApproval {
+        cardId: string;
+        oldCard: CardRecord;
+        nextCard: CardRecord;
+        nextVerification: CardVerificationRecord;
+        priceChanged: boolean;
+        appliedPrice: number;
+      }
+
+      const prepared: PreparedApproval[] = [];
+      let blockedCount = 0;
+
+      for (const cardId of uniqueIds) {
+        if (approvingCardIdsRef.current.has(cardId)) continue;
+        const card = cardMap.get(cardId);
+        const rec = verificationsRef.current[cardId];
+        if (!card || !rec || rec.proposalStatus !== 'pending') continue;
+        if (!isCardEligibleForPriceProposal(card)) continue;
+
+        const evalInfo = resolveEffectiveProposalEvaluation(card, rec);
+        if (!evalInfo) continue;
+
+        if (options.isBulk && !evalInfo.canBulkApprove) {
+          blockedCount += 1;
+          continue;
+        }
+
+        const appliedPrice = evalInfo.effectivePrice;
+        const priceChanged = hasMarketPriceChanged(card.market, appliedPrice);
+        const srcTag = verificationSourceToSrcTag(rec.source, 'web_link');
+        const condNote = evalInfo.conditionAdjusted
           ? ` (${evalInfo.conditionCode} ${Math.round(evalInfo.conditionMultiplier * 100)}%)`
           : '';
 
-      const updatedCard: CardRecord = {
-        ...existingCard,
-        market: candidatePrice,
-        market_source: `${rec.source} Market${condNote} ${today}`,
-        price_history: [
-          ...(existingCard.price_history ?? []),
-          { date: today, market: candidatePrice, src: srcTag },
-        ],
-      };
+        const nextCard: CardRecord = priceChanged
+          ? {
+              ...card,
+              market: appliedPrice,
+              market_source: `${rec.source} Market${condNote} ${today}`,
+              price_history: [
+                ...(card.price_history ?? []),
+                { date: today, market: appliedPrice, src: srcTag },
+              ],
+            }
+          : card;
 
-      handleUpdateCard(
-        updatedCard,
-        `Applied market price ${formatCurrency(candidatePrice)} to ${existingCard.id}`
-      );
-      updateVerifications((prev) => {
-        const cur = prev[cardId];
-        if (!cur) return prev;
-        return {
-          ...prev,
-          [cardId]: {
-            ...cur,
-            proposedMarket: candidatePrice,
-            proposalStatus: 'approved',
-          },
+        const nextVerification: CardVerificationRecord = {
+          ...rec,
+          proposedMarket: appliedPrice,
+          proposalStatus: 'approved',
+          proposalFlag: evalInfo.proposalFlag,
         };
-      });
+
+        prepared.push({
+          cardId,
+          oldCard: card,
+          nextCard,
+          nextVerification,
+          priceChanged,
+          appliedPrice,
+        });
+      }
+
+      if (prepared.length === 0) {
+        if (options.isBulk) {
+          showToast(
+            blockedCount > 0
+              ? `No eligible cards to bulk-approve (${blockedCount} flagged proposals require individual review).`
+              : 'No eligible pending proposals to approve.',
+            'error'
+          );
+        }
+        return;
+      }
+
+      // Mark cards in-flight so duplicate clicks / concurrent resets cannot race
+      const preparedIds = prepared.map((p) => p.cardId);
+      for (const id of preparedIds) approvingCardIdsRef.current.add(id);
+      setApprovingCardIds(new Set(approvingCardIdsRef.current));
+      if (options.isBulk) {
+        bulkApprovingRef.current = true;
+        setBulkApprovingProposals(true);
+      }
+
+      try {
+        let succeededIds: Set<string>;
+        let failedItems: Array<{
+          cardId: string;
+          cardName: string;
+          code: string;
+          message: string;
+        }> = [];
+
+        if (cloudReadyRef.current && cloudUidRef.current) {
+          const cloudRes = await syncApprovePriceProposalsAtomic(
+            cloudUidRef.current,
+            prepared.map((p) => ({
+              card: p.nextCard,
+              verification: p.nextVerification,
+              skipCardWrite: !p.priceChanged,
+            })),
+            activeRoleRef.current
+          );
+          succeededIds = new Set(cloudRes.succeededCardIds);
+          failedItems = cloudRes.failed.map((f) => ({
+            cardId: f.cardId,
+            cardName: cardMap.get(f.cardId)?.name ?? f.cardId,
+            code: f.code,
+            message: f.message,
+          }));
+        } else {
+          // Offline / local-only session: local storage is the sole store
+          succeededIds = new Set(preparedIds);
+        }
+
+        // Reconcile local state STRICTLY for items that actually committed
+        const committed = prepared.filter((p) => succeededIds.has(p.cardId));
+        if (committed.length > 0) {
+          const committedCardsById = new Map(
+            committed.filter((p) => p.priceChanged).map((p) => [p.cardId, p.nextCard])
+          );
+          if (committedCardsById.size > 0) {
+            updateCatalog((prev) => ({
+              ...prev,
+              cards: prev.cards.map((c) => committedCardsById.get(c.id) ?? c),
+            }));
+            updatePriceNotices((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              for (const item of committed) {
+                if (!item.priceChanged) continue;
+                next[item.cardId] = {
+                  cardId: item.cardId,
+                  oldMarket: item.oldCard.market ?? 0,
+                  newMarket: item.nextCard.market ?? 0,
+                  oldAsking: item.oldCard.asking_price ?? null,
+                  suggestedAsking: computeCardRuleAsking(item.nextCard, pricingRulesRef.current),
+                  flaggedAt: today,
+                  queuedForLabel: item.nextCard.label_status === 'pending',
+                };
+                changed = true;
+              }
+              return changed ? next : prev;
+            });
+          }
+
+          // Local-only verification update (already committed atomically to Firestore when cloud is active)
+          const nextVerifications: CardVerificationMap = { ...verificationsRef.current };
+          for (const item of committed) {
+            nextVerifications[item.cardId] = item.nextVerification;
+          }
+          verificationsRef.current = nextVerifications;
+          setCardVerifications(nextVerifications);
+          saveCardVerifications(nextVerifications);
+        }
+
+        if (failedItems.length > 0) {
+          setApprovalFailureReport({
+            succeededCount: committed.length,
+            failed: failedItems,
+            timestamp: new Date().toISOString(),
+          });
+          const failedList = failedItems
+            .slice(0, 3)
+            .map((f) => f.cardId)
+            .join(', ');
+          const extraSuffix =
+            failedItems.length > 3 ? ` +${failedItems.length - 3} more` : '';
+          showToast(
+            committed.length > 0
+              ? `Saved ${committed.length} of ${prepared.length} approvals — ${failedItems.length} FAILED (${failedList}${extraSuffix}) and remain pending.`
+              : `Approval failed for ${failedItems.length} ${
+                  failedItems.length === 1 ? 'card' : 'cards'
+                } (${failedList}${extraSuffix}) — no prices were changed.`,
+            'error'
+          );
+        } else {
+          setApprovalFailureReport(null);
+          if (committed.length === 1) {
+            const one = committed[0];
+            showToast(
+              one.priceChanged
+                ? `Applied market price ${formatCurrency(one.appliedPrice)} to ${one.cardId}`
+                : `Approved proposal for ${one.cardId} (market already ${formatCurrency(one.appliedPrice)} — no duplicate history entry)`
+            );
+          } else {
+            showToast(
+              `Approved ${committed.length} safe price ${
+                committed.length === 1 ? 'proposal' : 'proposals'
+              }${blockedCount > 0 ? ` (${blockedCount} flagged kept for individual review)` : ''}`
+            );
+          }
+        }
+      } finally {
+        for (const id of preparedIds) approvingCardIdsRef.current.delete(id);
+        setApprovingCardIds(new Set(approvingCardIdsRef.current));
+        if (options.isBulk) {
+          bulkApprovingRef.current = false;
+          setBulkApprovingProposals(false);
+        }
+      }
     },
-    [handleUpdateCard, updateVerifications]
+    [updateCatalog, updatePriceNotices, showToast]
+  );
+
+  // Explicitly approve a single pending price proposal (atomic card + verification write)
+  const handleApprovePriceProposal = useCallback(
+    async (cardId: string) => {
+      await commitProposalApprovals([cardId], { isBulk: false });
+    },
+    [commitProposalApprovals]
   );
 
   // Reject a single price proposal without modifying the card record
   const handleRejectPriceProposal = useCallback(
     (cardId: string) => {
+      const cur = verificationsRef.current[cardId];
+      if (!cur || cur.proposalStatus !== 'pending' || approvingCardIdsRef.current.has(cardId)) {
+        return;
+      }
       updateVerifications((prev) => {
-        const cur = prev[cardId];
-        if (!cur) return prev;
+        const latest = prev[cardId];
+        if (!latest || latest.proposalStatus !== 'pending') return prev;
         return {
           ...prev,
           [cardId]: {
-            ...cur,
+            ...latest,
             proposalStatus: 'rejected',
           },
         };
@@ -2086,98 +2431,62 @@ export default function App() {
     [updateVerifications, showToast]
   );
 
-  // Bulk-approve ONLY safe proposals: strictly excludes SUSPECT (outside [0.5x, 2.0x])
-  // and VARIANT PROTECTED cards even if passed in cardIds.
-  const handleBulkApproveSafeProposals = useCallback(
-    (cardIds: string[]) => {
-      const currentCatalog = catalogRef.current;
-      if (!currentCatalog || cardIds.length === 0) return;
-
-      const cardMap = new Map(currentCatalog.cards.map((c) => [c.id, c]));
-      const today = todayISO();
-      const updatedCards: CardRecord[] = [];
-      const approvedVerificationUpdates: CardVerificationMap = {};
-      let blockedCount = 0;
-
-      for (const cardId of cardIds) {
-        const card = cardMap.get(cardId);
-        const rec = verificationsRef.current[cardId];
-        if (!card || !rec || rec.proposalStatus !== 'pending' || rec.proposedMarket === null) {
-          continue;
-        }
-
-        // Re-evaluate sanity band & variant protection defensively before any write
-        const evalCheck = evaluatePriceProposal(card, rec.rawNmMarket ?? rec.proposedMarket);
-        const isBlocked =
-          !evalCheck.canBulkApprove ||
-          rec.proposalFlag === 'suspect' ||
-          rec.proposalFlag === 'variant_protected' ||
-          rec.proposalFlag === 'suspect_variant';
-        if (isBlocked) {
-          blockedCount += 1;
-          continue;
-        }
-
-        const appliedPrice = evalCheck.adjustedPrice;
-        const srcTag = verificationSourceToSrcTag(rec.source, 'web_link');
-        const condNote = evalCheck.conditionAdjusted
-          ? ` (${evalCheck.conditionCode} ${Math.round(evalCheck.conditionMultiplier * 100)}%)`
-          : '';
-
-        updatedCards.push({
-          ...card,
-          market: appliedPrice,
-          market_source: `${rec.source} Market${condNote} ${today}`,
-          price_history: [
-            ...(card.price_history ?? []),
-            { date: today, market: appliedPrice, src: srcTag },
-          ],
-        });
-        approvedVerificationUpdates[cardId] = {
-          ...rec,
-          proposedMarket: appliedPrice,
-          proposalStatus: 'approved',
+  // Dismiss a superseded proposal notice cleanly (Task 2a)
+  const handleDismissSupersededProposal = useCallback(
+    (cardId: string) => {
+      updateVerifications((prev) => {
+        const latest = prev[cardId];
+        if (!latest || latest.proposalStatus !== 'superseded') return prev;
+        return {
+          ...prev,
+          [cardId]: {
+            ...latest,
+            proposalStatus: null,
+            proposedMarket: null,
+            proposalFlag: null,
+            reason: null,
+          },
         };
-      }
-
-      if (updatedCards.length === 0) {
-        showToast(
-          blockedCount > 0
-            ? `No eligible cards to bulk-approve (${blockedCount} flagged proposals require individual review).`
-            : 'No eligible safe proposals to approve.',
-          'error'
-        );
-        return;
-      }
-
-      handleBatchUpdateCards(
-        updatedCards,
-        `Approved ${updatedCards.length} safe price ${
-          updatedCards.length === 1 ? 'proposal' : 'proposals'
-        }${blockedCount > 0 ? ` (${blockedCount} flagged kept for individual review)` : ''}`
-      );
-      updateVerifications((prev) => ({
-        ...prev,
-        ...approvedVerificationUpdates,
-      }));
+      });
+      showToast(`Dismissed superseded proposal notice for ${cardId}`);
     },
-    [handleBatchUpdateCards, updateVerifications, showToast]
+    [updateVerifications, showToast]
   );
 
-  // Task 1: Owner / Co-Owner verification-state reset.
+  // Bulk-approve ONLY safe pending proposals: strictly excludes SUSPECT (outside [0.5x, 2.0x])
+  // and VARIANT PROTECTED cards, and commits each item atomically before updating local state.
+  const handleBulkApproveSafeProposals = useCallback(
+    async (cardIds: string[]) => {
+      await commitProposalApprovals(cardIds, { isBulk: true });
+    },
+    [commitProposalApprovals]
+  );
+
+  // Owner / Co-Owner verification-state reset (Task 4).
+  // Refuses while any verification-writing operation is in flight on this device, and stamps
+  // `verificationResetAt` in Firestore before deleting so in-flight sweeps on other devices discard their writes.
   // Deletes ONLY verification records (Firestore `verifications` subcollection + local cache).
   // NEVER touches or modifies any card documents.
-  const handleResetVerificationState = useCallback(async () => {
-    if (!permissions.canImportReplaceDatabase || resettingVerifications) return;
+  const handleResetVerificationState = useCallback(async (): Promise<string | null> => {
+    if (!permissions.canImportReplaceDatabase || resettingVerifications) return null;
+
+    const blockedReason = getResetBlockedReason();
+    if (blockedReason) {
+      showToast(blockedReason, 'error');
+      return blockedReason;
+    }
+
     setResettingVerifications(true);
     try {
       let deletedCount = Object.keys(verificationsRef.current).length;
       let serverConfirmed = false;
+      let resetAtIso = new Date().toISOString();
 
       if (cloudReadyRef.current && cloudUidRef.current) {
         const res = await clearWorkspaceVerifications(cloudUidRef.current);
         deletedCount = res.deletedCount;
         serverConfirmed = res.verifiedServerCount === 0;
+        resetAtIso = res.resetAt;
         if (res.verifiedServerCount > 0) {
           throw new Error(
             `Verification reset incomplete: ${res.verifiedServerCount} verification records still remain on server.`
@@ -2185,6 +2494,9 @@ export default function App() {
         }
       }
 
+      localResetCounterRef.current += 1;
+      verificationResetAtRef.current = resetAtIso;
+      setApprovalFailureReport(null);
       verificationsRef.current = {};
       setCardVerifications({});
       saveCardVerifications({});
@@ -2201,14 +2513,22 @@ export default function App() {
         actionView: 'catalog',
         actionLabel: 'View Catalog',
       });
+      return null;
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'Failed to reset verification state.';
       showToast(msg, 'error');
+      return msg;
     } finally {
       setResettingVerifications(false);
     }
-  }, [permissions.canImportReplaceDatabase, resettingVerifications, showToast, pushNotification]);
+  }, [
+    permissions.canImportReplaceDatabase,
+    resettingVerifications,
+    getResetBlockedReason,
+    showToast,
+    pushNotification,
+  ]);
 
   const handleToggleAutoDailyAudit = useCallback(
     (enabled: boolean) => {
@@ -2227,6 +2547,7 @@ export default function App() {
   // NEVER writes card.market, price_history, or market_source automatically — all price changes
   // land in the Workbench Price Proposals review list with condition adjustments & safety flags.
   // NEVER quarantines unverifiable cards out of the Catalog.
+  // Checks for verification resets mid-run and before writing (Task 4).
   const runDailyVerificationSweep = useCallback(
     async (isManual = false) => {
       const currentCatalog = catalogRef.current;
@@ -2235,6 +2556,10 @@ export default function App() {
         (c) => isLocatedCard(c) && (c.status === 'in_stock' || c.status === 'on_hold')
       );
       if (candidates.length === 0) return;
+
+      const sweepStartedAt = new Date().toISOString();
+      const initialResetAt = verificationResetAtRef.current;
+      const initialLocalEpoch = localResetCounterRef.current;
 
       auditRunningRef.current = true;
       setDailyAudit((prev) => ({
@@ -2258,6 +2583,7 @@ export default function App() {
       let brokenLinkReviewCount = 0;
       let skippedManualCount = 0;
       let completed = 0;
+      let abortedByReset = false;
 
       const currentVerifications = verificationsRef.current;
       const currentPhotos = customPhotosRef.current;
@@ -2265,6 +2591,19 @@ export default function App() {
 
       const CONCURRENCY = 2;
       for (let i = 0; i < candidates.length; i += CONCURRENCY) {
+        // Check mid-run so a reset triggered from another device halts the sweep promptly
+        if (i > 0 && i % 10 === 0) {
+          const resetMidRun = await checkWasVerificationResetSince(
+            sweepStartedAt,
+            initialResetAt,
+            initialLocalEpoch
+          );
+          if (resetMidRun) {
+            abortedByReset = true;
+            break;
+          }
+        }
+
         const batch = candidates.slice(i, i + CONCURRENCY);
         await Promise.all(
           batch.map(async (card) => {
@@ -2324,6 +2663,35 @@ export default function App() {
         );
       }
 
+      // Final server check right before committing ANY verification records (Task 4)
+      if (!abortedByReset) {
+        abortedByReset = await checkWasVerificationResetSince(
+          sweepStartedAt,
+          initialResetAt,
+          initialLocalEpoch
+        );
+      }
+
+      if (abortedByReset) {
+        auditRunningRef.current = false;
+        setDailyAudit((prev) => ({
+          ...prev,
+          running: false,
+          current: 0,
+          total: 0,
+        }));
+        const abortMsg =
+          'Daily Check stopped and discarded its results because verification state was reset during the run (0 records written).';
+        showToast(abortMsg, 'error');
+        pushNotification({
+          type: 'warning',
+          title: 'Daily Check Discarded After Reset',
+          message: abortMsg,
+          actionView: 'workbench',
+        });
+        return;
+      }
+
       if (Object.keys(verificationUpdates).length > 0) {
         updateVerifications((prev) => ({
           ...prev,
@@ -2380,6 +2748,7 @@ export default function App() {
       }
     },
     [
+      checkWasVerificationResetSince,
       toVerificationRecord,
       updateVerifications,
       pushNotification,
@@ -2438,6 +2807,7 @@ export default function App() {
         cards: prev.cards.map((c) => (c.id === card.id ? updated : c)),
       }));
       runCloudWrite((uid, role) => syncUpsertCard(uid, updated, role));
+      retireProposalsForIneligibleCards([updated]);
 
       setSessionSales((prev) => [
         {
@@ -2463,7 +2833,7 @@ export default function App() {
         cardId: card.id,
       });
     },
-    [generateNextTxnId, updateCatalog, showToast, pushNotification, runCloudWrite]
+    [generateNextTxnId, updateCatalog, retireProposalsForIneligibleCards, showToast, pushNotification, runCloudWrite]
   );
 
   const handleSellBundle = useCallback(
@@ -2517,6 +2887,7 @@ export default function App() {
         cards: prev.cards.map((c) => updatedById.get(c.id) ?? c),
       }));
       runCloudWrite((uid, role) => syncUpsertCardsBatch(uid, updatedList, role));
+      retireProposalsForIneligibleCards(updatedList);
 
       const first = bundleItems[0];
       const summaryName =
@@ -2547,7 +2918,7 @@ export default function App() {
       });
       return saleRecord;
     },
-    [generateNextTxnId, updateCatalog, showToast, pushNotification, runCloudWrite]
+    [generateNextTxnId, updateCatalog, retireProposalsForIneligibleCards, showToast, pushNotification, runCloudWrite]
   );
 
   const handleUndoSale = useCallback(
@@ -2734,13 +3105,10 @@ export default function App() {
     if (!catalog) return 0;
     let count = 0;
     for (const c of catalog.cards) {
+      if (!isCardEligibleForPriceProposal(c)) continue;
       const rec = cardVerifications[c.id];
-      if (
-        isLocatedCard(c) &&
-        rec &&
-        rec.proposalStatus === 'pending' &&
-        rec.proposedMarket !== null
-      ) {
+      if (!rec || rec.proposalStatus !== 'pending') continue;
+      if (resolveEffectiveProposalEvaluation(c, rec) !== null) {
         count += 1;
       }
     }
@@ -3203,6 +3571,7 @@ export default function App() {
                 onToggleAutoDailyAudit={handleToggleAutoDailyAudit}
                 canResetVerificationState={permissions.canImportReplaceDatabase}
                 resettingVerifications={resettingVerifications}
+                resetBlockedReason={resetBlockedReason}
                 onResetVerificationState={handleResetVerificationState}
                 initialTab={workbenchTabRequest}
                 onSelectCard={setSelectedCardId}
@@ -3214,8 +3583,14 @@ export default function App() {
                 onSyncAllPriceLabels={handleSyncAllPriceLabels}
                 onApproveReviewedCard={handleApproveReviewedCard}
                 onSingleCardVerified={handleSingleCardVerified}
+                onVerifyActivityChange={handleVerifyActivityChange}
+                approvingCardIds={approvingCardIds}
+                bulkApprovingProposals={bulkApprovingProposals}
+                approvalFailureReport={approvalFailureReport}
+                onDismissApprovalFailureReport={() => setApprovalFailureReport(null)}
                 onApprovePriceProposal={handleApprovePriceProposal}
                 onRejectPriceProposal={handleRejectPriceProposal}
+                onDismissSupersededProposal={handleDismissSupersededProposal}
                 onBulkApproveSafeProposals={handleBulkApproveSafeProposals}
                 onOpenLabels={() => setActiveView('labels')}
                 pricingRules={pricingRules}
@@ -3386,6 +3761,7 @@ export default function App() {
             verification={cardVerifications[previewCard.id]}
             customPhotoUrl={customCardPhotos[previewCard.id]}
             onVerificationResult={handleSingleCardVerified}
+            onVerifyActivityChange={handleVerifyActivityChange}
             onSendToWorkbench={handleSendToWorkbench}
             onClose={() => setPreviewCard(null)}
             onOpenDetail={setSelectedCardId}
@@ -3408,12 +3784,17 @@ export default function App() {
             mappings={setMappings}
             cardVerifications={cardVerifications}
             onSaveMappings={handleSaveSetMappings}
-            onApplyCardUpdates={handleBatchUpdateCards}
             onSyncVerifications={(updates) =>
               updateVerifications((prev) => ({
                 ...prev,
                 ...updates,
               }))
+            }
+            onOpenProposals={openWorkbenchProposals}
+            onRunningChange={handleRefreshRunningChange}
+            onGetResetToken={getCurrentResetToken}
+            onWasResetSince={(startedAtIso, initialResetAt) =>
+              checkWasVerificationResetSince(startedAtIso, initialResetAt)
             }
             onClose={() => setRefreshModalState(null)}
           />

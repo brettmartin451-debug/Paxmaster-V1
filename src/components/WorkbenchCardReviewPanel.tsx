@@ -56,6 +56,7 @@ interface WorkbenchCardReviewPanelProps {
   setMappings: SetMappingMap;
   onApproveCard: (payload: ApproveReviewedCardPayload) => void;
   onSingleCardVerified: (card: CardRecord, result: ServerVerifyResult) => void;
+  onVerifyActivityChange?: (delta: 1 | -1) => void;
   onSelectCardDetail: (cardId: string) => void;
 }
 
@@ -67,6 +68,7 @@ interface ReviewCardEditorProps {
   isQuarantined: boolean;
   onApprove: (payload: ApproveReviewedCardPayload) => void;
   onSingleCardVerified: (card: CardRecord, result: ServerVerifyResult) => void;
+  onVerifyActivityChange?: (delta: 1 | -1) => void;
   onDismissExtra?: () => void;
   onSelectCardDetail: (cardId: string) => void;
 }
@@ -79,6 +81,7 @@ function ReviewCardEditor({
   isQuarantined,
   onApprove,
   onSingleCardVerified,
+  onVerifyActivityChange,
   onDismissExtra,
   onSelectCardDetail,
 }: ReviewCardEditorProps) {
@@ -192,6 +195,7 @@ function ReviewCardEditor({
   const handleReRunAutoCheck = async () => {
     setChecking(true);
     setPairError(null);
+    onVerifyActivityChange?.(1);
     try {
       const res = await verifyCardViaServer(card, {
         pairedUrl: urlInput.trim() || undefined,
@@ -217,6 +221,7 @@ function ReviewCardEditor({
     } catch (err) {
       setPairError(err instanceof Error ? err.message : 'Auto-check failed.');
     } finally {
+      onVerifyActivityChange?.(-1);
       setChecking(false);
     }
   };
@@ -798,6 +803,7 @@ export default function WorkbenchCardReviewPanel({
   setMappings,
   onApproveCard,
   onSingleCardVerified,
+  onVerifyActivityChange,
   onSelectCardDetail,
 }: WorkbenchCardReviewPanelProps) {
   const [inspectQuery, setInspectQuery] = useState('');
@@ -911,6 +917,7 @@ export default function WorkbenchCardReviewPanel({
                 setExtraInspectIds((prev) => prev.filter((id) => id !== card.id));
               }}
               onSingleCardVerified={onSingleCardVerified}
+              onVerifyActivityChange={onVerifyActivityChange}
               onSelectCardDetail={onSelectCardDetail}
             />
           ))}
@@ -928,6 +935,7 @@ export default function WorkbenchCardReviewPanel({
                 setExtraInspectIds((prev) => prev.filter((id) => id !== card.id));
               }}
               onSingleCardVerified={onSingleCardVerified}
+              onVerifyActivityChange={onVerifyActivityChange}
               onDismissExtra={() =>
                 setExtraInspectIds((prev) => prev.filter((id) => id !== card.id))
               }

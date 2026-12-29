@@ -1,4 +1,5 @@
 import type { CardRecord } from '../types/catalog';
+import { hasMarketPriceChanged, isLocatedCard } from './catalogUtils';
 import type { SetMappingMap } from './tcgcsv';
 
 export type VerificationSource =
@@ -60,7 +61,7 @@ export type CardVerificationStatus =
   | 'needs_review'
   | 'manual_approved';
 
-export type PriceProposalStatus = 'pending' | 'approved' | 'rejected';
+export type PriceProposalStatus = 'pending' | 'approved' | 'rejected' | 'superseded';
 
 export type PriceProposalFlag = 'suspect' | 'variant_protected' | 'suspect_variant';
 
@@ -347,6 +348,274 @@ export function evaluatePriceProposal(
     proposalFlag,
     canBulkApprove: !isSuspect && !isVariantProtected,
   };
+}
+
+/**
+ * Only active, located inventory cards (in_stock or on_hold) are eligible for
+ * pending price proposals. Sold or written-off cards must never be listed,
+ * counted, or approved.
+ */
+export function isCardEligibleForPriceProposal(card: CardRecord | null | undefined): boolean {
+  if (!card) return false;
+  return isLocatedCard(card) && (card.status === 'in_stock' || card.status === 'on_hold');
+}
+
+export interface EffectiveProposalEvaluation extends EvaluatedPriceProposal {
+  effectivePrice: number;
+  hasStoredFlag: boolean;
+}
+
+/**
+ * Single canonical source of truth for computing the displayed AND applied price
+ * of a pending proposal (used identically by WorkbenchPriceProposalsPanel,
+ * single-item Approve, and Bulk Approve Safe).
+ *
+ * When rawNmMarket is present, re-evaluates against the card's CURRENT condition,
+ * market price, and variant protections so editing a card's condition after a
+ * sweep always yields identical displayed and applied prices across all paths.
+ */
+export function resolveEffectiveProposalEvaluation(
+  card: CardRecord,
+  rec: Pick<CardVerificationRecord, 'rawNmMarket' | 'proposedMarket' | 'proposalFlag'>
+): EffectiveProposalEvaluation | null {
+  const hasRawNm = typeof rec.rawNmMarket === 'number' && Number.isFinite(rec.rawNmMarket);
+  const hasProposed = typeof rec.proposedMarket === 'number' && Number.isFinite(rec.proposedMarket);
+  if (!hasRawNm && !hasProposed) return null;
+
+  const currentMarket =
+    typeof card.market === 'number' && Number.isFinite(card.market) ? card.market : 0;
+  const variantReasons = detectProtectedVariantReasons(card);
+  const storedSuspect =
+    rec.proposalFlag === 'suspect' || rec.proposalFlag === 'suspect_variant';
+  const storedVariant =
+    rec.proposalFlag === 'variant_protected' || rec.proposalFlag === 'suspect_variant';
+
+  if (hasRawNm) {
+    const evalInfo = evaluatePriceProposal(card, rec.rawNmMarket as number);
+    const isSuspect = evalInfo.isSuspect || storedSuspect;
+    const isVariantProtected = evalInfo.isVariantProtected || storedVariant;
+    const proposalFlag: PriceProposalFlag | null =
+      isSuspect && isVariantProtected
+        ? 'suspect_variant'
+        : isSuspect
+        ? 'suspect'
+        : isVariantProtected
+        ? 'variant_protected'
+        : null;
+    return {
+      ...evalInfo,
+      effectivePrice: evalInfo.adjustedPrice,
+      isSuspect,
+      isVariantProtected,
+      proposalFlag,
+      canBulkApprove: !isSuspect && !isVariantProtected,
+      hasStoredFlag: storedSuspect || storedVariant,
+    };
+  }
+
+  // Legacy record without rawNmMarket: use stored proposedMarket directly
+  const isGradedSlab = card.id.startsWith('SLB-') || Boolean(card.grader);
+  const cond = getConditionMultiplier(card.condition, { isGradedSlab });
+  const effectivePrice = Math.round((rec.proposedMarket as number) * 100) / 100;
+  const delta = Math.round((effectivePrice - currentMarket) * 100) / 100;
+  const ratio = currentMarket > 0 ? effectivePrice / currentMarket : null;
+  const pctChange =
+    currentMarket > 0 ? ((effectivePrice - currentMarket) / currentMarket) * 100 : null;
+  const isSuspect = isProposalOutOfSanityBand(currentMarket, effectivePrice) || storedSuspect;
+  const isVariantProtected = variantReasons.length > 0 || storedVariant;
+  const proposalFlag: PriceProposalFlag | null =
+    isSuspect && isVariantProtected
+      ? 'suspect_variant'
+      : isSuspect
+      ? 'suspect'
+      : isVariantProtected
+      ? 'variant_protected'
+      : null;
+
+  return {
+    rawNmPrice: effectivePrice,
+    adjustedPrice: effectivePrice,
+    effectivePrice,
+    conditionCode: cond.code,
+    conditionMultiplier: cond.multiplier,
+    conditionAdjusted: false,
+    currentMarket,
+    delta,
+    pctChange,
+    ratio,
+    isSuspect,
+    isVariantProtected,
+    variantReasons,
+    proposalFlag,
+    canBulkApprove: !isSuspect && !isVariantProtected,
+    hasStoredFlag: storedSuspect || storedVariant,
+  };
+}
+
+/**
+ * Converts a server verification result into a persisted CardVerificationRecord
+ * while NEVER silently dropping an existing pending price proposal:
+ * - If re-check is non-verified (ambiguous / broken_link / no_image / not_found)
+ *   OR returns verified with no price, any existing pending proposal is preserved.
+ * - If re-check is verified with a price within $0.01 of the card's current market,
+ *   any existing pending proposal is explicitly marked 'superseded' with a clear
+ *   explanation rather than disappearing silently.
+ * - Sold / written-off cards never create new pending proposals.
+ */
+export function buildVerificationRecordFromServerResult(
+  card: CardRecord,
+  res: ServerVerifyResult,
+  prev?: CardVerificationRecord | null,
+  checkedAtIso: string = new Date().toISOString()
+): CardVerificationRecord {
+  const hasExistingPending =
+    prev?.proposalStatus === 'pending' &&
+    (typeof prev.proposedMarket === 'number' || typeof prev.rawNmMarket === 'number') &&
+    isCardEligibleForPriceProposal(card);
+
+  if (res.status === 'verified') {
+    const rawNm =
+      typeof res.marketPrice === 'number' && Number.isFinite(res.marketPrice) && res.marketPrice >= 0
+        ? Math.round(res.marketPrice * 100) / 100
+        : null;
+    const evalInfo = rawNm !== null ? evaluatePriceProposal(card, rawNm) : null;
+    const cardEligible = isCardEligibleForPriceProposal(card);
+    const hasPriceChange =
+      evalInfo !== null &&
+      cardEligible &&
+      hasMarketPriceChanged(card.market, evalInfo.adjustedPrice);
+
+    let proposedMarket: number | null = null;
+    let rawNmMarket: number | null = rawNm;
+    let proposalStatus: PriceProposalStatus | null = null;
+    let proposalFlag: PriceProposalFlag | null = null;
+    let reason: string | null = res.reason;
+
+    if (hasPriceChange && evalInfo) {
+      proposedMarket = evalInfo.adjustedPrice;
+      rawNmMarket = evalInfo.rawNmPrice;
+      proposalStatus = 'pending';
+      proposalFlag = evalInfo.proposalFlag;
+      reason = evalInfo.isVariantProtected
+        ? `Protected variant (${evalInfo.variantReasons.join(', ')}) — verify exact print before approving.`
+        : evalInfo.isSuspect
+        ? `Proposed $${evalInfo.adjustedPrice.toFixed(2)} is outside 0.5x–2.0x of current $${evalInfo.currentMarket.toFixed(2)} — verify print before approving.`
+        : res.reason;
+    } else if (rawNm === null && hasExistingPending && prev) {
+      // Re-check returned no price — preserve the existing pending proposal untouched
+      proposedMarket = prev.proposedMarket ?? null;
+      rawNmMarket = prev.rawNmMarket ?? null;
+      proposalStatus = 'pending';
+      proposalFlag = prev.proposalFlag ?? null;
+      reason =
+        prev.reason ||
+        'Re-check returned no live market price; prior pending proposal preserved.';
+    } else if (evalInfo !== null && !hasPriceChange && hasExistingPending && prev) {
+      // Re-check returned a price matching current market — mark prior proposal visibly superseded
+      const prevEffective = resolveEffectiveProposalEvaluation(card, prev)?.effectivePrice ?? prev.proposedMarket;
+      const prevLabel = typeof prevEffective === 'number' ? `$${prevEffective.toFixed(2)}` : 'prior proposal';
+      proposedMarket = prev.proposedMarket ?? null;
+      rawNmMarket = prev.rawNmMarket ?? null;
+      proposalStatus = 'superseded';
+      proposalFlag = prev.proposalFlag ?? null;
+      reason = `Superseded: latest check returned $${evalInfo.adjustedPrice.toFixed(2)} (matches current market $${evalInfo.currentMarket.toFixed(2)}), replacing prior ${prevLabel} proposal.`;
+    } else if (prev?.proposalStatus === 'superseded' && !hasPriceChange && cardEligible) {
+      // Keep an already-superseded notice visible until dismissed or replaced by a new pending proposal
+      proposedMarket = prev.proposedMarket ?? null;
+      rawNmMarket = prev.rawNmMarket ?? null;
+      proposalStatus = 'superseded';
+      proposalFlag = prev.proposalFlag ?? null;
+      reason = prev.reason;
+    }
+
+    return {
+      cardId: card.id,
+      status: 'verified',
+      issueType: null,
+      reason,
+      source: res.source,
+      pairedUrl: res.pairedUrl,
+      imageUrl: res.imageUrl,
+      fallbackImageUrl: res.fallbackImageUrl,
+      matchedTitle: res.matchedTitle,
+      matchedSet: res.matchedSet,
+      matchedNumber: res.matchedNumber,
+      matchedFinish: res.matchedFinish,
+      proposedMarket,
+      rawNmMarket,
+      proposalStatus,
+      proposalFlag,
+      candidates: [],
+      waterfallLog: res.waterfallLog,
+      lastCheckedAt: checkedAtIso,
+      manualOverride: prev?.manualOverride ?? false,
+    };
+  }
+
+  // Non-verified result:
+  // Only a broken user-supplied paired link enters the Review queue (`needs_review`);
+  // `not_found`, `no_image`, and `ambiguous` stay in Catalog with an in-place `unverified` flag.
+  // In ALL non-verified cases, preserve any existing pending (or un-dismissed superseded) proposal!
+  const hasUserPairedUrl = Boolean(prev?.pairedUrl);
+  const isBrokenUserLink = res.status === 'broken_link' && hasUserPairedUrl;
+  const preservePending = hasExistingPending && prev;
+  const preserveSuperseded =
+    !preservePending &&
+    prev?.proposalStatus === 'superseded' &&
+    isCardEligibleForPriceProposal(card);
+
+  return {
+    cardId: card.id,
+    status: isBrokenUserLink ? 'needs_review' : 'unverified',
+    issueType: res.status,
+    reason:
+      res.reason ||
+      (isBrokenUserLink
+        ? 'Paired link failed verification — review or replace the link in Workbench.'
+        : 'No automatic external match found — card remains in Catalog with an Unverified flag.'),
+    source: res.source,
+    pairedUrl: res.pairedUrl ?? prev?.pairedUrl ?? null,
+    imageUrl: res.imageUrl ?? prev?.imageUrl ?? null,
+    fallbackImageUrl: res.fallbackImageUrl ?? prev?.fallbackImageUrl ?? null,
+    matchedTitle: res.matchedTitle ?? prev?.matchedTitle ?? null,
+    matchedSet: res.matchedSet ?? prev?.matchedSet ?? null,
+    matchedNumber: res.matchedNumber ?? prev?.matchedNumber ?? null,
+    matchedFinish: res.matchedFinish ?? prev?.matchedFinish ?? null,
+    proposedMarket: preservePending || preserveSuperseded ? prev!.proposedMarket ?? null : null,
+    rawNmMarket: preservePending || preserveSuperseded ? prev!.rawNmMarket ?? null : null,
+    proposalStatus: preservePending
+      ? 'pending'
+      : preserveSuperseded
+      ? 'superseded'
+      : null,
+    proposalFlag: preservePending || preserveSuperseded ? prev!.proposalFlag ?? null : null,
+    candidates: res.candidates || [],
+    waterfallLog: res.waterfallLog || [],
+    lastCheckedAt: checkedAtIso,
+    manualOverride: prev?.manualOverride ?? false,
+  };
+}
+
+/**
+ * Returns true if a workspace verification reset occurred after an operation
+ * started (either on this device or another device).
+ */
+export function wasVerificationResetDuringOperation(params: {
+  initialResetAt: string | null;
+  serverResetAt: string | null;
+  operationStartedAt: string;
+}): boolean {
+  const { initialResetAt, serverResetAt, operationStartedAt } = params;
+  if (!serverResetAt) return false;
+  if (serverResetAt !== initialResetAt) {
+    const serverMs = Date.parse(serverResetAt);
+    const startMs = Date.parse(operationStartedAt);
+    if (Number.isNaN(serverMs) || Number.isNaN(startMs)) {
+      return true;
+    }
+    return serverMs >= startMs;
+  }
+  return false;
 }
 
 export function loadCardVerifications(): CardVerificationMap {

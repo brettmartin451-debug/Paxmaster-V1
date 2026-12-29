@@ -32,11 +32,15 @@ import {
   type CustomCardPhotoMap,
   type ServerVerifyResult,
   formatRelativeCheckTime,
+  isCardEligibleForPriceProposal,
+  resolveEffectiveProposalEvaluation,
 } from '../utils/cardVerification';
 import WorkbenchCardReviewPanel, {
   type ApproveReviewedCardPayload,
 } from './WorkbenchCardReviewPanel';
-import WorkbenchPriceProposalsPanel from './WorkbenchPriceProposalsPanel';
+import WorkbenchPriceProposalsPanel, {
+  type ProposalApprovalFailureReport,
+} from './WorkbenchPriceProposalsPanel';
 import PricingRulesModal from './PricingRulesModal';
 import type { PricingRules } from '../utils/pricingRules';
 
@@ -69,7 +73,8 @@ interface WorkbenchViewProps {
   onToggleAutoDailyAudit: (enabled: boolean) => void;
   canResetVerificationState: boolean;
   resettingVerifications: boolean;
-  onResetVerificationState: () => Promise<void>;
+  resetBlockedReason?: string | null;
+  onResetVerificationState: () => Promise<string | null | void>;
   initialTab?: WorkbenchTab;
   onSelectCard: (cardId: string) => void;
   onPreviewCard: (card: CardRecord) => void;
@@ -80,9 +85,15 @@ interface WorkbenchViewProps {
   onSyncAllPriceLabels: (items: LabelPriceUpdateItem[]) => void;
   onApproveReviewedCard: (payload: ApproveReviewedCardPayload) => void;
   onSingleCardVerified: (card: CardRecord, result: ServerVerifyResult) => void;
-  onApprovePriceProposal: (cardId: string) => void;
+  onVerifyActivityChange?: (delta: 1 | -1) => void;
+  approvingCardIds?: ReadonlySet<string>;
+  bulkApprovingProposals?: boolean;
+  approvalFailureReport?: ProposalApprovalFailureReport | null;
+  onDismissApprovalFailureReport?: () => void;
+  onApprovePriceProposal: (cardId: string) => void | Promise<void>;
   onRejectPriceProposal: (cardId: string) => void;
-  onBulkApproveSafeProposals: (cardIds: string[]) => void;
+  onDismissSupersededProposal?: (cardId: string) => void;
+  onBulkApproveSafeProposals: (cardIds: string[]) => void | Promise<void>;
   onOpenLabels: () => void;
   pricingRules: PricingRules;
   canEditPricingRules?: boolean;
@@ -100,6 +111,7 @@ export default function WorkbenchView({
   onToggleAutoDailyAudit,
   canResetVerificationState,
   resettingVerifications,
+  resetBlockedReason,
   onResetVerificationState,
   initialTab,
   onSelectCard,
@@ -111,8 +123,14 @@ export default function WorkbenchView({
   onSyncAllPriceLabels,
   onApproveReviewedCard,
   onSingleCardVerified,
+  onVerifyActivityChange,
+  approvingCardIds,
+  bulkApprovingProposals = false,
+  approvalFailureReport,
+  onDismissApprovalFailureReport,
   onApprovePriceProposal,
   onRejectPriceProposal,
+  onDismissSupersededProposal,
   onBulkApproveSafeProposals,
   onOpenLabels,
   pricingRules,
@@ -121,6 +139,7 @@ export default function WorkbenchView({
 }: WorkbenchViewProps) {
   const [activeTab, setActiveTab] = useState<WorkbenchTab>(initialTab || 'all');
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [resetRefusalNotice, setResetRefusalNotice] = useState<string | null>(null);
   const [slowDays, setSlowDays] = useState<number>(30);
   const [onlineMinMarket, setOnlineMinMarket] = useState<number>(35);
   const [gradingMinMarket, setGradingMinMarket] = useState<number>(25);
@@ -140,19 +159,22 @@ export default function WorkbenchView({
     [cards, verifications]
   );
 
+  // Task 2b & Task 6: Count strictly eligible active cards with resolvable pending proposals
   const pendingProposalCount = useMemo(
     () =>
       cards.filter((c) => {
-        if (!isLocatedCard(c)) return false;
+        if (!isCardEligibleForPriceProposal(c)) return false;
         const rec = verifications[c.id];
-        return Boolean(rec && rec.proposalStatus === 'pending' && rec.proposedMarket !== null);
+        if (!rec || rec.proposalStatus !== 'pending') return false;
+        return resolveEffectiveProposalEvaluation(c, rec) !== null;
       }).length,
     [cards, verifications]
   );
 
+  // Task 6: Count strictly over verification records belonging to cards currently in the catalog
   const totalVerificationRecords = useMemo(
-    () => Object.keys(verifications).length,
-    [verifications]
+    () => cards.filter((c) => Boolean(verifications[c.id])).length,
+    [cards, verifications]
   );
 
   const analysis = useMemo(
@@ -276,12 +298,20 @@ export default function WorkbenchView({
               </span>
             </label>
 
-            {/* Owner / Co-Owner Verification-State Reset Control (Task 1) */}
+            {/* Owner / Co-Owner Verification-State Reset Control (Task 4: stays clickable during sweeps to surface clear refusal) */}
             {canResetVerificationState && (
               <button
                 type="button"
-                disabled={resettingVerifications || dailyAudit.running}
-                onClick={() => setConfirmResetOpen((v) => !v)}
+                disabled={resettingVerifications}
+                onClick={() => {
+                  if (resetBlockedReason) {
+                    setResetRefusalNotice(resetBlockedReason);
+                    setConfirmResetOpen(false);
+                    return;
+                  }
+                  setResetRefusalNotice(null);
+                  setConfirmResetOpen((v) => !v);
+                }}
                 className="min-h-[34px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] disabled:opacity-45 text-[var(--pm-ink)] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
               >
                 {resettingVerifications ? (
@@ -294,6 +324,29 @@ export default function WorkbenchView({
             )}
           </div>
         </div>
+
+        {/* Refusal Notice when attempting Reset during an active verification operation (Task 4) */}
+        {canResetVerificationState && resetRefusalNotice && (
+          <div
+            role="alert"
+            className="rounded-xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/90 dark:bg-amber-950/40 px-4 py-3 flex items-start justify-between gap-3 text-xs text-amber-950 dark:text-amber-200"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold">Cannot reset verification state right now</p>
+                <p className="mt-0.5">{resetRefusalNotice}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setResetRefusalNotice(null)}
+              className="px-2 py-1 rounded-lg border border-amber-300/70 hover:bg-amber-100/80 dark:hover:bg-amber-900/50 font-semibold shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {/* Inline Confirmation Panel for Reset Verification State */}
         {canResetVerificationState && confirmResetOpen && (
@@ -314,7 +367,12 @@ export default function WorkbenchView({
                 type="button"
                 disabled={resettingVerifications}
                 onClick={async () => {
-                  await onResetVerificationState();
+                  const refused = await onResetVerificationState();
+                  if (typeof refused === 'string' && refused) {
+                    setResetRefusalNotice(refused);
+                  } else {
+                    setResetRefusalNotice(null);
+                  }
                   setConfirmResetOpen(false);
                 }}
                 className="min-h-[36px] px-3.5 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-50 text-white font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
@@ -496,8 +554,13 @@ export default function WorkbenchView({
         <WorkbenchPriceProposalsPanel
           cards={cards}
           verifications={verifications}
+          approvingCardIds={approvingCardIds}
+          bulkApproving={bulkApprovingProposals}
+          approvalFailureReport={approvalFailureReport}
+          onDismissApprovalFailureReport={onDismissApprovalFailureReport}
           onApproveProposal={onApprovePriceProposal}
           onRejectProposal={onRejectPriceProposal}
+          onDismissSupersededProposal={onDismissSupersededProposal}
           onBulkApproveSafe={onBulkApproveSafeProposals}
           onSelectCard={onSelectCard}
           onPreviewCard={onPreviewCard}
@@ -513,6 +576,7 @@ export default function WorkbenchView({
           setMappings={setMappings}
           onApproveCard={onApproveReviewedCard}
           onSingleCardVerified={onSingleCardVerified}
+          onVerifyActivityChange={onVerifyActivityChange}
           onSelectCardDetail={onSelectCard}
         />
       )}
