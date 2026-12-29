@@ -423,6 +423,260 @@ export function buildReconciledSweepSummary(
   };
 }
 
+/**
+ * Formats ALL six reconciled outcome partition categories (including zeros) so every
+ * run summary can be compared line by line and sums identically to totalChecked (Report #8 Task 5).
+ */
+export function formatReconciledOutcomeBreakdown(summary: ReconciledSweepSummary): string {
+  return [
+    `${summary.verified.toLocaleString()} verified`,
+    `${summary.unverified.toLocaleString()} unverified`,
+    `${summary.needsReview.toLocaleString()} needs review`,
+    `${summary.skippedFresh.toLocaleString()} skipped fresh`,
+    `${summary.skippedManual.toLocaleString()} skipped manual`,
+    `${summary.timedOut.toLocaleString()} timed out${summary.timedOut > 0 ? ' (prior retained)' : ''}`,
+  ].join(' · ');
+}
+
+export function formatSweepOutcomeLabel(outcome: SweepCardOutcome): string {
+  switch (outcome) {
+    case 'verified':
+      return 'verified';
+    case 'unverified':
+      return 'unverified';
+    case 'needs_review':
+      return 'needs review';
+    case 'skipped_fresh':
+      return 'skipped fresh';
+    case 'skipped_manual':
+      return 'skipped manual';
+    case 'timed_out':
+      return 'timed out';
+  }
+}
+
+export interface SweepCardOutcomeDetail {
+  outcome: SweepCardOutcome;
+  proposalStatus?: PriceProposalStatus | null;
+  proposedMarket?: number | null;
+  reasonCategory?: string | null;
+}
+
+export interface SweepRunSnapshot {
+  completedAt: string;
+  totalChecked: number;
+  outcomes: Record<string, SweepCardOutcomeDetail>;
+}
+
+export interface SweepOutcomeChange {
+  cardId: string;
+  cardName: string;
+  previousOutcome: string;
+  newOutcome: string;
+  reasonCategory: string | null;
+}
+
+export interface SweepRunDiffResult {
+  hasPreviousRun: boolean;
+  previousCompletedAt: string | null;
+  changes: SweepOutcomeChange[];
+}
+
+const SWEEP_RUN_SNAPSHOT_PREFIX = 'paxmaster_last_sweep_outcomes_v1:';
+
+function makeSweepSnapshotKey(
+  viewerUid: string | null | undefined,
+  workspaceOwnerId: string | null | undefined
+): string {
+  const viewer = (viewerUid || '').trim() || 'offline_user';
+  const owner = (workspaceOwnerId || '').trim() || 'offline_user';
+  return `${SWEEP_RUN_SNAPSHOT_PREFIX}${viewer}::${owner}`;
+}
+
+export function loadPreviousSweepRunSnapshot(
+  viewerUid: string | null | undefined,
+  workspaceOwnerId: string | null | undefined
+): SweepRunSnapshot | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(makeSweepSnapshotKey(viewerUid, workspaceOwnerId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SweepRunSnapshot;
+    if (parsed && parsed.outcomes && typeof parsed.outcomes === 'object') {
+      return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+export function savePreviousSweepRunSnapshot(
+  viewerUid: string | null | undefined,
+  workspaceOwnerId: string | null | undefined,
+  snapshot: SweepRunSnapshot
+): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(
+      makeSweepSnapshotKey(viewerUid, workspaceOwnerId),
+      JSON.stringify(snapshot)
+    );
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function clearPreviousSweepRunSnapshots(
+  viewerUid?: string | null,
+  workspaceOwnerId?: string | null
+): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (viewerUid !== undefined || workspaceOwnerId !== undefined) {
+      localStorage.removeItem(makeSweepSnapshotKey(viewerUid, workspaceOwnerId));
+      return;
+    }
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(SWEEP_RUN_SNAPSHOT_PREFIX)) {
+        toRemove.push(k);
+      }
+    }
+    for (const k of toRemove) {
+      localStorage.removeItem(k);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Classifies a card's sweep result into a short, user-readable reason category
+ * for run-to-run change diagnostics (Report #8 Task 2).
+ */
+export function classifySweepOutcomeReason(
+  outcome: SweepCardOutcome,
+  res?: ServerVerifyResult | null,
+  nextRec?: CardVerificationRecord | null,
+  prevRec?: CardVerificationRecord | null
+): string | null {
+  if (outcome === 'timed_out') return 'timeout';
+  if (outcome === 'skipped_fresh') return 'freshness skipped';
+  if (outcome === 'skipped_manual') return 'manual photo preserved';
+
+  const logJoined = (res?.waterfallLog ?? nextRec?.waterfallLog ?? []).join(' ').toLowerCase();
+  const reasonText = (res?.reason ?? nextRec?.reason ?? '').toLowerCase();
+  const hasSourceError =
+    /http\s*5\d\d|http\s*429|fetch failed|network error|lookup failed|econn|etimedout|socket|rate limit/.test(
+      `${logJoined} ${reasonText}`
+    );
+
+  if (outcome === 'needs_review') {
+    if (res?.status === 'ambiguous' || nextRec?.issueType === 'ambiguous') return 'ambiguous match';
+    if (res?.status === 'broken_link' || nextRec?.issueType === 'broken_link') {
+      return hasSourceError ? 'source error' : 'broken link';
+    }
+    if (res?.status === 'no_image' || nextRec?.issueType === 'no_image') return 'no image';
+    return hasSourceError ? 'source error' : 'needs manual review';
+  }
+
+  if (outcome === 'unverified') {
+    if (hasSourceError) return 'source error';
+    if (res?.status === 'not_found' || nextRec?.issueType === 'not_found') return 'no match found';
+    if (res?.status === 'no_image' || nextRec?.issueType === 'no_image') return 'no image';
+    return 'no match found';
+  }
+
+  // outcome === 'verified'
+  if (nextRec?.proposalStatus === 'superseded' && prevRec?.proposalStatus === 'pending') {
+    return 'proposal superseded';
+  }
+  const prevProposed =
+    typeof prevRec?.proposedMarket === 'number' && Number.isFinite(prevRec.proposedMarket)
+      ? prevRec.proposedMarket
+      : null;
+  const nextProposed =
+    typeof nextRec?.proposedMarket === 'number' && Number.isFinite(nextRec.proposedMarket)
+      ? nextRec.proposedMarket
+      : null;
+  if (
+    nextProposed !== null &&
+    (prevProposed === null || Math.abs(nextProposed - prevProposed) >= 0.01)
+  ) {
+    return 'price moved';
+  }
+  return 'matched';
+}
+
+/**
+ * Compares the current completed Daily Check run against the previous completed run
+ * and returns every card whose outcome (or proposal queue state) changed (Report #8 Task 2).
+ */
+export function diffSweepRunOutcomes(
+  previousSnapshot: SweepRunSnapshot | null,
+  currentOutcomes: Record<string, SweepCardOutcomeDetail>,
+  cardNameById: Record<string, string>
+): SweepRunDiffResult {
+  if (!previousSnapshot) {
+    return {
+      hasPreviousRun: false,
+      previousCompletedAt: null,
+      changes: [],
+    };
+  }
+
+  const changes: SweepOutcomeChange[] = [];
+  const sortedIds = Object.keys(currentOutcomes).sort();
+
+  for (const cardId of sortedIds) {
+    const prev = previousSnapshot.outcomes[cardId];
+    if (!prev) continue;
+    const curr = currentOutcomes[cardId];
+    const cardName = cardNameById[cardId] || cardId;
+
+    if (prev.outcome !== curr.outcome) {
+      changes.push({
+        cardId,
+        cardName,
+        previousOutcome: formatSweepOutcomeLabel(prev.outcome),
+        newOutcome: formatSweepOutcomeLabel(curr.outcome),
+        reasonCategory: curr.reasonCategory ?? null,
+      });
+      continue;
+    }
+
+    // Also catch proposal queue flips when the base outcome remained the same (e.g. verified pending -> verified superseded)
+    const prevPending = prev.proposalStatus === 'pending';
+    const currPending = curr.proposalStatus === 'pending';
+    if (prevPending !== currPending) {
+      const prevLabel = `${formatSweepOutcomeLabel(prev.outcome)} (${prev.proposalStatus || 'no proposal'})`;
+      const nextLabel = `${formatSweepOutcomeLabel(curr.outcome)} (${curr.proposalStatus || 'no proposal'})`;
+      const reason =
+        curr.proposalStatus === 'superseded'
+          ? 'proposal superseded'
+          : currPending
+            ? 'price moved'
+            : curr.reasonCategory ?? null;
+      changes.push({
+        cardId,
+        cardName,
+        previousOutcome: prevLabel,
+        newOutcome: nextLabel,
+        reasonCategory: reason,
+      });
+    }
+  }
+
+  return {
+    hasPreviousRun: true,
+    previousCompletedAt: previousSnapshot.completedAt,
+    changes,
+  };
+}
+
+
 export const CONDITION_MULTIPLIERS = {
   NM: 1.0,
   LP: 0.8,

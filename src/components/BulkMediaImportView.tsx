@@ -295,7 +295,11 @@ export default function BulkMediaImportView({
         }
       } catch (err) {
         if (mountedRef.current) {
-          setScanError(err instanceof Error ? err.message : 'Failed to load grid photo.');
+          setScanError(
+            formatUserFriendlyError(err, {
+              action: 'Loading grid photo',
+            })
+          );
         }
       } finally {
         if (mountedRef.current) setPreparingGrid(false);
@@ -324,7 +328,11 @@ export default function BulkMediaImportView({
         setVideoFrames(result.frames);
       } catch (err) {
         if (mountedRef.current) {
-          setScanError(err instanceof Error ? err.message : 'Could not extract frames from video.');
+          setScanError(
+            formatUserFriendlyError(err, {
+              action: 'Extracting video frames',
+            })
+          );
           setVideoFrames([]);
         }
       } finally {
@@ -548,7 +556,11 @@ export default function BulkMediaImportView({
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
       if (mountedRef.current) {
-        setScanError(err instanceof Error ? err.message : 'Failed scanning video frames.');
+        setScanError(
+          formatUserFriendlyError(err, {
+            action: 'Scanning video frames',
+          })
+        );
       }
     } finally {
       if (mountedRef.current) {

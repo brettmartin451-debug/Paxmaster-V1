@@ -59,6 +59,7 @@ interface CatalogViewProps {
   dailyAuditRunning: boolean;
   serverCatalogConfirmed?: boolean;
   cloudSyncing?: boolean;
+  cachedCopySavedAt?: string | null;
   pricingRules: PricingRules;
   canViewCostBasis?: boolean;
   onSelectCard: (cardId: string) => void;
@@ -119,6 +120,7 @@ export default function CatalogView({
   dailyAuditRunning,
   serverCatalogConfirmed = true,
   cloudSyncing = false,
+  cachedCopySavedAt = null,
   pricingRules,
   canViewCostBasis = true,
   onSelectCard,
@@ -680,9 +682,33 @@ export default function CatalogView({
 
   const selectedHeldCount = selectedCards.filter((c) => c.status === 'on_hold').length;
   const selectedInStockCount = selectedCards.filter((c) => c.status === 'in_stock').length;
+  const awaitingInitialServerCatalog =
+    locatedCards.length === 0 && (!serverCatalogConfirmed || cloudSyncing);
+  const savedCopyTimeLabel = useMemo(() => {
+    if (!cachedCopySavedAt) return null;
+    const d = new Date(cachedCopySavedAt);
+    if (Number.isNaN(d.getTime())) return null;
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }, [cachedCopySavedAt]);
 
   return (
     <div className="space-y-4">
+      {/* Saved-copy hydration banner while live Firestore sync settles (Report #8 Task 1) */}
+      {locatedCards.length > 0 && !serverCatalogConfirmed && savedCopyTimeLabel && (
+        <div
+          role="status"
+          className="pm-card border border-[var(--pm-accent)]/35 bg-[var(--pm-accent-soft)]/50 rounded-xl px-3.5 py-2 flex items-center gap-2 text-xs font-medium text-[var(--pm-ink)] print:hidden"
+        >
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--pm-accent)] shrink-0" />
+          <span>
+            Syncing live catalog · showing saved copy from{' '}
+            <span className="font-mono font-semibold text-[var(--pm-accent)]">
+              {savedCopyTimeLabel}
+            </span>
+          </span>
+        </div>
+      )}
+
       {/* Compact Summary Strip */}
       <section
         aria-label="In-stock inventory totals"
@@ -696,32 +722,35 @@ export default function CatalogView({
           <div className="px-4 py-3.5 sm:px-5">
             <p className="text-xs font-medium text-[var(--pm-ink-muted)]">In Stock</p>
             <p className="mt-0.5 font-display text-xl sm:text-2xl font-bold text-[var(--pm-ink)] font-mono tabular-nums">
-              {totals.inStockCount.toLocaleString()}
+              {awaitingInitialServerCatalog ? '—' : totals.inStockCount.toLocaleString()}
             </p>
-            {(portfolioMargins.aboveMarketCount > 0 || portfolioMargins.belowMarketCount > 0) && (
-              <p className="mt-0.5 text-[11px] text-[var(--pm-ink-muted)] font-mono tabular-nums">
-                {portfolioMargins.aboveMarketCount} above · {portfolioMargins.belowMarketCount}{' '}
-                below mkt
-              </p>
-            )}
+            {!awaitingInitialServerCatalog &&
+              (portfolioMargins.aboveMarketCount > 0 || portfolioMargins.belowMarketCount > 0) && (
+                <p className="mt-0.5 text-[11px] text-[var(--pm-ink-muted)] font-mono tabular-nums">
+                  {portfolioMargins.aboveMarketCount} above · {portfolioMargins.belowMarketCount}{' '}
+                  below mkt
+                </p>
+              )}
           </div>
           <div className="px-4 py-3.5 sm:px-5">
             <p className="text-xs font-medium text-[var(--pm-ink-muted)]">Market Value</p>
             <p className="mt-0.5 font-display text-xl sm:text-2xl font-bold text-[var(--pm-ink)] font-mono tabular-nums">
-              {formatCurrency(totals.totalMarket)}
+              {awaitingInitialServerCatalog ? '—' : formatCurrency(totals.totalMarket)}
             </p>
-            {portfolioMargins.missingAskCount > 0 && showMarginData && (
-              <p className="mt-0.5 text-[11px] text-[#B45309] dark:text-[#FBBF24] font-mono tabular-nums">
-                {portfolioMargins.missingAskCount} missing ask
-              </p>
-            )}
+            {!awaitingInitialServerCatalog &&
+              portfolioMargins.missingAskCount > 0 &&
+              showMarginData && (
+                <p className="mt-0.5 text-[11px] text-[#B45309] dark:text-[#FBBF24] font-mono tabular-nums">
+                  {portfolioMargins.missingAskCount} missing ask
+                </p>
+              )}
           </div>
           <div className="px-4 py-3.5 sm:px-5">
             <p className="text-xs font-medium text-[var(--pm-ink-muted)]">Asking Value</p>
             <p className="mt-0.5 font-display text-xl sm:text-2xl font-bold text-[var(--pm-accent)] font-mono tabular-nums">
-              {formatCurrency(totals.totalAsking)}
+              {awaitingInitialServerCatalog ? '—' : formatCurrency(totals.totalAsking)}
             </p>
-            {overallAskVsMarketPct !== null && (
+            {!awaitingInitialServerCatalog && overallAskVsMarketPct !== null && (
               <p
                 className={`mt-0.5 text-[11px] font-mono font-semibold tabular-nums ${getMarketDeltaTextClass(
                   overallAskVsMarketPct > 2
@@ -742,9 +771,11 @@ export default function CatalogView({
                 Cost Basis &amp; Margin
               </p>
               <p className="mt-0.5 font-display text-xl sm:text-2xl font-bold text-[var(--pm-ink)] font-mono tabular-nums">
-                {formatCurrency(totals.totalKnownCostBasis)}
+                {awaitingInitialServerCatalog ? '—' : formatCurrency(totals.totalKnownCostBasis)}
               </p>
-              {portfolioMargins.projectedMarginPct !== null ? (
+              {awaitingInitialServerCatalog ? (
+                <p className="mt-0.5 text-[11px] text-[var(--pm-ink-subtle)]">Syncing...</p>
+              ) : portfolioMargins.projectedMarginPct !== null ? (
                 <p
                   className={`mt-0.5 text-[11px] font-mono font-semibold tabular-nums ${getMarginTextClass(
                     portfolioMargins.projectedProfit < 0

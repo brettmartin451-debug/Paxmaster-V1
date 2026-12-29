@@ -227,6 +227,29 @@ export function formatUserFriendlyError(
     return `Your browser's local storage is full. ${dataSafe} Clear unused browser data for this site and reload.`;
   }
 
+  // 8b. Local browser media / image / video decode & DOM exceptions (never render raw browser exceptions)
+  if (
+    combined.includes('failed to execute') ||
+    combined.includes('notsupportederror') ||
+    combined.includes('encodingerror') ||
+    combined.includes('invalidstateerror') ||
+    combined.includes('securityerror') ||
+    combined.includes('mediaerror') ||
+    combined.includes('could not be decoded') ||
+    combined.includes('no supported source') ||
+    combined.includes('canvasrenderingcontext2d') ||
+    combined.includes('htmlvideoelement') ||
+    combined.includes('htmlimageelement') ||
+    combined.includes('the source image could not be decoded') ||
+    combined.includes('could not load image') ||
+    combined.includes('could not read video') ||
+    combined.includes('failed to load') ||
+    combined.includes('cannot read properties') ||
+    combined.includes('typeerror')
+  ) {
+    return `${action} could not process that file in your browser. ${dataSafe} Try a standard JPG, PNG, WebP, or MP4/MOV file and try again.`;
+  }
+
   // 9. Clean plain-language pass-through if already readable and contains no raw JSON/braces
   const cleaned = env.message.trim();
   if (

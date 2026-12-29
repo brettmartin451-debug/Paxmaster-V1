@@ -12,6 +12,7 @@ export interface AppNotification {
   actionView?: ActiveView;
   actionLabel?: string;
   cardId?: string;
+  details?: string[];
 }
 
 const NOTIFICATIONS_STORAGE_KEY = 'cardpax_notifications_v1';

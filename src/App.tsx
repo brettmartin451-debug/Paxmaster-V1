@@ -57,6 +57,7 @@ import {
   clearAllCachedCatalogs,
   clearCachedCatalogsForOtherUsers,
   clearCachedWorkspaceCatalog,
+  getLocalCatalogCacheStatus,
   loadCachedWorkspaceCatalog,
   saveCachedWorkspaceCatalog,
 } from './utils/localCatalogCache';
@@ -163,10 +164,15 @@ import {
   type CustomCardPhotoMap,
   type ServerVerifyResult,
   type SweepCardOutcome,
+  type SweepCardOutcomeDetail,
   type VerificationOrigin,
   buildReconciledSweepSummary,
   buildVerificationRecordFromServerResult,
+  classifySweepOutcomeReason,
+  clearPreviousSweepRunSnapshots,
   computeCardVerificationInputFingerprint,
+  diffSweepRunOutcomes,
+  formatReconciledOutcomeBreakdown,
   isCardEligibleForPriceProposal,
   isDailyAuditDue,
   isVerificationFreshForCard,
@@ -175,12 +181,14 @@ import {
   loadCheckStalenessHours,
   loadCustomCardPhotos,
   loadLastDailyAuditAt,
+  loadPreviousSweepRunSnapshot,
   resolveEffectiveProposalEvaluation,
   saveAutoDailyAuditEnabled,
   saveCardVerifications,
   saveCheckStalenessHours,
   saveCustomCardPhotos,
   saveLastDailyAuditAt,
+  savePreviousSweepRunSnapshot,
   summarizeVerificationState,
   verificationSourceToSrcTag,
   verifyCardsBatchViaServer,
@@ -275,6 +283,7 @@ export default function App() {
   const [usageSummary, setUsageSummary] = useState<UsageSummary>(() => getTodayUsageSummary());
   const [cardsServerConfirmed, setCardsServerConfirmed] = useState<boolean>(false);
   const [cachedCopySavedAt, setCachedCopySavedAt] = useState<string | null>(null);
+  const [localCacheChecked, setLocalCacheChecked] = useState<boolean>(false);
   const cardsServerConfirmedRef = useRef<boolean>(false);
   const activeViewerUidRef = useRef<string | null>(null);
   const [workbenchTabRequest, setWorkbenchTabRequest] = useState<WorkbenchTab | undefined>(
@@ -593,7 +602,7 @@ export default function App() {
     if (toastTimerRef.current) {
       window.clearTimeout(toastTimerRef.current);
     }
-    const durationMs = message.length > 60 ? 6500 : 4000;
+    const durationMs = message.length > 160 ? 12000 : message.length > 60 ? 7000 : 4000;
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
     }, durationMs);
@@ -686,10 +695,13 @@ export default function App() {
     savePriceLabelNotices({});
     saveNotifications([]);
     saveLastDailyAuditAt(null);
+    clearPreviousSweepRunSnapshots();
   }, []);
 
-  // Initial load: start with a clean empty database unless this browser has explicit offline-only edits
+  // Offline / signed-out initial load: wait for authReady so signed-in sessions NEVER flash
+  // a blank 0-card catalog before their user+workspace IndexedDB saved copy hydrates (Report #8 Task 1).
   useEffect(() => {
+    if (!authReady || cloudUser) return;
     try {
       const savedOwner = localStorage.getItem(LOCAL_OWNER_UID_KEY);
       const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
@@ -698,8 +710,10 @@ export default function App() {
         const validated = validateCatalogJson(parsed);
         if (validated.valid) {
           localDataOwnerRef.current = 'offline_user';
+          catalogRef.current = validated.catalog;
           setCatalog(validated.catalog);
           setSourceFilename('Local Browser Session');
+          setLocalCacheChecked(true);
           setLoading(false);
           return;
         }
@@ -707,11 +721,14 @@ export default function App() {
     } catch {
       // Fall through to clean blank database
     }
+    const blank = createBlankCatalog();
     localDataOwnerRef.current = 'blank';
-    setCatalog(createBlankCatalog());
+    catalogRef.current = blank;
+    setCatalog(blank);
     setSourceFilename('New Database');
+    setLocalCacheChecked(true);
     setLoading(false);
-  }, []);
+  }, [authReady, cloudUser]);
 
   // Helper to run background cloud mutations safely without interrupting local-first responsiveness
   const runCloudWrite = useCallback(
@@ -774,6 +791,7 @@ export default function App() {
         cardsServerConfirmedRef.current = true;
         setCardsServerConfirmed(true);
         setCachedCopySavedAt(null);
+        setLocalCacheChecked(true);
         setCloudSyncProgress(null);
         setCloudSyncError(null);
         setWorkspaceOwnerLabel(null);
@@ -786,14 +804,15 @@ export default function App() {
           clearLocalSessionCache();
         }
       } else {
-        // Task 7: Wipe any cached catalogs belonging to a different user immediately on sign-in/switch
+        // Task 7: Wipe in-memory session if switching to a different signed-in account.
+        // Defer cross-user IndexedDB sweep until AFTER active user's cache read completes
+        // so write locks never delay first-paint hydration (Report #8 Task 1).
         if (prevUid && prevUid !== user.uid) {
           clearLocalSessionCache();
         }
-        void clearCachedCatalogsForOtherUsers(user.uid);
         cardsServerConfirmedRef.current = false;
         setCardsServerConfirmed(false);
-        setCachedCopySavedAt(null);
+        setLocalCacheChecked(false);
         wasSignedInRef.current = true;
         if (lastBetaNoticeUidRef.current !== user.uid) {
           lastBetaNoticeUidRef.current = user.uid;
@@ -861,10 +880,11 @@ export default function App() {
 
   // Cloud workspace bootstrap, first-time local migration, and real-time multi-device / shared listeners
   useEffect(() => {
-    if (!authReady || !cloudUser || loading) return;
+    if (!authReady || !cloudUser) return;
 
     let cancelled = false;
     let unsubscribeWorkspace: (() => void) | null = null;
+    let deferredOtherUsersCleanupTimer: number | null = null;
     const targetWorkspaceUid = sharedConnection?.workspaceOwnerId ?? cloudUser.uid;
     const connectingAsSelfOwner = !sharedConnection;
 
@@ -873,17 +893,27 @@ export default function App() {
       setCloudSyncing(true);
       cardsServerConfirmedRef.current = false;
       setCardsServerConfirmed(false);
-      setCachedCopySavedAt(null);
+      setLocalCacheChecked(false);
       setCloudSyncError(null);
       cloudReadyRef.current = false;
       resetKnownCloudDocs(targetWorkspaceUid);
 
+      const scheduleDeferredCacheCleanup = () => {
+        if (deferredOtherUsersCleanupTimer !== null) return;
+        deferredOtherUsersCleanupTimer = window.setTimeout(() => {
+          deferredOtherUsersCleanupTimer = null;
+          void clearCachedCatalogsForOtherUsers(viewerUid);
+        }, 1500);
+      };
+
       try {
         let cachedForWorkspace: CardPaxCatalog | null = null;
 
-        // Tasks 3 & 7: For the owner's own workspace, hydrate the user+workspace scoped local
-        // catalog cache immediately before Firestore resolves. For shared workspaces, membership
-        // MUST be verified as active FIRST before any cached copy is hydrated.
+        // Report #8 Task 1 + Report #7 Task 7:
+        // For the owner's own workspace, hydrate the user+workspace scoped IndexedDB copy FIRST
+        // (before any Firestore calls or background cache cleanup) and release the boot skeleton
+        // immediately so the saved catalog paints without ever flashing 0 cards / $0.00.
+        // For shared workspaces, membership MUST be verified as active FIRST before hydrating.
         if (connectingAsSelfOwner) {
           const cachedEntry = await loadCachedWorkspaceCatalog(viewerUid, targetWorkspaceUid);
           if (cancelled) return;
@@ -893,7 +923,18 @@ export default function App() {
             catalogRef.current = cachedEntry.catalog;
             setCatalog(cachedEntry.catalog);
             setCachedCopySavedAt(cachedEntry.savedAt);
+            setSourceFilename('Saved Local Copy (Syncing...)');
+          } else {
+            setCachedCopySavedAt(null);
+            if (!catalogRef.current) {
+              const blank = createBlankCatalog();
+              catalogRef.current = blank;
+              setCatalog(blank);
+            }
           }
+          setLocalCacheChecked(true);
+          setLoading(false);
+          scheduleDeferredCacheCleanup();
         }
 
         // Restore sticky invite-code connection from Firestore on fresh browsers/devices
@@ -950,7 +991,8 @@ export default function App() {
             return;
           }
 
-          // Membership confirmed active — now safely hydrate user+workspace scoped cached catalog!
+          // Membership confirmed active — now safely hydrate user+workspace scoped cached catalog
+          // and release the boot skeleton immediately!
           const sharedCachedEntry = await loadCachedWorkspaceCatalog(
             viewerUid,
             sharedConnection.workspaceOwnerId
@@ -962,7 +1004,17 @@ export default function App() {
             catalogRef.current = sharedCachedEntry.catalog;
             setCatalog(sharedCachedEntry.catalog);
             setCachedCopySavedAt(sharedCachedEntry.savedAt);
+          } else {
+            setCachedCopySavedAt(null);
+            if (!catalogRef.current) {
+              const blank = createBlankCatalog();
+              catalogRef.current = blank;
+              setCatalog(blank);
+            }
           }
+          setLocalCacheChecked(true);
+          setLoading(false);
+          scheduleDeferredCacheCleanup();
 
           const effectiveConn: SharedWorkspaceConnection =
             membership.role !== sharedConnection.role
@@ -1137,6 +1189,18 @@ export default function App() {
                 setCachedCopySavedAt(null);
                 setCloudSyncing(false);
                 setCloudSyncError(null);
+                setLocalCacheChecked(true);
+                setLoading(false);
+              } else if (remoteCards.length > 0) {
+                // Firestore persistentLocalCache delivered cards prior to server confirmation:
+                // ensure the timestamped saved-copy badge is visible until server confirms.
+                setCachedCopySavedAt((prev) => {
+                  if (prev) return prev;
+                  const status = getLocalCatalogCacheStatus();
+                  return status.lastHydratedSavedAt || status.lastSavedAt || new Date().toISOString();
+                });
+                setLocalCacheChecked(true);
+                setLoading(false);
               }
               setCatalog((prev) => {
                 const base: CardPaxCatalog = prev ?? {
@@ -1191,6 +1255,8 @@ export default function App() {
             // Task 7: Never mark cached data as server-confirmed when a live read fails.
             console.error('Cloud listener error:', err);
             setCloudSyncing(false);
+            setLocalCacheChecked(true);
+            setLoading(false);
             cardsServerConfirmedRef.current = false;
             setCardsServerConfirmed(false);
             setCloudSyncError(
@@ -1204,6 +1270,8 @@ export default function App() {
           // Task 7: Never mark cached data as server-confirmed when workspace connection fails.
           console.error('Cloud workspace init failed:', err);
           setCloudSyncing(false);
+          setLocalCacheChecked(true);
+          setLoading(false);
           cardsServerConfirmedRef.current = false;
           setCardsServerConfirmed(false);
           const friendly = formatUserFriendlyError(err, {
@@ -1219,11 +1287,14 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      if (deferredOtherUsersCleanupTimer !== null) {
+        window.clearTimeout(deferredOtherUsersCleanupTimer);
+      }
       if (unsubscribeWorkspace) {
         unsubscribeWorkspace();
       }
     };
-  }, [authReady, cloudUser, loading, sharedConnection, persistCatalog, showToast, updateOnboarding]);
+  }, [authReady, cloudUser, sharedConnection, persistCatalog, showToast, updateOnboarding]);
 
   const handleCloudSignIn = useCallback(async () => {
     try {
@@ -1455,6 +1526,7 @@ export default function App() {
       actionView?: ActiveView;
       actionLabel?: string;
       cardId?: string;
+      details?: string[];
     }) => {
       const nextItem = createNotification(input);
       setNotifications((prev) => {
@@ -2693,6 +2765,7 @@ export default function App() {
       verificationsRef.current = {};
       setCardVerifications({});
       saveCardVerifications({});
+      clearPreviousSweepRunSnapshots(activeViewerUidRef.current, cloudUidRef.current);
 
       const isConfirmed = !isCloudReset || serverConfirmed;
       const summaryMsg = isCloudReset
@@ -2785,8 +2858,10 @@ export default function App() {
       const currentMappings = setMappingsRef.current;
 
       // Partition candidates into: manual-photo skips, fresh staleness-window skips, and cards to verify.
-      // Task 2: Every candidate card receives exactly ONE mutually-exclusive outcome in `outcomesByCardId`.
+      // Report #7 Task 2 + Report #8 Task 2: Every candidate card receives exactly ONE mutually-exclusive
+      // outcome in `outcomesByCardId` and detailed diff metadata in `outcomeDetailsByCardId`.
       const outcomesByCardId: Record<string, SweepCardOutcome> = {};
+      const outcomeDetailsByCardId: Record<string, SweepCardOutcomeDetail> = {};
       const toVerify: CardRecord[] = [];
       let skippedManualCount = 0;
       let skippedFreshCount = 0;
@@ -2797,6 +2872,12 @@ export default function App() {
         if (existing?.manualOverride && hasCustomPhoto && !existing.pairedUrl) {
           skippedManualCount += 1;
           outcomesByCardId[card.id] = 'skipped_manual';
+          outcomeDetailsByCardId[card.id] = {
+            outcome: 'skipped_manual',
+            proposalStatus: existing.proposalStatus ?? null,
+            proposedMarket: existing.proposedMarket ?? null,
+            reasonCategory: 'manual photo preserved',
+          };
           continue;
         }
         if (
@@ -2808,6 +2889,12 @@ export default function App() {
         ) {
           skippedFreshCount += 1;
           outcomesByCardId[card.id] = 'skipped_fresh';
+          outcomeDetailsByCardId[card.id] = {
+            outcome: 'skipped_fresh',
+            proposalStatus: existing?.proposalStatus ?? null,
+            proposedMarket: existing?.proposedMarket ?? null,
+            reasonCategory: 'freshness skipped',
+          };
           continue;
         }
         toVerify.push(card);
@@ -2859,6 +2946,12 @@ export default function App() {
             verificationUpdates[card.id] = candidate;
           }
           outcomesByCardId[card.id] = 'skipped_manual';
+          outcomeDetailsByCardId[card.id] = {
+            outcome: 'skipped_manual',
+            proposalStatus: candidate.proposalStatus ?? null,
+            proposedMarket: candidate.proposedMarket ?? null,
+            reasonCategory: 'manual photo preserved',
+          };
           return true;
         }
 
@@ -2866,13 +2959,21 @@ export default function App() {
         if (nextRec !== existing) {
           verificationUpdates[card.id] = nextRec;
         }
+        let cardOutcome: SweepCardOutcome;
         if (nextRec.status === 'needs_review') {
-          outcomesByCardId[card.id] = 'needs_review';
+          cardOutcome = 'needs_review';
         } else if (nextRec.status === 'verified' || nextRec.status === 'manual_approved') {
-          outcomesByCardId[card.id] = 'verified';
+          cardOutcome = 'verified';
         } else {
-          outcomesByCardId[card.id] = 'unverified';
+          cardOutcome = 'unverified';
         }
+        outcomesByCardId[card.id] = cardOutcome;
+        outcomeDetailsByCardId[card.id] = {
+          outcome: cardOutcome,
+          proposalStatus: nextRec.proposalStatus ?? null,
+          proposedMarket: nextRec.proposedMarket ?? null,
+          reasonCategory: classifySweepOutcomeReason(cardOutcome, res, nextRec, existing),
+        };
         return true;
       };
 
@@ -2990,7 +3091,14 @@ export default function App() {
         }));
         const stillUnreachable = await runPass(retryCandidates, 10, 2, false);
         for (const card of stillUnreachable) {
+          const prior = currentVerifications[card.id];
           outcomesByCardId[card.id] = 'timed_out';
+          outcomeDetailsByCardId[card.id] = {
+            outcome: 'timed_out',
+            proposalStatus: prior?.proposalStatus ?? null,
+            proposedMarket: prior?.proposedMarket ?? null,
+            reasonCategory: 'timeout',
+          };
         }
       }
 
@@ -3097,8 +3205,9 @@ export default function App() {
         return;
       }
 
-      // Tasks 1 & 2: Reconciled per-run outcome partition (every checked card counted exactly once;
-      // categories sum identically to candidates.length) + canonical Workbench proposal queue counts.
+      // Report #7 Tasks 1–2 + Report #8 Tasks 2 & 5:
+      // - Always show all 6 reconciled outcome categories (including zeros) summing to totalChecked.
+      // - Compare against previous completed run to name every card whose outcome changed & why.
       const runSummary = buildReconciledSweepSummary(
         candidates.map((c) => c.id),
         outcomesByCardId
@@ -3106,28 +3215,25 @@ export default function App() {
       const settledCatalogCards = catalogRef.current?.cards ?? currentCatalog.cards;
       const settledSummary = summarizeVerificationState(settledCatalogCards, mergedNext);
 
-      const outcomeParts = [
-        `${runSummary.verified.toLocaleString()} verified`,
-        `${runSummary.unverified.toLocaleString()} unverified`,
-      ];
-      if (runSummary.needsReview > 0) {
-        outcomeParts.push(
-          `${runSummary.needsReview.toLocaleString()} link ${
-            runSummary.needsReview === 1 ? 'review' : 'reviews'
-          }`
-        );
+      const cardNameById: Record<string, string> = {};
+      for (const card of candidates) {
+        cardNameById[card.id] = card.name;
       }
-      if (runSummary.skippedFresh > 0) {
-        outcomeParts.push(`${runSummary.skippedFresh.toLocaleString()} fresh skipped`);
-      }
-      if (runSummary.skippedManual > 0) {
-        outcomeParts.push(`${runSummary.skippedManual.toLocaleString()} manual photo`);
-      }
-      outcomeParts.push(
-        `${runSummary.timedOut.toLocaleString()} timed out${
-          runSummary.timedOut > 0 ? ' (prior retained)' : ''
-        }`
+      const snapshotViewerUid = activeViewerUidRef.current;
+      const snapshotOwnerUid = cloudUidRef.current;
+      const previousRunSnapshot = loadPreviousSweepRunSnapshot(snapshotViewerUid, snapshotOwnerUid);
+      const runDiff = diffSweepRunOutcomes(
+        previousRunSnapshot,
+        outcomeDetailsByCardId,
+        cardNameById
       );
+      savePreviousSweepRunSnapshot(snapshotViewerUid, snapshotOwnerUid, {
+        completedAt: finishedAt,
+        totalChecked: runSummary.totalChecked,
+        outcomes: outcomeDetailsByCardId,
+      });
+
+      const outcomeBreakdown = formatReconciledOutcomeBreakdown(runSummary);
 
       const queueText = `${settledSummary.pendingProposalCount.toLocaleString()} pending ${
         settledSummary.pendingProposalCount === 1 ? 'proposal' : 'proposals'
@@ -3137,11 +3243,35 @@ export default function App() {
           : ''
       }`;
 
+      const diffSummaryText = !runDiff.hasPreviousRun
+        ? ''
+        : runDiff.changes.length === 0
+          ? ' Outcomes unchanged from previous run.'
+          : ` ${runDiff.changes.length.toLocaleString()} ${
+              runDiff.changes.length === 1 ? 'card' : 'cards'
+            } changed vs. previous run.`;
+
       const provisionalNote = runSummary.isProvisional
         ? ` Provisional queue: ${runSummary.timedOut.toLocaleString()} cards could not be reached after retry and results may change on the next check.`
         : '';
 
-      const summaryLine = `${runSummary.totalChecked.toLocaleString()} checked (${outcomeParts.join(' · ')}) · Queue: ${queueText}.${provisionalNote}`;
+      const summaryLine = `${runSummary.totalChecked.toLocaleString()} checked (${outcomeBreakdown})\nQueue: ${queueText}.${diffSummaryText}${provisionalNote}`;
+
+      const MAX_NOTIFICATION_CHANGE_LINES = 50;
+      const changeDetailLines: string[] | undefined =
+        runDiff.hasPreviousRun && runDiff.changes.length > 0
+          ? [
+              ...runDiff.changes.slice(0, MAX_NOTIFICATION_CHANGE_LINES).map((ch) => {
+                const reasonSuffix = ch.reasonCategory ? ` (${ch.reasonCategory})` : '';
+                return `${ch.cardId} (${ch.cardName}): ${ch.previousOutcome} → ${ch.newOutcome}${reasonSuffix}`;
+              }),
+              ...(runDiff.changes.length > MAX_NOTIFICATION_CHANGE_LINES
+                ? [
+                    `…and ${(runDiff.changes.length - MAX_NOTIFICATION_CHANGE_LINES).toLocaleString()} more changed cards.`,
+                  ]
+                : []),
+            ]
+          : undefined;
 
       pushNotification({
         type:
@@ -3155,7 +3285,8 @@ export default function App() {
             ? 'Link & Price Proposal Check Complete'
             : 'Scheduled Price Proposal Check Complete'
         }${runSummary.isProvisional ? ' (Provisional)' : ''}`,
-        message: `${summaryLine} All results saved; zero prices were changed automatically.`,
+        message: `${summaryLine}\nAll results saved; zero prices were changed automatically.`,
+        details: changeDetailLines,
         actionView:
           settledSummary.pendingProposalCount > 0 || settledSummary.reviewQueueCount > 0
             ? 'workbench'
@@ -3170,7 +3301,7 @@ export default function App() {
 
       if (isManual) {
         showToast(
-          `${runSummary.isProvisional ? 'Check complete (provisional, saved)' : 'Check complete (saved)'}: ${summaryLine}`,
+          `${runSummary.isProvisional ? 'Check complete (provisional, saved)' : 'Check complete (saved)'}:\n${summaryLine}`,
           runSummary.isProvisional ? 'error' : 'success'
         );
       }
@@ -3961,7 +4092,7 @@ export default function App() {
               </div>
             </div>
           )}
-        {loading ? (
+        {loading || !authReady || (Boolean(cloudUser) && !localCacheChecked) ? (
           <div className="pm-card border rounded-2xl p-8 space-y-4">
             <div className="h-6 w-48 bg-[var(--pm-surface-muted)] rounded-lg animate-pulse" />
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -4014,6 +4145,7 @@ export default function App() {
                 dailyAuditRunning={dailyAudit.running}
                 serverCatalogConfirmed={!cloudUser || cardsServerConfirmed}
                 cloudSyncing={cloudSyncing}
+                cachedCopySavedAt={cachedCopySavedAt}
                 pricingRules={pricingRules}
                 canViewCostBasis={permissions.canViewCostBasis}
                 onSelectCard={setSelectedCardId}
@@ -4442,23 +4574,23 @@ export default function App() {
         onClose={() => setImportReport(null)}
       />
 
-      {/* Non-intrusive Toast Notification */}
+      {/* Non-intrusive Toast Notification (Report #8 Task 3: top-anchored & scrollable on phones so multi-line summaries never clip at bottom) */}
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-20 md:bottom-6 right-4 left-4 sm:left-auto z-[70] sm:max-w-lg rounded-2xl px-4 py-3 shadow-xl border flex items-start justify-between gap-3 print:hidden ${
+          className={`fixed top-[max(0.75rem,env(safe-area-inset-top))] sm:top-auto sm:bottom-6 left-3 right-3 sm:left-auto sm:right-4 z-[70] sm:max-w-xl max-h-[75dvh] overflow-y-auto rounded-2xl px-4 py-3 shadow-xl border flex items-start justify-between gap-3 print:hidden ${
             toast.type === 'error'
               ? 'bg-[#991B1B] border-[#7F1D1D] text-white'
               : 'bg-[#14213D] border-[#24365C] text-white'
           }`}
         >
-          <div className="flex items-start gap-2.5 text-sm font-medium min-w-0 leading-snug">
+          <div className="flex items-start gap-2.5 text-xs sm:text-sm font-medium min-w-0 leading-relaxed">
             {toast.type === 'error' ? (
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
             ) : (
               <CheckCircle2 className="w-4 h-4 text-[#F97316] shrink-0 mt-0.5" />
             )}
-            <span className="whitespace-normal break-words">{toast.message}</span>
+            <span className="whitespace-pre-line break-words">{toast.message}</span>
           </div>
           <button
             type="button"

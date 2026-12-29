@@ -332,7 +332,21 @@ export default function NotificationsMenu({
                         {formatNotificationTime(n.timestamp)}
                       </span>
                     </div>
-                    <p className="mt-0.5 text-xs text-[var(--pm-ink-muted)] leading-snug">{n.message}</p>
+                    <p className="mt-0.5 text-xs text-[var(--pm-ink-muted)] leading-snug whitespace-pre-line break-words">
+                      {n.message}
+                    </p>
+                    {n.details && n.details.length > 0 && (
+                      <div className="mt-1.5 rounded-lg border border-[var(--pm-border-subtle)] bg-[var(--pm-surface-muted)]/75 p-2 max-h-44 overflow-y-auto space-y-1">
+                        {n.details.map((line, idx) => (
+                          <p
+                            key={idx}
+                            className="text-[11px] font-mono text-[var(--pm-ink-secondary)] leading-snug whitespace-normal break-words"
+                          >
+                            {line}
+                          </p>
+                        ))}
+                      </div>
+                    )}
                     {n.actionLabel && (
                       <p className="mt-1 text-[11px] font-semibold text-[var(--pm-accent)]">
                         {n.actionLabel} →
