@@ -26,6 +26,7 @@ import {
 } from './firebase';
 import {
   CloudBatchSyncError,
+  areVerificationsContentEqual,
   clearWorkspaceVerifications,
   ensureUserWorkspaceAndMigrate,
   leaveSharedWorkspace,
@@ -1135,16 +1136,29 @@ export default function App() {
   const updateVerifications = useCallback(
     (updater: (prev: CardVerificationMap) => CardVerificationMap) => {
       const prevSnapshot = verificationsRef.current;
-      const next = updater(prevSnapshot);
-      verificationsRef.current = next;
-      setCardVerifications(next);
-      saveCardVerifications(next);
+      const rawNext = updater(prevSnapshot);
       const changed: CardVerificationRecord[] = [];
-      for (const [cardId, rec] of Object.entries(next)) {
-        if (prevSnapshot[cardId] !== rec) {
+      const normalizedNext: CardVerificationMap = {};
+
+      for (const [cardId, rec] of Object.entries(rawNext)) {
+        const prevRec = prevSnapshot[cardId];
+        if (prevRec && areVerificationsContentEqual(prevRec, rec, { includeLastCheckedAt: true })) {
+          normalizedNext[cardId] = prevRec;
+        } else {
+          normalizedNext[cardId] = rec;
           changed.push(rec);
         }
       }
+
+      const prevKeyCount = Object.keys(prevSnapshot).length;
+      const nextKeyCount = Object.keys(normalizedNext).length;
+      if (changed.length === 0 && prevKeyCount === nextKeyCount) {
+        return;
+      }
+
+      verificationsRef.current = normalizedNext;
+      setCardVerifications(normalizedNext);
+      saveCardVerifications(normalizedNext);
       if (changed.length > 0) {
         runCloudWrite((uid) => syncUpsertVerifications(uid, changed));
       }
@@ -1722,7 +1736,7 @@ export default function App() {
           }
         }
 
-        return {
+        const candidate: CardVerificationRecord = {
           cardId: card.id,
           status: 'verified',
           issueType: null,
@@ -1744,6 +1758,10 @@ export default function App() {
           lastCheckedAt: nowIso,
           manualOverride: existing?.manualOverride,
         };
+        if (existing && areVerificationsContentEqual(existing, candidate, { includeLastCheckedAt: false })) {
+          return existing;
+        }
+        return candidate;
       }
 
       // Only a broken user-supplied paired link enters the Review queue;
@@ -1751,7 +1769,7 @@ export default function App() {
       const hasUserPairedUrl = Boolean(existing?.pairedUrl);
       const isBrokenUserLink = result.status === 'broken_link' && hasUserPairedUrl;
 
-      return {
+      const candidate: CardVerificationRecord = {
         cardId: card.id,
         status: isBrokenUserLink ? 'needs_review' : 'unverified',
         issueType: result.status,
@@ -1777,6 +1795,10 @@ export default function App() {
         lastCheckedAt: nowIso,
         manualOverride: existing?.manualOverride ?? false,
       };
+      if (existing && areVerificationsContentEqual(existing, candidate, { includeLastCheckedAt: false })) {
+        return existing;
+      }
+      return candidate;
     },
     []
   );
@@ -1790,14 +1812,17 @@ export default function App() {
 
       // Keep custom-photo manual overrides untouched if online lookup doesn't exist (e.g. foreign/custom cards)
       if (existing?.manualOverride && hasCustomPhoto && result.status !== 'verified') {
-        updateVerifications((prev) => ({
-          ...prev,
-          [card.id]: {
-            ...existing,
-            lastCheckedAt: new Date().toISOString(),
-            waterfallLog: result.waterfallLog,
-          },
-        }));
+        const candidate: CardVerificationRecord = {
+          ...existing,
+          lastCheckedAt: new Date().toISOString(),
+          waterfallLog: result.waterfallLog,
+        };
+        if (!areVerificationsContentEqual(existing, candidate, { includeLastCheckedAt: false })) {
+          updateVerifications((prev) => ({
+            ...prev,
+            [card.id]: candidate,
+          }));
+        }
         return;
       }
 
@@ -2260,15 +2285,20 @@ export default function App() {
               });
 
               if (existing?.manualOverride && hasCustomPhoto && res.status !== 'verified') {
-                verificationUpdates[card.id] = {
+                const candidate: CardVerificationRecord = {
                   ...existing,
                   lastCheckedAt: new Date().toISOString(),
                   waterfallLog: res.waterfallLog,
                 };
+                if (!areVerificationsContentEqual(existing, candidate, { includeLastCheckedAt: false })) {
+                  verificationUpdates[card.id] = candidate;
+                }
                 skippedManualCount += 1;
               } else {
                 const nextRec = toVerificationRecord(card, res, existing);
-                verificationUpdates[card.id] = nextRec;
+                if (nextRec !== existing) {
+                  verificationUpdates[card.id] = nextRec;
+                }
 
                 if (nextRec.status === 'verified') {
                   verifiedCount += 1;

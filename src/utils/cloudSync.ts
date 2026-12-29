@@ -224,9 +224,12 @@ interface KnownDocState {
   profileExists: boolean;
   sharedMetaExists: boolean;
   cards: Set<string>;
+  cardsLiveSynced: boolean;
   cardSnapshots: Map<string, Record<string, unknown>>;
   bulkBoxes: Set<string>;
+  bulkBoxesLiveSynced: boolean;
   verifications: Set<string>;
+  verificationSnapshots: Map<string, string>;
   setMappings: Set<string>;
   customPhotos: Set<string>;
 }
@@ -236,9 +239,12 @@ const knownDocs: KnownDocState = {
   profileExists: false,
   sharedMetaExists: false,
   cards: new Set<string>(),
+  cardsLiveSynced: false,
   cardSnapshots: new Map<string, Record<string, unknown>>(),
   bulkBoxes: new Set<string>(),
+  bulkBoxesLiveSynced: false,
   verifications: new Set<string>(),
+  verificationSnapshots: new Map<string, string>(),
   setMappings: new Set<string>(),
   customPhotos: new Set<string>(),
 };
@@ -248,9 +254,12 @@ export function resetKnownCloudDocs(uid: string | null = null): void {
   knownDocs.profileExists = false;
   knownDocs.sharedMetaExists = false;
   knownDocs.cards.clear();
+  knownDocs.cardsLiveSynced = false;
   knownDocs.cardSnapshots.clear();
   knownDocs.bulkBoxes.clear();
+  knownDocs.bulkBoxesLiveSynced = false;
   knownDocs.verifications.clear();
+  knownDocs.verificationSnapshots.clear();
   knownDocs.setMappings.clear();
   knownDocs.customPhotos.clear();
 }
@@ -627,6 +636,77 @@ function buildVerificationFields(rec: CardVerificationRecord): Record<string, un
     waterfallLog: sanitizeWaterfallLog(rec.waterfallLog),
     lastCheckedAt: reqStr(rec.lastCheckedAt, 40, new Date().toISOString()),
     manualOverride: typeof rec.manualOverride === 'boolean' ? rec.manualOverride : false,
+  };
+}
+
+/**
+ * Deterministic canonical fingerprint of all persisted fields on a CardVerificationRecord.
+ * Normalizes through the exact same sanitization/truncation as `buildVerificationFields` so
+ * content comparisons match what Firestore stores.
+ */
+export function getVerificationContentFingerprint(
+  rec: CardVerificationRecord,
+  options?: { includeLastCheckedAt?: boolean }
+): string {
+  const includeLastCheckedAt = options?.includeLastCheckedAt !== false;
+  const fields = buildVerificationFields({
+    ...rec,
+    lastCheckedAt:
+      typeof rec.lastCheckedAt === 'string' && rec.lastCheckedAt.trim().length > 0
+        ? rec.lastCheckedAt
+        : '__empty__',
+  });
+  if (!includeLastCheckedAt) {
+    delete fields.lastCheckedAt;
+  }
+  return JSON.stringify(fields);
+}
+
+export function areVerificationsContentEqual(
+  a: CardVerificationRecord | undefined,
+  b: CardVerificationRecord | undefined,
+  options?: { includeLastCheckedAt?: boolean }
+): boolean {
+  if (!a || !b) return false;
+  if (a.cardId !== b.cardId) return false;
+  return (
+    getVerificationContentFingerprint(a, options) ===
+    getVerificationContentFingerprint(b, options)
+  );
+}
+
+export function filterChangedVerifications(
+  records: CardVerificationRecord[],
+  knownIds: ReadonlySet<string>,
+  knownSnapshots: ReadonlyMap<string, string>
+): Array<{ rec: CardVerificationRecord; fingerprint: string }> {
+  const changed: Array<{ rec: CardVerificationRecord; fingerprint: string }> = [];
+  for (const rec of records) {
+    if (!isValidFirestoreDocId(rec.cardId, 64)) continue;
+    const fingerprint = getVerificationContentFingerprint(rec, { includeLastCheckedAt: true });
+    if (knownIds.has(rec.cardId) && knownSnapshots.get(rec.cardId) === fingerprint) {
+      continue;
+    }
+    changed.push({ rec, fingerprint });
+  }
+  return changed;
+}
+
+export async function resolveExistingCollectionIds(options: {
+  uidMatch: boolean;
+  liveSynced: boolean;
+  liveIds: ReadonlySet<string>;
+  fetchFallback: () => Promise<Set<string>>;
+}): Promise<{ ids: Set<string>; source: 'live_subscription' | 'fallback_query' }> {
+  if (options.uidMatch && options.liveSynced) {
+    return {
+      ids: new Set(options.liveIds),
+      source: 'live_subscription',
+    };
+  }
+  return {
+    ids: await options.fetchFallback(),
+    source: 'fallback_query',
   };
 }
 
@@ -1651,6 +1731,10 @@ export async function ensureUserWorkspaceAndMigrate(
       },
     });
     knownDocs.verifications.add(cardId);
+    knownDocs.verificationSnapshots.set(
+      cardId,
+      getVerificationContentFingerprint(rec, { includeLastCheckedAt: true })
+    );
   }
 
   for (const mapping of Object.values(localSeed.setMappings)) {
@@ -1792,15 +1876,28 @@ export function subscribeToCloudWorkspace(
     );
   }
 
+  const LIVE_CARDS_LIMIT = 10000;
   const cardsPath = `users/${workspaceOwnerId}/cards`;
+  let deliveredCardsInitial = false;
   unsubs.push(
     onSnapshot(
       query(
         collection(db, 'users', workspaceOwnerId, 'cards'),
         where('ownerId', '==', workspaceOwnerId),
-        limit(10000)
+        limit(LIVE_CARDS_LIMIT)
       ),
+      { includeMetadataChanges: true },
       (snap) => {
+        const isServerSyncedComplete = !snap.metadata.fromCache && snap.size < LIVE_CARDS_LIMIT;
+        if (deliveredCardsInitial && snap.docChanges().length === 0) {
+          if (isServerSyncedComplete) {
+            knownDocs.cardsLiveSynced = true;
+          } else if (snap.size >= LIVE_CARDS_LIMIT) {
+            knownDocs.cardsLiveSynced = false;
+          }
+          return;
+        }
+        deliveredCardsInitial = true;
         const nextIds = new Set<string>();
         const nextSnapshots = new Map<string, Record<string, unknown>>();
         const cards: CardRecord[] = [];
@@ -1812,6 +1909,11 @@ export function subscribeToCloudWorkspace(
         });
         knownDocs.cards = nextIds;
         knownDocs.cardSnapshots = nextSnapshots;
+        if (isServerSyncedComplete) {
+          knownDocs.cardsLiveSynced = true;
+        } else if (snap.size >= LIVE_CARDS_LIMIT) {
+          knownDocs.cardsLiveSynced = false;
+        }
         cards.sort(
           (a, b) => (b.date_added || '').localeCompare(a.date_added || '') || b.id.localeCompare(a.id)
         );
@@ -1827,15 +1929,28 @@ export function subscribeToCloudWorkspace(
     )
   );
 
+  const LIVE_BOXES_LIMIT = 1000;
   const boxesPath = `users/${workspaceOwnerId}/bulkBoxes`;
+  let deliveredBoxesInitial = false;
   unsubs.push(
     onSnapshot(
       query(
         collection(db, 'users', workspaceOwnerId, 'bulkBoxes'),
         where('ownerId', '==', workspaceOwnerId),
-        limit(1000)
+        limit(LIVE_BOXES_LIMIT)
       ),
+      { includeMetadataChanges: true },
       (snap) => {
+        const isServerSyncedComplete = !snap.metadata.fromCache && snap.size < LIVE_BOXES_LIMIT;
+        if (deliveredBoxesInitial && snap.docChanges().length === 0) {
+          if (isServerSyncedComplete) {
+            knownDocs.bulkBoxesLiveSynced = true;
+          } else if (snap.size >= LIVE_BOXES_LIMIT) {
+            knownDocs.bulkBoxesLiveSynced = false;
+          }
+          return;
+        }
+        deliveredBoxesInitial = true;
         const nextIds = new Set<string>();
         const boxes: BulkBoxRecord[] = [];
         snap.forEach((docSnap) => {
@@ -1843,6 +1958,11 @@ export function subscribeToCloudWorkspace(
           boxes.push(docToBulkBoxRecord(docSnap.data()));
         });
         knownDocs.bulkBoxes = nextIds;
+        if (isServerSyncedComplete) {
+          knownDocs.bulkBoxesLiveSynced = true;
+        } else if (snap.size >= LIVE_BOXES_LIMIT) {
+          knownDocs.bulkBoxesLiveSynced = false;
+        }
         boxes.sort((a, b) => a.id.localeCompare(b.id));
         callbacks.onBulkBoxes(boxes);
       },
@@ -1866,15 +1986,21 @@ export function subscribeToCloudWorkspace(
       ),
       (snap) => {
         const nextIds = new Set<string>();
+        const nextSnapshots = new Map<string, string>();
         const map: CardVerificationMap = {};
         snap.forEach((docSnap) => {
           nextIds.add(docSnap.id);
           const rec = docToVerificationRecord(docSnap.data());
           if (rec.cardId) {
             map[rec.cardId] = rec;
+            nextSnapshots.set(
+              docSnap.id,
+              getVerificationContentFingerprint(rec, { includeLastCheckedAt: true })
+            );
           }
         });
         knownDocs.verifications = nextIds;
+        knownDocs.verificationSnapshots = nextSnapshots;
         callbacks.onVerifications(map);
       },
       (error) => {
@@ -1952,6 +2078,10 @@ export function subscribeToCloudWorkspace(
   return () => {
     for (const unsub of unsubs) {
       unsub();
+    }
+    if (knownDocs.uid === workspaceOwnerId) {
+      knownDocs.cardsLiveSynced = false;
+      knownDocs.bulkBoxesLiveSynced = false;
     }
   };
 }
@@ -2127,13 +2257,21 @@ export async function syncUpsertVerifications(
 ): Promise<void> {
   ensureKnownUid(workspaceOwnerId);
   if (records.length === 0) return;
+  const changedRecords = filterChangedVerifications(
+    records,
+    knownDocs.verifications,
+    knownDocs.verificationSnapshots
+  );
+  if (changedRecords.length === 0) return;
+
   const items: BatchWriteItem[] = [];
+  const writtenFingerprints = new Map<string, string>();
   const newlyCreated: string[] = [];
 
-  for (const rec of records) {
-    if (!isValidFirestoreDocId(rec.cardId, 64)) continue;
+  for (const { rec, fingerprint } of changedRecords) {
     const ref = doc(db, 'users', workspaceOwnerId, 'verifications', rec.cardId);
     const fields = buildVerificationFields(rec);
+    writtenFingerprints.set(rec.cardId, fingerprint);
     if (knownDocs.verifications.has(rec.cardId)) {
       items.push({
         kind: 'update',
@@ -2163,6 +2301,9 @@ export async function syncUpsertVerifications(
   await commitInChunks(items, `users/${workspaceOwnerId}/verifications`);
   for (const id of newlyCreated) {
     knownDocs.verifications.add(id);
+  }
+  for (const [id, fingerprint] of writtenFingerprints.entries()) {
+    knownDocs.verificationSnapshots.set(id, fingerprint);
   }
 }
 
@@ -2451,11 +2592,22 @@ export async function replaceCloudCatalog(
   const writeConcurrency = 10;
   const deleteConcurrency = 12;
 
-  // Phase 1: Discover ALL existing remote document IDs (paginated)
+  // Phase 1: Reuse server-confirmed live-subscribed document IDs when available;
+  // fall back to paginated getDocs only when no live subscription state exists.
   options?.onProgress?.({ phase: 'fetch_existing', done: 0, total: 2 });
-  const remoteCardIds = await fetchAllOwnerDocIds(workspaceOwnerId, 'cards');
+  const { ids: remoteCardIds } = await resolveExistingCollectionIds({
+    uidMatch: knownDocs.uid === workspaceOwnerId,
+    liveSynced: knownDocs.cardsLiveSynced,
+    liveIds: knownDocs.cards,
+    fetchFallback: () => fetchAllOwnerDocIds(workspaceOwnerId, 'cards'),
+  });
   options?.onProgress?.({ phase: 'fetch_existing', done: 1, total: 2 });
-  const remoteBoxIds = await fetchAllOwnerDocIds(workspaceOwnerId, 'bulkBoxes');
+  const { ids: remoteBoxIds } = await resolveExistingCollectionIds({
+    uidMatch: knownDocs.uid === workspaceOwnerId,
+    liveSynced: knownDocs.bulkBoxesLiveSynced,
+    liveIds: knownDocs.bulkBoxes,
+    fetchFallback: () => fetchAllOwnerDocIds(workspaceOwnerId, 'bulkBoxes'),
+  });
   options?.onProgress?.({ phase: 'fetch_existing', done: 2, total: 2 });
 
   // Deduplicate incoming cards (last-write-wins) so duplicate IDs in a file never collide set vs update
@@ -2870,6 +3022,7 @@ export async function wipeOwnerCloudWorkspace(
   knownDocs.cardSnapshots.clear();
   knownDocs.bulkBoxes.clear();
   knownDocs.verifications.clear();
+  knownDocs.verificationSnapshots.clear();
   knownDocs.setMappings.clear();
   knownDocs.customPhotos.clear();
 
@@ -2909,6 +3062,7 @@ export async function clearWorkspaceVerifications(
     'verifications'
   );
   knownDocs.verifications.clear();
+  knownDocs.verificationSnapshots.clear();
 
   let verifiedServerCount = 0;
   try {
