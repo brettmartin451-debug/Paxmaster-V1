@@ -46,7 +46,8 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Could not decode image file.'));
+    img.onerror = () =>
+      reject(new Error('Could not decode image file. Accepted formats: JPG, PNG, or WebP.'));
     img.src = src;
   });
 }

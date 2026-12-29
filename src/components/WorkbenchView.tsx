@@ -885,10 +885,12 @@ export default function WorkbenchView({
               <TrendingUp className="w-5 h-5 text-emerald-700 dark:text-emerald-400" />
               <div>
                 <h2 className="font-display text-base font-bold text-[var(--pm-ink)]">
-                  Market Price Changes ({analysis.priceChanges.length})
+                  Market Price Changes ({analysis.priceChanges.length}{' '}
+                  {analysis.priceChanges.length === 1 ? 'card' : 'cards'})
                 </h2>
                 <p className="text-xs text-[var(--pm-ink-muted)]">
-                  Recent market shifts tracked across your append-only price history ledger.
+                  Active cards with recorded market shifts (one row per card showing its latest
+                  move across your append-only price history ledger).
                 </p>
               </div>
             </div>

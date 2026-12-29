@@ -11,6 +11,7 @@ import {
 interface BulkBoxesViewProps {
   boxes: BulkBoxRecord[];
   canViewCostBasis?: boolean;
+  syncingCatalog?: boolean;
   onAddBox: (box: BulkBoxRecord) => void;
   onUpdateBox: (updated: BulkBoxRecord, toastMessage?: string) => void;
 }
@@ -26,6 +27,7 @@ const RATE_PRESETS = [
 export default function BulkBoxesView({
   boxes,
   canViewCostBasis = true,
+  syncingCatalog = false,
   onAddBox,
   onUpdateBox,
 }: BulkBoxesViewProps) {
@@ -378,14 +380,25 @@ export default function BulkBoxesView({
 
       {/* Bulk Boxes List */}
       {boxes.length === 0 ? (
-        <div className="pm-card border rounded-2xl p-10 text-center">
-          <p className="font-display text-lg font-bold text-[var(--pm-ink)]">
-            No bulk boxes recorded
-          </p>
-          <p className="mt-1 text-sm text-[var(--pm-ink-muted)]">
-            Add a bulk box to track count-based lots separately from single cards.
-          </p>
-        </div>
+        syncingCatalog ? (
+          <div className="pm-card border rounded-2xl p-10 text-center">
+            <p className="font-display text-lg font-bold text-[var(--pm-ink)]">
+              Syncing bulk boxes from cloud...
+            </p>
+            <p className="mt-1 text-sm text-[var(--pm-ink-muted)]">
+              Waiting for the active workspace to finish loading before showing empty state.
+            </p>
+          </div>
+        ) : (
+          <div className="pm-card border rounded-2xl p-10 text-center">
+            <p className="font-display text-lg font-bold text-[var(--pm-ink)]">
+              No bulk boxes recorded
+            </p>
+            <p className="mt-1 text-sm text-[var(--pm-ink-muted)]">
+              Add a bulk box to track count-based lots separately from single cards.
+            </p>
+          </div>
+        )
       ) : (
         <div className="space-y-4">
           {boxes.map((box) => {

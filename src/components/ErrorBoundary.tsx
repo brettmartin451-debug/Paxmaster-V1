@@ -1,6 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import BrandLogo from './BrandLogo';
+import { formatUserFriendlyError } from '../utils/userErrors';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -9,44 +10,23 @@ interface ErrorBoundaryProps {
 interface ErrorBoundaryState {
   hasError: boolean;
   errorMessage: string;
-  isQuotaError: boolean;
 }
 
 export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   state: ErrorBoundaryState = {
     hasError: false,
     errorMessage: '',
-    isQuotaError: false,
   };
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    const raw = error?.message || 'An unexpected error occurred.';
-    let friendly = raw;
-    let isQuotaError = false;
-
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.error === 'string') {
-        friendly = parsed.error;
-      }
-    } catch {
-      // Plain error message
-    }
-
-    const lower = friendly.toLowerCase();
-    if (lower.includes('resource-exhausted') || lower.includes('quota')) {
-      isQuotaError = true;
-      friendly =
-        'Cloud database daily quota has been reached. You can continue working locally or upgrade your Firebase plan.';
-    } else if (lower.includes('permission-denied') || lower.includes('insufficient permissions')) {
-      friendly =
-        'Cloud sync permission was denied for this action. Try signing out and signing back in with your Google account.';
-    }
+    const friendly = formatUserFriendlyError(error, {
+      action: 'Running PaxMaster',
+      dataSafeHint: 'Your saved catalog data is safe.',
+    });
 
     return {
       hasError: true,
       errorMessage: friendly,
-      isQuotaError,
     };
   }
 
@@ -72,20 +52,6 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
           <p className="mt-2 text-sm text-[var(--pm-ink-muted,#51607A)] leading-relaxed">
             {this.state.errorMessage}
           </p>
-          {this.state.isQuotaError && (
-            <p className="mt-3 text-xs text-[var(--pm-ink-muted,#51607A)]">
-              Manage Firebase usage limits in the{' '}
-              <a
-                href="https://console.firebase.google.com/"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="underline font-semibold text-[var(--pm-accent,#E04F26)]"
-              >
-                Firebase Console
-              </a>
-              .
-            </p>
-          )}
           <button
             type="button"
             onClick={() => window.location.reload()}

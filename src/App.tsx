@@ -1,19 +1,21 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
+  AlertCircle,
+  AlertTriangle,
   BarChart3,
   Box,
   CheckCircle2,
   Download,
   HelpCircle,
   LayoutGrid,
+  LogIn,
   Palette,
   PlusCircle,
   Printer,
   QrCode,
   Shield,
   Upload,
-  AlertCircle,
   Wrench,
   X,
 } from 'lucide-react';
@@ -154,7 +156,9 @@ import {
 import {
   type LabelPriceUpdateItem,
   type PriceLabelNoticeMap,
+  appendPriceHistoryEntry,
   computeWorkbenchAnalysis,
+  hasDistinctPriceHistoryMove,
   loadPriceLabelNotices,
   savePriceLabelNotices,
 } from './utils/workbenchAnalytics';
@@ -218,6 +222,24 @@ const HelpCenterModal = lazy(() => import('./components/HelpCenterModal'));
 const ReleasePublisherModal = lazy(() => import('./components/ReleasePublisherModal'));
 
 const LOCAL_OWNER_UID_KEY = 'cardpax_local_owner_uid_v1';
+const BETA_NOTICE_DISMISSED_KEY = 'paxmaster_beta_notice_dismissed_version_v1';
+const APP_BETA_NOTICE_VERSION = '2026-12-29-beta';
+
+function hasDismissedBetaNotice(versionKey: string): boolean {
+  try {
+    return localStorage.getItem(BETA_NOTICE_DISMISSED_KEY) === versionKey;
+  } catch {
+    return false;
+  }
+}
+
+function markBetaNoticeDismissed(versionKey: string): void {
+  try {
+    localStorage.setItem(BETA_NOTICE_DISMISSED_KEY, versionKey);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function createBlankCatalog(): CardPaxCatalog {
   return {
@@ -231,6 +253,7 @@ function createBlankCatalog(): CardPaxCatalog {
 interface ToastState {
   type: 'success' | 'error';
   message: string;
+  persistent?: boolean;
 }
 
 export default function App() {
@@ -325,6 +348,7 @@ export default function App() {
   const [cloudUser, setCloudUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [cloudWorkspaceReady, setCloudWorkspaceReady] = useState(false);
   const [cloudSyncProgress, setCloudSyncProgress] = useState<CloudSyncProgress | null>(null);
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const [workspaceOwnerLabel, setWorkspaceOwnerLabel] = useState<string | null>(null);
@@ -341,13 +365,24 @@ export default function App() {
   const applyingRemoteThemeRef = useRef(false);
   const themeSyncTimerRef = useRef<number | null>(null);
 
-  const activeRole: UserAccessRole = sharedConnection
-    ? sharedConnection.role
-    : onboardingState.selectedRole;
+  const activeRole: UserAccessRole = cloudUser
+    ? sharedConnection
+      ? sharedConnection.role
+      : onboardingState.selectedRole
+    : 'owner';
   const permissions = useMemo(() => getPermissionsForRole(activeRole), [activeRole]);
-  const workspaceName = sharedConnection
-    ? sharedConnection.workspaceName
-    : onboardingState.workspaceName;
+  const workspaceName = cloudUser
+    ? sharedConnection
+      ? sharedConnection.workspaceName
+      : onboardingState.workspaceName
+    : 'Local Browser Catalog';
+  const cloudSyncStatus: 'synced' | 'connecting' | 'error' | 'local' = !cloudUser
+    ? 'local'
+    : cloudSyncError
+      ? 'error'
+      : cloudWorkspaceReady
+        ? 'synced'
+        : 'connecting';
   const isSelfOwner = Boolean(cloudUser && !sharedConnection);
   const activeWorkspaceOwnerId = cloudUser
     ? sharedConnection?.workspaceOwnerId ?? cloudUser.uid
@@ -597,16 +632,30 @@ export default function App() {
     };
   }, []);
 
-  const showToast = useCallback((message: string, type: 'success' | 'error' = 'success') => {
-    setToast({ message, type });
-    if (toastTimerRef.current) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    const durationMs = message.length > 160 ? 12000 : message.length > 60 ? 7000 : 4000;
-    toastTimerRef.current = window.setTimeout(() => {
-      setToast(null);
-    }, durationMs);
-  }, []);
+  const showToast = useCallback(
+    (
+      message: string,
+      type: 'success' | 'error' = 'success',
+      options?: { persistent?: boolean }
+    ) => {
+      // Report #9 Task 10: Keep multi-line or long completion summaries visible until explicitly dismissed
+      const persistent =
+        options?.persistent ?? (message.includes('\n') || message.length > 160);
+      setToast({ message, type, persistent });
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      if (!persistent) {
+        const durationMs = message.length > 60 ? 7000 : 4000;
+        toastTimerRef.current = window.setTimeout(() => {
+          setToast(null);
+          toastTimerRef.current = null;
+        }, durationMs);
+      }
+    },
+    []
+  );
 
   // Debounce localStorage + user/workspace-scoped IndexedDB serialization (Tasks 3 & 7).
   // Never overwrites a non-empty cloud catalog cache with `cards: []` before the server confirms 0 cards.
@@ -689,13 +738,18 @@ export default function App() {
     } catch {
       // ignore
     }
-    saveCardVerifications({});
-    saveCustomCardPhotos({});
-    saveSetMappings({});
-    savePriceLabelNotices({});
-    saveNotifications([]);
-    saveLastDailyAuditAt(null);
-    clearPreviousSweepRunSnapshots();
+    try {
+      saveSharedWorkspaceConnection(null);
+      saveCardVerifications({});
+      saveCustomCardPhotos({});
+      saveSetMappings({});
+      savePriceLabelNotices({});
+      saveNotifications([]);
+      saveLastDailyAuditAt(null);
+      clearPreviousSweepRunSnapshots();
+    } catch {
+      // Never let local storage cleanup errors interrupt sign-out
+    }
   }, []);
 
   // Offline / signed-out initial load: wait for authReady so signed-in sessions NEVER flash
@@ -785,6 +839,7 @@ export default function App() {
       if (!user) {
         cloudUidRef.current = null;
         cloudReadyRef.current = false;
+        setCloudWorkspaceReady(false);
         stickyCheckedUidRef.current = null;
         resetKnownCloudDocs(null);
         setCloudSyncing(false);
@@ -795,6 +850,8 @@ export default function App() {
         setCloudSyncProgress(null);
         setCloudSyncError(null);
         setWorkspaceOwnerLabel(null);
+        setSharedConnection(null);
+        saveSharedWorkspaceConnection(null);
         setLiveRelease(null);
         setWhatsNewRelease(null);
         lastBetaNoticeUidRef.current = null;
@@ -816,7 +873,9 @@ export default function App() {
         wasSignedInRef.current = true;
         if (lastBetaNoticeUidRef.current !== user.uid) {
           lastBetaNoticeUidRef.current = user.uid;
-          setBetaNoticeOpen(true);
+          if (!hasDismissedBetaNotice(APP_BETA_NOTICE_VERSION)) {
+            setBetaNoticeOpen(true);
+          }
         }
       }
       setAuthReady(true);
@@ -896,7 +955,26 @@ export default function App() {
       setLocalCacheChecked(false);
       setCloudSyncError(null);
       cloudReadyRef.current = false;
+      setCloudWorkspaceReady(false);
       resetKnownCloudDocs(targetWorkspaceUid);
+
+      // Report #9 Task 3: Immediately clear any previous cloud workspace's cards & auxiliary state
+      // whenever switching workspace UID so Workspace A's cards NEVER appear under Workspace B's header.
+      const switchingFromAnotherCloudWorkspace =
+        localDataOwnerRef.current !== targetWorkspaceUid &&
+        localDataOwnerRef.current !== 'offline_user' &&
+        localDataOwnerRef.current !== 'blank';
+      if (switchingFromAnotherCloudWorkspace) {
+        catalogRef.current = null;
+        setCatalog(null);
+        setCachedCopySavedAt(null);
+        setSelectedCardId(null);
+        setPreviewCard(null);
+        setCardVerifications({});
+        setCustomCardPhotos({});
+        setSetMappings({});
+        setPriceLabelNotices({});
+      }
 
       const scheduleDeferredCacheCleanup = () => {
         if (deferredOtherUsersCleanupTimer !== null) return;
@@ -926,7 +1004,7 @@ export default function App() {
             setSourceFilename('Saved Local Copy (Syncing...)');
           } else {
             setCachedCopySavedAt(null);
-            if (!catalogRef.current) {
+            if (localDataOwnerRef.current !== 'offline_user') {
               const blank = createBlankCatalog();
               catalogRef.current = blank;
               setCatalog(blank);
@@ -1006,11 +1084,9 @@ export default function App() {
             setCachedCopySavedAt(sharedCachedEntry.savedAt);
           } else {
             setCachedCopySavedAt(null);
-            if (!catalogRef.current) {
-              const blank = createBlankCatalog();
-              catalogRef.current = blank;
-              setCatalog(blank);
-            }
+            const blank = createBlankCatalog();
+            catalogRef.current = blank;
+            setCatalog(blank);
           }
           setLocalCacheChecked(true);
           setLoading(false);
@@ -1029,6 +1105,7 @@ export default function App() {
           setWorkspaceOwnerLabel(effectiveConn.ownerLabel ?? null);
           cloudUidRef.current = targetWorkspaceUid;
           cloudReadyRef.current = true;
+          setCloudWorkspaceReady(true);
           setSourceFilename(`Live Shared DB (${effectiveConn.workspaceName})`);
         } else {
           const hasOfflineUserCards =
@@ -1080,6 +1157,7 @@ export default function App() {
 
           cloudUidRef.current = targetWorkspaceUid;
           cloudReadyRef.current = true;
+          setCloudWorkspaceReady(true);
           localDataOwnerRef.current = targetWorkspaceUid;
           setWorkspaceOwnerLabel(
             cloudUser!.displayName && cloudUser!.email
@@ -1319,16 +1397,46 @@ export default function App() {
 
   const handleCloudSignOut = useCallback(async () => {
     try {
+      // Clear local workspace pointers & session cache cleanly even if sign-out triggers listener teardown
+      saveSharedWorkspaceConnection(null);
+      setSharedConnection(null);
+      setWorkspaceOwnerLabel(null);
+      cloudUidRef.current = null;
+      cloudReadyRef.current = false;
+      setCloudWorkspaceReady(false);
       await signOutFromCloud();
       clearLocalSessionCache();
       showToast('Signed out cleanly — your cloud catalog remains safely backed up in your account.');
-    } catch {
-      showToast('Could not sign out cleanly. Please try again.', 'error');
+    } catch (err) {
+      console.error('Cloud sign-out error:', err);
+      clearLocalSessionCache();
+      showToast(
+        formatUserFriendlyError(err, {
+          action: 'Signing out',
+          dataSafeHint: 'Your cloud catalog remains safely backed up in your account.',
+        }),
+        'error'
+      );
     }
   }, [clearLocalSessionCache, showToast]);
 
   const handleConnectedSharedWorkspace = useCallback(
     (conn: SharedWorkspaceConnection) => {
+      // Report #9 Task 3: Immediately clear previous workspace's cards before switching header/workspace identity
+      if (localDataOwnerRef.current !== conn.workspaceOwnerId) {
+        catalogRef.current = null;
+        setCatalog(null);
+        setCachedCopySavedAt(null);
+        setLocalCacheChecked(false);
+        cardsServerConfirmedRef.current = false;
+        setCardsServerConfirmed(false);
+        setSelectedCardId(null);
+        setPreviewCard(null);
+        setCardVerifications({});
+        setCustomCardPhotos({});
+        setSetMappings({});
+        setPriceLabelNotices({});
+      }
       saveSharedWorkspaceConnection(conn);
       setWorkspaceOwnerLabel(conn.ownerLabel ?? null);
       setSharedConnection(conn);
@@ -1349,6 +1457,20 @@ export default function App() {
   );
 
   const handleLeaveSharedWorkspace = useCallback(async () => {
+    // Report #9 Task 3: Immediately clear shared workspace's cards before switching back to personal workspace
+    catalogRef.current = null;
+    setCatalog(null);
+    setCachedCopySavedAt(null);
+    setLocalCacheChecked(false);
+    cardsServerConfirmedRef.current = false;
+    setCardsServerConfirmed(false);
+    setSelectedCardId(null);
+    setPreviewCard(null);
+    setCardVerifications({});
+    setCustomCardPhotos({});
+    setSetMappings({});
+    setPriceLabelNotices({});
+
     if (sharedConnection && cloudUser) {
       try {
         await leaveSharedWorkspace(sharedConnection.workspaceOwnerId, cloudUser.uid);
@@ -1597,6 +1719,19 @@ export default function App() {
 
       const metrics = computeCatalogVerificationMetrics(validated.catalog);
       const count = validated.catalog.cards.length;
+      // Report #9 Task 6: If the user is signed in and workspace bootstrap is still finishing,
+      // wait briefly for cloudReadyRef so the import wizard never contradicts itself by falling
+      // back to "not signed in to cloud sync" while the user is actively signed in.
+      if (activeViewerUidRef.current && (!cloudUidRef.current || !cloudReadyRef.current)) {
+        const deadline = Date.now() + 8000;
+        while (
+          activeViewerUidRef.current &&
+          (!cloudUidRef.current || !cloudReadyRef.current) &&
+          Date.now() < deadline
+        ) {
+          await new Promise((resolve) => window.setTimeout(resolve, 150));
+        }
+      }
       const isCloudActive = Boolean(cloudUidRef.current && cloudReadyRef.current);
       const workspaceIdentity = buildWorkspaceIdentitySummary();
 
@@ -2392,17 +2527,12 @@ export default function App() {
         ...(marketChanged
           ? {
               market_source: `${payload.edits.marketSourceLabel || 'Workbench Review'} ${today}`,
-              price_history: [
-                ...(existingCard.price_history ?? []),
-                {
-                  date: today,
-                  market: roundedMarket,
-                  src: verificationSourceToSrcTag(
-                    payload.verification.source,
-                    'workbench_manual'
-                  ),
-                },
-              ],
+              price_history: appendPriceHistoryEntry(
+                existingCard,
+                roundedMarket,
+                today,
+                verificationSourceToSrcTag(payload.verification.source, 'workbench_manual')
+              ),
             }
           : {}),
         ...(payload.edits.repriceAndQueueLabel
@@ -2487,10 +2617,7 @@ export default function App() {
               ...card,
               market: appliedPrice,
               market_source: `${rec.source} Market${condNote} ${today}`,
-              price_history: [
-                ...(card.price_history ?? []),
-                { date: today, market: appliedPrice, src: srcTag },
-              ],
+              price_history: appendPriceHistoryEntry(card, appliedPrice, today, srcTag),
             }
           : card;
 
@@ -2634,10 +2761,36 @@ export default function App() {
                 : `Approved proposal for ${one.cardId} (market already ${formatCurrency(one.appliedPrice)} — no duplicate history entry)`
             );
           } else {
+            const updatedItems = committed.filter((p) => p.priceChanged);
+            const alreadyHadMoveCount = updatedItems.filter((p) =>
+              hasDistinctPriceHistoryMove(p.oldCard)
+            ).length;
+            const newlyRecordedMoveCount = updatedItems.length - alreadyHadMoveCount;
+            const unchangedCount = committed.length - updatedItems.length;
+            const detailParts: string[] = [];
+            if (updatedItems.length > 0) {
+              if (alreadyHadMoveCount > 0) {
+                detailParts.push(
+                  `${newlyRecordedMoveCount.toLocaleString()} new + ${alreadyHadMoveCount.toLocaleString()} updated in Price Changes`
+                );
+              } else {
+                detailParts.push(
+                  `+${newlyRecordedMoveCount.toLocaleString()} recorded in Price Changes`
+                );
+              }
+            }
+            if (unchangedCount > 0) {
+              detailParts.push(`${unchangedCount.toLocaleString()} already at target market`);
+            }
+            if (blockedCount > 0) {
+              detailParts.push(
+                `${blockedCount.toLocaleString()} flagged kept for individual review`
+              );
+            }
             showToast(
-              `Approved ${committed.length} safe price ${
+              `Approved ${committed.length.toLocaleString()} safe price ${
                 committed.length === 1 ? 'proposal' : 'proposals'
-              }${blockedCount > 0 ? ` (${blockedCount} flagged kept for individual review)` : ''}`
+              }${detailParts.length > 0 ? ` (${detailParts.join('; ')})` : ''}`
             );
           }
         }
@@ -3227,7 +3380,7 @@ export default function App() {
         outcomeDetailsByCardId,
         cardNameById
       );
-      savePreviousSweepRunSnapshot(snapshotViewerUid, snapshotOwnerUid, {
+      const snapshotSaved = savePreviousSweepRunSnapshot(snapshotViewerUid, snapshotOwnerUid, {
         completedAt: finishedAt,
         totalChecked: runSummary.totalChecked,
         outcomes: outcomeDetailsByCardId,
@@ -3255,7 +3408,11 @@ export default function App() {
         ? ` Provisional queue: ${runSummary.timedOut.toLocaleString()} cards could not be reached after retry and results may change on the next check.`
         : '';
 
-      const summaryLine = `${runSummary.totalChecked.toLocaleString()} checked (${outcomeBreakdown})\nQueue: ${queueText}.${diffSummaryText}${provisionalNote}`;
+      const snapshotWarning = !snapshotSaved
+        ? '\nNote: Run comparison baseline could not be saved (browser storage unavailable or full); the next check will not show a run-to-run diff.'
+        : '';
+
+      const summaryLine = `${runSummary.totalChecked.toLocaleString()} checked (${outcomeBreakdown})\nQueue: ${queueText}.${diffSummaryText}${provisionalNote}${snapshotWarning}`;
 
       const MAX_NOTIFICATION_CHANGE_LINES = 50;
       const changeDetailLines: string[] | undefined =
@@ -3859,10 +4016,10 @@ export default function App() {
               activeRole={activeRole}
               workspaceName={workspaceName}
               workspaceOwnerId={activeWorkspaceOwnerId}
-              workspaceOwnerLabel={resolvedOwnerLabel}
-              sharedConnection={sharedConnection}
+              workspaceOwnerLabel={cloudUser ? resolvedOwnerLabel : null}
+              sharedConnection={cloudUser ? sharedConnection : null}
               canPushCatalog={permissions.canImportReplaceDatabase}
-              canWipeOwnDatabase={!sharedConnection && activeRole === 'owner'}
+              canWipeOwnDatabase={Boolean(cloudUser && !sharedConnection && activeRole === 'owner')}
               isAdmin={isAppAdminUser(cloudUser)}
               onSignIn={handleCloudSignIn}
               onSignOut={handleCloudSignOut}
@@ -3975,8 +4132,49 @@ export default function App() {
           </div>
         )}
 
-        {/* Active Workspace Identity & Role Context Bar (visible whenever signed in or in Assistant view) */}
-        {!loading && (cloudUser || sharedConnection || activeRole === 'assistant') && (
+        {/* Persistent Local-Mode Data-Loss Warning & Backup Prompt (Report #9 Task 1) */}
+        {!loading && authReady && !cloudUser && (
+          <div
+            role="alert"
+            className="mb-4 rounded-2xl border border-amber-300/90 dark:border-amber-700/70 bg-amber-50/95 dark:bg-amber-950/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 print:hidden"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="min-w-0 text-xs text-amber-950 dark:text-amber-100">
+                <p className="font-bold">
+                  Local Browser Mode — Stored only in this browser
+                </p>
+                <p className="mt-0.5 opacity-90 leading-relaxed">
+                  You are signed out. Any cards or edits made here live only in this browser and
+                  will be permanently lost if browser/site data is cleared. Export a{' '}
+                  <code className="font-mono">.json</code> backup or sign in to sync to the cloud.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleExport}
+                disabled={!catalog}
+                className="min-h-[36px] px-3 rounded-xl bg-amber-700 hover:bg-amber-800 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export Backup (.json)
+              </button>
+              <button
+                type="button"
+                onClick={handleCloudSignIn}
+                className="min-h-[36px] px-3 rounded-xl border border-amber-400/80 bg-white/85 dark:bg-amber-900/40 hover:opacity-90 text-amber-950 dark:text-amber-100 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-opacity"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                Sign In to Sync
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Active Workspace Identity & Role Context Bar (Report #9 Task 12a: strictly signed-in only) */}
+        {!loading && Boolean(cloudUser) && (
           <div className="mb-4 pm-card border border-[var(--pm-border)] rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[var(--pm-ink)] min-w-0">
               <Shield className="w-3.5 h-3.5 text-[var(--pm-accent)] shrink-0" />
@@ -4251,6 +4449,9 @@ export default function App() {
               <BulkBoxesView
                 boxes={catalog.bulk_boxes ?? []}
                 canViewCostBasis={permissions.canViewCostBasis}
+                syncingCatalog={Boolean(
+                  cloudUser && !cardsServerConfirmed && (catalog.bulk_boxes?.length ?? 0) === 0
+                )}
                 onAddBox={handleAddBulkBox}
                 onUpdateBox={handleUpdateBulkBox}
               />
@@ -4439,8 +4640,9 @@ export default function App() {
             open={onboardingOpen}
             onClose={() => setOnboardingOpen(false)}
             user={cloudUser}
+            cloudSyncStatus={cloudSyncStatus}
             onboardingState={onboardingState}
-            sharedConnection={sharedConnection}
+            sharedConnection={cloudUser ? sharedConnection : null}
             cardCount={catalog?.cards.length ?? 0}
             onUpdateOnboarding={updateOnboarding}
             onCompleteOnboarding={(finalPatch) => {
@@ -4469,12 +4671,14 @@ export default function App() {
             user={cloudUser}
             activeRole={activeRole}
             workspaceName={workspaceName}
-            sharedConnection={sharedConnection}
+            sharedConnection={cloudUser ? sharedConnection : null}
             isAdmin={isAppAdminUser(cloudUser)}
             onNavigateView={(view) => setActiveView(view)}
             onOpenOnboarding={() => setOnboardingOpen(true)}
             onOpenReleasePublisher={() => setReleasePublisherOpen(true)}
             onSignIn={handleCloudSignIn}
+            onExportBackup={handleExport}
+            cardCount={catalog?.cards.length ?? 0}
             onChangeLocalRole={(role) => {
               updateOnboarding({ selectedRole: role });
               showToast(
@@ -4558,12 +4762,15 @@ export default function App() {
         onClose={() => setWipeModalOpen(false)}
       />
 
-      {/* Beta Build Notice Modal (shown on each login) */}
+      {/* Beta Build Notice Modal (Report #9 Task 12c: persisted per build version once dismissed) */}
       <BetaNoticeModal
         open={Boolean(cloudUser && betaNoticeOpen && !whatsNewRelease && !forcedLogoutNotice)}
         hasCards={Boolean(catalog && catalog.cards.length > 0)}
         onExportBackup={handleExport}
-        onDismiss={() => setBetaNoticeOpen(false)}
+        onDismiss={() => {
+          markBetaNoticeDismissed(APP_BETA_NOTICE_VERSION);
+          setBetaNoticeOpen(false);
+        }}
       />
 
       {/* Post-Import Verification Summary Modal (Rule 3) */}
@@ -4574,7 +4781,7 @@ export default function App() {
         onClose={() => setImportReport(null)}
       />
 
-      {/* Non-intrusive Toast Notification (Report #8 Task 3: top-anchored & scrollable on phones so multi-line summaries never clip at bottom) */}
+      {/* Non-intrusive Toast Notification (Report #8 Task 3 + Report #9 Task 10: sticky until dismissed for multi-line / long summaries) */}
       {toast && (
         <div
           role="status"
@@ -4594,10 +4801,21 @@ export default function App() {
           </div>
           <button
             type="button"
-            onClick={() => setToast(null)}
+            onClick={() => {
+              if (toastTimerRef.current) {
+                window.clearTimeout(toastTimerRef.current);
+                toastTimerRef.current = null;
+              }
+              setToast(null);
+            }}
             aria-label="Dismiss notification"
-            className="min-h-[28px] min-w-[28px] -mt-0.5 -mr-1 flex items-center justify-center text-white/70 hover:text-white shrink-0"
+            className={`shrink-0 flex items-center justify-center gap-1 transition-colors ${
+              toast.persistent
+                ? 'min-h-[30px] px-2.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-xs font-semibold'
+                : 'min-h-[28px] min-w-[28px] -mt-0.5 -mr-1 text-white/70 hover:text-white'
+            }`}
           >
+            {toast.persistent && <span>Dismiss</span>}
             <X className="w-4 h-4" />
           </button>
         </div>

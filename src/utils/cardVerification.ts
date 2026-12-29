@@ -515,15 +515,16 @@ export function savePreviousSweepRunSnapshot(
   viewerUid: string | null | undefined,
   workspaceOwnerId: string | null | undefined,
   snapshot: SweepRunSnapshot
-): void {
+): boolean {
   try {
-    if (typeof localStorage === 'undefined') return;
+    if (typeof localStorage === 'undefined') return false;
     localStorage.setItem(
       makeSweepSnapshotKey(viewerUid, workspaceOwnerId),
       JSON.stringify(snapshot)
     );
+    return true;
   } catch {
-    // ignore quota errors
+    return false;
   }
 }
 
@@ -665,6 +666,32 @@ export function diffSweepRunOutcomes(
         previousOutcome: prevLabel,
         newOutcome: nextLabel,
         reasonCategory: reason,
+      });
+      continue;
+    }
+
+    // Report #9 Task 5: Catch price-only moves when base outcome & pending state stayed the same
+    const prevProposed =
+      typeof prev.proposedMarket === 'number' && Number.isFinite(prev.proposedMarket)
+        ? Math.round(prev.proposedMarket * 100) / 100
+        : null;
+    const currProposed =
+      typeof curr.proposedMarket === 'number' && Number.isFinite(curr.proposedMarket)
+        ? Math.round(curr.proposedMarket * 100) / 100
+        : null;
+    if (
+      prevProposed !== null &&
+      currProposed !== null &&
+      Math.abs(currProposed - prevProposed) >= 0.01
+    ) {
+      const baseLabel = formatSweepOutcomeLabel(curr.outcome);
+      const statusSuffix = curr.proposalStatus ? ` (${curr.proposalStatus})` : '';
+      changes.push({
+        cardId,
+        cardName,
+        previousOutcome: `${baseLabel}${statusSuffix} $${prevProposed.toFixed(2)}`,
+        newOutcome: `${baseLabel}${statusSuffix} $${currProposed.toFixed(2)}`,
+        reasonCategory: 'price moved',
       });
     }
   }

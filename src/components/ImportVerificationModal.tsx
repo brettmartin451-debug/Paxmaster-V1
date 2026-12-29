@@ -260,11 +260,18 @@ export default function ImportVerificationModal({
           )}
 
           {cloudMode === 'local_only' && (
-            <div className="rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)]/60 p-3.5 flex items-start gap-3">
-              <Cloud className="w-4 h-4 text-[var(--pm-ink-muted)] shrink-0 mt-0.5" />
-              <p className="text-xs text-[var(--pm-ink-muted)]">
-                Loaded into local browser session only (not signed in to cloud sync).
-              </p>
+            <div className="rounded-xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/80 dark:bg-amber-950/30 p-3.5 flex items-start gap-3">
+              <Cloud className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="text-xs text-amber-950 dark:text-amber-200 space-y-1">
+                <p className="font-semibold">
+                  Loaded into local browser session only — not synced to cloud.
+                </p>
+                <p className="opacity-90">
+                  These cards are stored only in this browser and will be lost if site data is
+                  cleared. Export a <code className="font-mono">.json</code> backup or sign in to
+                  sync to your cloud workspace.
+                </p>
+              </div>
             </div>
           )}
 

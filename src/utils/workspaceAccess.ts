@@ -195,10 +195,16 @@ export function saveSharedWorkspaceConnection(conn: SharedWorkspaceConnection | 
   }
 }
 
+export const INVITE_CODE_FORMAT_REGEX = /^PAX-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+
 export function normalizeInviteCode(raw: string): string {
   return raw
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9-]/g, '')
     .slice(0, 32);
+}
+
+export function isValidInviteCodeFormat(raw: string): boolean {
+  return INVITE_CODE_FORMAT_REGEX.test(normalizeInviteCode(raw));
 }

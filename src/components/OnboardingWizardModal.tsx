@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   ArrowLeft,
@@ -35,6 +35,7 @@ import {
 } from '../utils/cloudSync';
 import {
   getPermissionsForRole,
+  isValidInviteCodeFormat,
   normalizeInviteCode,
   type OnboardingState,
   type SharedWorkspaceConnection,
@@ -46,6 +47,7 @@ interface OnboardingWizardModalProps {
   open: boolean;
   onClose: () => void;
   user: User | null;
+  cloudSyncStatus?: 'synced' | 'connecting' | 'error' | 'local';
   onboardingState: OnboardingState;
   sharedConnection: SharedWorkspaceConnection | null;
   cardCount: number;
@@ -73,6 +75,7 @@ export default function OnboardingWizardModal({
   open,
   onClose,
   user,
+  cloudSyncStatus,
   onboardingState,
   sharedConnection,
   cardCount,
@@ -120,7 +123,19 @@ export default function OnboardingWizardModal({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    if (open) {
+      setInviteInput('');
+      setJoinError(null);
+      setJoinSuccess(null);
+      setImportStatus({ state: 'idle', message: '' });
+    }
+  }, [open]);
+
   if (!open) return null;
+
+  const effectiveSyncStatus: 'synced' | 'connecting' | 'error' | 'local' =
+    cloudSyncStatus ?? (user ? 'synced' : 'local');
 
   const permissions = getPermissionsForRole(selectedRole);
   const roleChecklist = READINESS_CHECKLIST.filter((item) => item.roles.includes(selectedRole));
@@ -164,8 +179,8 @@ export default function OnboardingWizardModal({
       return;
     }
     const clean = normalizeInviteCode(inviteInput);
-    if (!clean) {
-      setJoinError('Enter the PAX-XXXX-XXXX code shared by the Business Owner.');
+    if (!clean || !isValidInviteCodeFormat(clean)) {
+      setJoinError('Invalid invite code format. Codes look like PAX-XXXX-XXXX.');
       return;
     }
     setJoining(true);
@@ -522,19 +537,31 @@ export default function OnboardingWizardModal({
                 <div className="flex items-center gap-2.5 min-w-0">
                   <Cloud
                     className={`w-5 h-5 shrink-0 ${
-                      user ? 'text-emerald-600' : 'text-[var(--pm-accent)]'
+                      effectiveSyncStatus === 'synced'
+                        ? 'text-emerald-600'
+                        : effectiveSyncStatus === 'error'
+                          ? 'text-red-600'
+                          : 'text-[var(--pm-accent)]'
                     }`}
                   />
                   <div className="min-w-0">
                     <p className="text-xs sm:text-sm font-bold text-[var(--pm-ink)] truncate">
-                      {user
+                      {effectiveSyncStatus === 'synced' && user
                         ? `Signed in as ${user.displayName || user.email}`
-                        : 'Google Cloud Sync not connected yet'}
+                        : effectiveSyncStatus === 'connecting' && user
+                          ? `Connecting cloud workspace for ${user.displayName || user.email}...`
+                          : effectiveSyncStatus === 'error' && user
+                            ? `Signed in (${user.displayName || user.email}) — Cloud sync paused`
+                            : 'Local Browser Mode — Google Cloud Sync not connected'}
                     </p>
                     <p className="text-xs text-[var(--pm-ink-muted)]">
-                      {user
+                      {effectiveSyncStatus === 'synced'
                         ? 'Live real-time sync is ready across all connected devices.'
-                        : 'Sign in with Google to enable live multi-app sync and cloud backups.'}
+                        : effectiveSyncStatus === 'connecting'
+                          ? 'Finishing workspace connection — imports will sync to cloud as soon as connection completes.'
+                          : effectiveSyncStatus === 'error'
+                            ? 'Cloud sync hit a connection error. Imports will stay local until cloud sync reconnects.'
+                            : 'Sign in with Google to enable live multi-app sync and cloud backups.'}
                     </p>
                   </div>
                 </div>
@@ -819,9 +846,17 @@ export default function OnboardingWizardModal({
                     <div className="flex flex-col sm:flex-row gap-2">
                       <input
                         type="text"
+                        name="workspace-invite-code"
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="characters"
+                        spellCheck={false}
                         value={inviteInput}
-                        onChange={(e) => setInviteInput(e.target.value.toUpperCase())}
-                        placeholder="PAX-7K9M-2W4Q"
+                        onChange={(e) => {
+                          setInviteInput(e.target.value.toUpperCase());
+                          if (joinError) setJoinError(null);
+                        }}
+                        placeholder="PAX-XXXX-XXXX"
                         maxLength={32}
                         className="flex-1 min-h-[40px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] font-mono text-sm tracking-wider text-[var(--pm-ink)] focus:outline-none focus:ring-2 focus:ring-[var(--pm-accent)]"
                       />
@@ -924,11 +959,15 @@ export default function OnboardingWizardModal({
                       Live Sync Status
                     </div>
                     <div className="text-sm font-bold text-[var(--pm-ink)] mt-0.5">
-                      {sharedConnection
+                      {sharedConnection && effectiveSyncStatus === 'synced'
                         ? 'Joined Live Shop DB'
-                        : user
+                        : effectiveSyncStatus === 'synced'
                           ? 'Cloud Sync Active'
-                          : 'Local Browser Mode'}
+                          : effectiveSyncStatus === 'connecting'
+                            ? 'Connecting to Cloud...'
+                            : effectiveSyncStatus === 'error'
+                              ? 'Cloud Sync Paused'
+                              : 'Local Browser Mode'}
                     </div>
                   </div>
                   <div className="p-3 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)]">

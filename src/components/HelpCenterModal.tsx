@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Download,
   HelpCircle,
   KeyRound,
   Link2,
@@ -52,6 +53,7 @@ import {
 } from '../utils/cloudSync';
 import {
   getPermissionsForRole,
+  isValidInviteCodeFormat,
   normalizeInviteCode,
   type SharedWorkspaceConnection,
   type UserAccessRole,
@@ -88,6 +90,8 @@ interface HelpCenterModalProps {
   onOpenOnboarding: () => void;
   onOpenReleasePublisher?: () => void;
   onSignIn: () => Promise<void> | void;
+  onExportBackup?: () => void;
+  cardCount?: number;
   onChangeLocalRole: (role: UserAccessRole) => void;
   onSaveWorkspaceName: (name: string) => void;
   onConnectedSharedWorkspace: (conn: SharedWorkspaceConnection) => void;
@@ -117,6 +121,8 @@ export default function HelpCenterModal({
   onOpenOnboarding,
   onOpenReleasePublisher,
   onSignIn,
+  onExportBackup,
+  cardCount = 0,
   onChangeLocalRole,
   onSaveWorkspaceName,
   onConnectedSharedWorkspace,
@@ -180,6 +186,9 @@ export default function HelpCenterModal({
     if (open) {
       setTab(initialTab);
       setShopNameDraft(workspaceName);
+      setJoinCode('');
+      setJoinError(null);
+      setJoinSuccess(null);
     }
   }, [open, initialTab, workspaceName]);
 
@@ -365,8 +374,8 @@ export default function HelpCenterModal({
       return;
     }
     const clean = normalizeInviteCode(joinCode);
-    if (!clean) {
-      setJoinError('Enter a valid PAX-XXXX-XXXX invite code.');
+    if (!clean || !isValidInviteCodeFormat(clean)) {
+      setJoinError('Invalid invite code format. Codes look like PAX-XXXX-XXXX.');
       return;
     }
     setJoining(true);
@@ -507,6 +516,48 @@ export default function HelpCenterModal({
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto px-5 py-5 space-y-4">
+          {!user && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/90 dark:bg-amber-950/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-2.5 text-xs text-amber-950 dark:text-amber-200 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <p className="font-bold">
+                    Local Browser Mode — Data is stored only in this browser
+                  </p>
+                  <p className="opacity-90 leading-relaxed">
+                    Your local catalog ({cardCount.toLocaleString()}{' '}
+                    {cardCount === 1 ? 'card' : 'cards'}) is not synced to the cloud and will be
+                    lost if browser/site data is cleared. Export a{' '}
+                    <code className="font-mono">.json</code> backup or sign in to sync.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {onExportBackup && (
+                  <button
+                    type="button"
+                    onClick={onExportBackup}
+                    className="min-h-[34px] px-3 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export Backup (.json)
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onSignIn()}
+                  className="min-h-[34px] px-3 rounded-lg border border-amber-400/80 bg-white/80 dark:bg-amber-900/40 text-amber-950 dark:text-amber-100 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap hover:opacity-90"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  Sign In
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* TAB 1: Role-Tailored Training Manual */}
           {tab === 'manual' && (
             <div className="space-y-4">
@@ -952,9 +1003,17 @@ export default function HelpCenterModal({
                   <div className="flex flex-col sm:flex-row gap-2">
                     <input
                       type="text"
+                      name="workspace-invite-code"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="characters"
+                      spellCheck={false}
                       value={joinCode}
-                      onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
-                      placeholder="PAX-7K9M-2W4Q"
+                      onChange={(e) => {
+                        setJoinCode(e.target.value.toUpperCase());
+                        if (joinError) setJoinError(null);
+                      }}
+                      placeholder="PAX-XXXX-XXXX"
                       maxLength={32}
                       className="flex-1 min-h-[38px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] font-mono text-sm tracking-wider text-[var(--pm-ink)]"
                     />

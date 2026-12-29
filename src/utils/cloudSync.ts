@@ -40,6 +40,7 @@ import type {
 import type { SetGroupMapping, SetMappingMap } from './tcgcsv';
 import type { ColorSchemeId, ThemePreferences, WallpaperId } from './theme';
 import {
+  isValidInviteCodeFormat,
   normalizeInviteCode,
   type SharedWorkspaceConnection,
   type UserAccessRole,
@@ -3955,8 +3956,8 @@ export async function joinWorkspaceByInviteCode(
   inviteCode: string;
 }> {
   const code = normalizeInviteCode(rawCode);
-  if (!code || code.length < 6 || !isValidFirestoreDocId(code, 32)) {
-    throw new Error('Please enter a valid sync invite code (for example: PAX-7K9M-2W4Q).');
+  if (!isValidInviteCodeFormat(code) || !isValidFirestoreDocId(code, 32)) {
+    throw new Error('Invalid invite code format. Codes look like PAX-XXXX-XXXX.');
   }
 
   const inviteRef = doc(db, 'workspaceInvites', code);

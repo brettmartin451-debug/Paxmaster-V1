@@ -174,6 +174,85 @@ function getGradingMultiplier(card: CardRecord): { mult10: number; mult9: number
   };
 }
 
+export function findLatestDistinctPriceMove(
+  hist: CardRecord['price_history'],
+  fallbackMarket: number
+): {
+  latest: NonNullable<CardRecord['price_history']>[number];
+  prevMarket: number;
+  currMarket: number;
+  delta: number;
+} | null {
+  if (!Array.isArray(hist) || hist.length < 2) return null;
+  const latest = hist[hist.length - 1];
+  const currMarket =
+    typeof latest?.market === 'number' && Number.isFinite(latest.market)
+      ? Math.round(latest.market * 100) / 100
+      : Math.round(fallbackMarket * 100) / 100;
+  for (let i = hist.length - 2; i >= 0; i--) {
+    const candidate = hist[i];
+    const prevMarket =
+      typeof candidate?.market === 'number' && Number.isFinite(candidate.market)
+        ? Math.round(candidate.market * 100) / 100
+        : 0;
+    const delta = Math.round((currMarket - prevMarket) * 100) / 100;
+    if (Math.abs(delta) >= 0.01) {
+      return { latest, prevMarket, currMarket, delta };
+    }
+  }
+  return null;
+}
+
+/**
+ * Appends a newly applied market price to a card's append-only price_history,
+ * anchoring the card's pre-change market value first whenever price_history is empty
+ * or its last entry does not match the card's current market price.
+ * This guarantees every approved market price move produces a distinct history transition
+ * for the Workbench Price Changes log (Report #9 Task 4).
+ */
+export function appendPriceHistoryEntry(
+  card: Pick<CardRecord, 'market' | 'market_source' | 'date_added' | 'price_history'>,
+  appliedPrice: number,
+  date: string,
+  src: string
+): NonNullable<CardRecord['price_history']> {
+  const existing = Array.isArray(card.price_history) ? [...card.price_history] : [];
+  const priorMarket =
+    typeof card.market === 'number' && Number.isFinite(card.market)
+      ? Math.round(card.market * 100) / 100
+      : 0;
+  const nextMarket = Math.round(appliedPrice * 100) / 100;
+  const lastEntry = existing[existing.length - 1];
+  const lastMarket =
+    lastEntry && typeof lastEntry.market === 'number' && Number.isFinite(lastEntry.market)
+      ? Math.round(lastEntry.market * 100) / 100
+      : null;
+
+  if (
+    existing.length === 0 ||
+    lastMarket === null ||
+    Math.abs(lastMarket - priorMarket) >= 0.01
+  ) {
+    existing.push({
+      date: card.date_added || date,
+      market: priorMarket,
+      src: card.market_source || 'baseline',
+    });
+  }
+
+  existing.push({
+    date,
+    market: nextMarket,
+    src,
+  });
+
+  return existing;
+}
+
+export function hasDistinctPriceHistoryMove(card: CardRecord): boolean {
+  return findLatestDistinctPriceMove(card.price_history, card.market) !== null;
+}
+
 export function computeWorkbenchAnalysis(
   cards: CardRecord[],
   priceLabelNotices: PriceLabelNoticeMap,
@@ -196,35 +275,6 @@ export function computeWorkbenchAnalysis(
   const active = located.filter((c) => c.status === 'in_stock' || c.status === 'on_hold');
   const inStock = located.filter((c) => c.status === 'in_stock');
   const sold = located.filter((c) => c.status === 'sold');
-
-  const findLatestDistinctPriceMove = (
-    hist: CardRecord['price_history'],
-    fallbackMarket: number
-  ): {
-    latest: NonNullable<CardRecord['price_history']>[number];
-    prevMarket: number;
-    currMarket: number;
-    delta: number;
-  } | null => {
-    if (!Array.isArray(hist) || hist.length < 2) return null;
-    const latest = hist[hist.length - 1];
-    const currMarket =
-      typeof latest?.market === 'number' && Number.isFinite(latest.market)
-        ? Math.round(latest.market * 100) / 100
-        : Math.round(fallbackMarket * 100) / 100;
-    for (let i = hist.length - 2; i >= 0; i--) {
-      const candidate = hist[i];
-      const prevMarket =
-        typeof candidate?.market === 'number' && Number.isFinite(candidate.market)
-          ? Math.round(candidate.market * 100) / 100
-          : 0;
-      const delta = Math.round((currMarket - prevMarket) * 100) / 100;
-      if (Math.abs(delta) >= 0.01) {
-        return { latest, prevMarket, currMarket, delta };
-      }
-    }
-    return null;
-  };
 
   // 1. Market Price Changes (from append-only price_history)
   const priceChanges: PriceChangeNotice[] = [];
