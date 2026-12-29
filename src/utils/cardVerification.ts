@@ -43,6 +43,7 @@ export interface ServerVerifyResult {
   candidates: VerifiedCandidate[];
   waterfallLog: string[];
   reason: string | null;
+  timedOut?: boolean;
 }
 
 export interface ServerPairUrlResult {
@@ -161,6 +162,7 @@ export function computeCardVerificationInputFingerprint(
     typeof card.market === 'number' && Number.isFinite(card.market)
       ? card.market.toFixed(2)
       : 'null';
+  const normalizedPairedUrl = (options?.pairedUrl || '').trim();
   const raw = [
     (card.name || '').trim().toLowerCase(),
     (card.name_jp || '').trim().toLowerCase(),
@@ -168,13 +170,15 @@ export function computeCardVerificationInputFingerprint(
     (card.set_code || '').trim().toLowerCase(),
     (card.number || '').trim().toLowerCase(),
     (card.variant || '').trim().toLowerCase(),
+    (card.notes || '').trim().toLowerCase(),
     (card.condition || '').trim().toUpperCase(),
     (card.language || '').trim().toLowerCase(),
     (card.grader || '').trim().toUpperCase(),
     (card.grade || '').trim().toUpperCase(),
     marketKey,
     mappedGroupKey,
-    options?.manualOverride ? `manual:${(options.pairedUrl || '').trim()}` : '',
+    options?.manualOverride ? 'manual:1' : 'manual:0',
+    normalizedPairedUrl,
   ].join('|');
 
   // Compact FNV-1a 64-bit-like dual-hash hex string (always <= 24 chars, well under Firestore 128-char cap)
@@ -187,7 +191,7 @@ export function computeCardVerificationInputFingerprint(
     h2 ^= ch + (i & 0xff);
     h2 = Math.imul(h2, 0x85ebca6b);
   }
-  return `v2:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+  return `v3:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }
 
 /**
@@ -229,6 +233,8 @@ export interface VerificationStateSummary {
   safeProposalCount: number;
   flaggedProposalCount: number;
   supersededCount: number;
+  reviewQueueCardIds: Set<string>;
+  unverifiedCardIds: Set<string>;
   byOrigin: {
     daily_check: number;
     price_refresh: number;
@@ -240,7 +246,7 @@ export interface VerificationStateSummary {
 
 /**
  * Single source of truth for verification & proposal counts across Workbench, header badges,
- * and Daily Check completion summaries (Task 1, Task 2, Task 5).
+ * NotificationsMenu, CatalogView filters, and Daily Check completion summaries (Task 6).
  */
 export function summarizeVerificationState(
   cards: CardRecord[],
@@ -254,6 +260,8 @@ export function summarizeVerificationState(
   let safeProposalCount = 0;
   let flaggedProposalCount = 0;
   let supersededCount = 0;
+  const reviewQueueCardIds = new Set<string>();
+  const unverifiedCardIds = new Set<string>();
   const byOrigin = {
     daily_check: 0,
     price_refresh: 0,
@@ -277,10 +285,12 @@ export function summarizeVerificationState(
     if (located) {
       if (rec.status === 'needs_review') {
         reviewQueueCount += 1;
+        reviewQueueCardIds.add(card.id);
       } else if (rec.status === 'verified' || rec.status === 'manual_approved') {
         verifiedCount += 1;
       } else {
         unverifiedCount += 1;
+        unverifiedCardIds.add(card.id);
       }
     }
 
@@ -310,7 +320,106 @@ export function summarizeVerificationState(
     safeProposalCount,
     flaggedProposalCount,
     supersededCount,
+    reviewQueueCardIds,
+    unverifiedCardIds,
     byOrigin,
+  };
+}
+
+export type SweepCardOutcome =
+  | 'verified'
+  | 'unverified'
+  | 'needs_review'
+  | 'skipped_fresh'
+  | 'skipped_manual'
+  | 'timed_out';
+
+export interface ReconciledSweepSummary {
+  totalChecked: number;
+  verified: number;
+  unverified: number;
+  needsReview: number;
+  skippedFresh: number;
+  skippedManual: number;
+  timedOut: number;
+  reconciledSum: number;
+  isReconciled: boolean;
+  isProvisional: boolean;
+}
+
+/**
+ * Computes a strictly mutually-exclusive per-run summary over the exact set of candidate cards
+ * checked in a sweep (Tasks 1 & 2). Every candidate card is counted ONCE and ONLY ONCE, with
+ * an explicit reconciliation check asserting `sum === candidateIds.length`.
+ */
+export function buildReconciledSweepSummary(
+  candidateIds: string[],
+  outcomesByCardId: Record<string, SweepCardOutcome>
+): ReconciledSweepSummary {
+  let verified = 0;
+  let unverified = 0;
+  let needsReview = 0;
+  let skippedFresh = 0;
+  let skippedManual = 0;
+  let timedOut = 0;
+
+  for (const cardId of candidateIds) {
+    const outcome = outcomesByCardId[cardId] ?? 'timed_out';
+    switch (outcome) {
+      case 'verified':
+        verified += 1;
+        break;
+      case 'unverified':
+        unverified += 1;
+        break;
+      case 'needs_review':
+        needsReview += 1;
+        break;
+      case 'skipped_fresh':
+        skippedFresh += 1;
+        break;
+      case 'skipped_manual':
+        skippedManual += 1;
+        break;
+      case 'timed_out':
+      default:
+        timedOut += 1;
+        break;
+    }
+  }
+
+  const totalChecked = candidateIds.length;
+  const reconciledSum =
+    verified + unverified + needsReview + skippedFresh + skippedManual + timedOut;
+  const isReconciled = reconciledSum === totalChecked;
+
+  if (!isReconciled) {
+    console.error('[DailyCheck] Sweep outcome reconciliation mismatch:', {
+      totalChecked,
+      reconciledSum,
+      verified,
+      unverified,
+      needsReview,
+      skippedFresh,
+      skippedManual,
+      timedOut,
+    });
+  }
+
+  const isProvisional =
+    timedOut > 0 && (timedOut >= 5 || (totalChecked > 0 && timedOut / totalChecked > 0.02));
+
+  return {
+    totalChecked,
+    verified,
+    unverified,
+    needsReview,
+    skippedFresh,
+    skippedManual,
+    timedOut,
+    reconciledSum,
+    isReconciled,
+    isProvisional,
   };
 }
 

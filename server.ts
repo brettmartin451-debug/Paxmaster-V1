@@ -11,9 +11,11 @@ import {
   type BatchVerifyRequestItem,
 } from './server/cardVerifier.ts';
 import {
+  checkAdminBulkDeleteReadiness,
   createRateLimitMiddleware,
   handleServerResetVerifications,
   isAppCheckEnforcedOnServer,
+  RATE_LIMIT_SCOPE_LABEL,
   requireFirebaseAuth,
   verifyAppCheckMiddleware,
   type AuthedRequest,
@@ -129,19 +131,25 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
 
-  // Per-endpoint sliding-window rate limiters (per-user AND global — Task 11)
+  // Per-endpoint in-memory sliding-window rate limiters (per-user AND per-instance)
+  const RATE_LIMIT_CONFIG = {
+    verifySingle: { windowMs: 60_000, maxPerUser: 120, maxPerInstance: 450 },
+    // Weighted by cards in batch: allows a full 2,000–3,000 card workspace check to complete
+    // cleanly without self-throttling while still bounding abuse per server instance.
+    verifyBatch: { windowMs: 60_000, maxPerUser: 3000, maxPerInstance: 6000 },
+    pairUrl: { windowMs: 60_000, maxPerUser: 30, maxPerInstance: 120 },
+    tcgcsv: { windowMs: 60_000, maxPerUser: 150, maxPerInstance: 500 },
+    intake: { windowMs: 60_000, maxPerUser: 30, maxPerInstance: 120 },
+    reset: { windowMs: 60_000, maxPerUser: 6, maxPerInstance: 20 },
+  } as const;
+
   const verifySingleLimiter = createRateLimitMiddleware({
     name: 'card verification',
-    windowMs: 60_000,
-    maxPerUser: 120,
-    maxGlobal: 450,
+    ...RATE_LIMIT_CONFIG.verifySingle,
   });
   const verifyBatchLimiter = createRateLimitMiddleware({
     name: 'batch card verification',
-    windowMs: 60_000,
-    // Weighted by cards in batch: allows up to 900 cards/min per user (2,287 cards in ~2.5 min)
-    maxPerUser: 900,
-    maxGlobal: 2500,
+    ...RATE_LIMIT_CONFIG.verifyBatch,
     weightFn: (req) => {
       const items = (req.body as { items?: unknown })?.items;
       return Array.isArray(items) ? Math.max(1, Math.min(25, items.length)) : 1;
@@ -149,37 +157,45 @@ async function startServer() {
   });
   const pairUrlLimiter = createRateLimitMiddleware({
     name: 'direct link pairing',
-    windowMs: 60_000,
-    maxPerUser: 30,
-    maxGlobal: 120,
+    ...RATE_LIMIT_CONFIG.pairUrl,
   });
   const tcgcsvLimiter = createRateLimitMiddleware({
     name: 'catalog pricing feed',
-    windowMs: 60_000,
-    maxPerUser: 150,
-    maxGlobal: 500,
+    ...RATE_LIMIT_CONFIG.tcgcsv,
   });
   const intakeLimiter = createRateLimitMiddleware({
     name: 'card scan',
-    windowMs: 60_000,
-    maxPerUser: 30,
-    maxGlobal: 120,
+    ...RATE_LIMIT_CONFIG.intake,
   });
   const resetLimiter = createRateLimitMiddleware({
     name: 'verification reset',
-    windowMs: 60_000,
-    maxPerUser: 6,
-    maxGlobal: 20,
+    ...RATE_LIMIT_CONFIG.reset,
   });
 
-  // Security status endpoint for Owner Settings / Usage & Safety panel (Task 10)
-  app.get('/api/security/status', requireFirebaseAuth, verifyAppCheckMiddleware, (req: AuthedRequest, res) => {
-    res.json({
-      authenticated: true,
-      appCheckEnforced: isAppCheckEnforcedOnServer(),
-      appCheckTokenVerified: Boolean(req.appCheckVerified),
-    });
-  });
+  // Security status endpoint for Owner Settings / Usage & Safety panel (Tasks 9c & 11)
+  app.get(
+    '/api/security/status',
+    requireFirebaseAuth,
+    verifyAppCheckMiddleware,
+    async (req: AuthedRequest, res) => {
+      const adminBulkDeleteReady = await checkAdminBulkDeleteReadiness(req.authUid);
+      res.json({
+        authenticated: true,
+        authRequired: true,
+        appCheckEnforced: isAppCheckEnforcedOnServer(),
+        appCheckTokenVerified: Boolean(req.appCheckVerified),
+        adminBulkDeleteReady,
+        rateLimits: {
+          scope: RATE_LIMIT_SCOPE_LABEL,
+          windowSeconds: 60,
+          verifyPerMinPerUser: RATE_LIMIT_CONFIG.verifySingle.maxPerUser,
+          verifyPerMinInstance: RATE_LIMIT_CONFIG.verifySingle.maxPerInstance,
+          batchPerMinPerUser: RATE_LIMIT_CONFIG.verifyBatch.maxPerUser,
+          batchPerMinInstance: RATE_LIMIT_CONFIG.verifyBatch.maxPerInstance,
+        },
+      });
+    }
+  );
 
   // POST /api/workspace/reset-verifications — Server-side streaming bulk verification delete (Task 8)
   app.post(

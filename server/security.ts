@@ -1,6 +1,6 @@
 /**
  * Backend security, Firebase Admin Auth / App Check verification,
- * sliding-window per-user + global rate limiting, and server-side bulk verification reset.
+ * per-instance in-memory sliding-window rate limiting, and server-side bulk verification reset.
  */
 
 import fs from 'fs';
@@ -152,13 +152,15 @@ export async function verifyAppCheckMiddleware(
   }
 }
 
-// ---- Sliding-window per-user + global rate limiter (Task 11) ----
+// ---- Per-instance (in-memory on this server process) sliding-window rate limiter ----
+
+export const RATE_LIMIT_SCOPE_LABEL = 'per-instance (in-memory on this server process)';
 
 export interface RateLimitOptions {
   name: string;
   windowMs: number;
   maxPerUser: number;
-  maxGlobal: number;
+  maxPerInstance: number;
   weightFn?: (req: Request) => number;
 }
 
@@ -233,7 +235,7 @@ export function createRateLimitMiddleware(options: RateLimitOptions) {
   const limiter = new SlidingWindowLimiter({
     windowMs: options.windowMs,
     maxPerUser: options.maxPerUser,
-    maxGlobal: options.maxGlobal,
+    maxGlobal: options.maxPerInstance,
   });
 
   return (req: AuthedRequest, res: Response, next: NextFunction): void => {
@@ -245,9 +247,10 @@ export function createRateLimitMiddleware(options: RateLimitOptions) {
       res.status(429).json({
         code: 'rate-limited',
         retryAfterSeconds: verdict.retryAfterSeconds,
+        scope: RATE_LIMIT_SCOPE_LABEL,
         error:
           verdict.scope === 'global'
-            ? `The verification service is temporarily busy. Please wait ${verdict.retryAfterSeconds} seconds and try again.`
+            ? `This server instance is temporarily busy with ${options.name} requests. Please wait ${verdict.retryAfterSeconds} seconds and try again.`
             : `Too many ${options.name} requests in a short time. Please wait ${verdict.retryAfterSeconds} seconds and try again.`,
       });
       return;
@@ -276,8 +279,42 @@ function isAdminIamOrCredentialError(err: unknown): boolean {
   );
 }
 
+let adminReadinessCache: { ready: boolean; checkedAt: number } | null = null;
+const ADMIN_READINESS_TTL_MS = 5 * 60_000;
+
+function recordAdminReadiness(ready: boolean): void {
+  adminReadinessCache = { ready, checkedAt: Date.now() };
+}
+
 /**
- * Streams NDJSON progress events `{ deleted, remaining, total, done, resetAt }`
+ * Non-mutating, 5-minute cached check of whether this server instance has Admin Firestore
+ * access enabled for optional server-side bulk verification resets.
+ */
+export async function checkAdminBulkDeleteReadiness(callerUid?: string): Promise<boolean> {
+  if (adminReadinessCache && Date.now() - adminReadinessCache.checkedAt < ADMIN_READINESS_TTL_MS) {
+    return adminReadinessCache.ready;
+  }
+  try {
+    const db = getAdminFirestore();
+    const probePath =
+      callerUid && VALID_ID_RE.test(callerUid)
+        ? `users/${callerUid}/meta/workspace`
+        : 'users/_readiness_probe';
+    await db.doc(probePath).get();
+    recordAdminReadiness(true);
+    return true;
+  } catch (err) {
+    if (isAdminIamOrCredentialError(err)) {
+      recordAdminReadiness(false);
+      return false;
+    }
+    recordAdminReadiness(false);
+    return false;
+  }
+}
+
+/**
+ * Streams NDJSON progress events `{ type, deleted, remaining, total, done, resetAt }`
  * while deleting all documents in `users/{workspaceOwnerId}/verifications` in 500-op batches.
  * Verifies caller is Owner or active Co-Owner before performing any delete.
  */
@@ -303,9 +340,10 @@ export async function handleServerResetVerifications(
     db = getAdminFirestore();
   } catch (err) {
     console.warn('[ResetVerifications] Admin Firestore unavailable; falling back to client:', err);
+    recordAdminReadiness(false);
     res.status(503).json({
       fallbackToClient: true,
-      error: 'Server bulk delete is not yet enabled for this project; using fast client batch reset.',
+      error: 'Server bulk delete is not enabled on this server; using client batched cleanup.',
     });
     return;
   }
@@ -331,10 +369,11 @@ export async function handleServerResetVerifications(
     }
   } catch (err) {
     if (isAdminIamOrCredentialError(err)) {
-      console.warn('[ResetVerifications] Admin SDK lacks IAM roles/datastore.user; falling back to client.');
+      recordAdminReadiness(false);
+      console.warn('[ResetVerifications] Admin SDK does not have Firestore access; falling back to client.');
       res.status(503).json({
         fallbackToClient: true,
-        error: 'Server bulk delete is not yet enabled for this project; using fast client batch reset.',
+        error: 'Server bulk delete is not enabled on this server; using client batched cleanup.',
       });
       return;
     }
@@ -351,6 +390,7 @@ export async function handleServerResetVerifications(
   try {
     const countSnap = await verCol.count().get();
     total = Number(countSnap.data().count || 0);
+    recordAdminReadiness(true);
 
     // Stamp verificationResetAt so any concurrent device aborts in-flight check writes
     const metaRef = db.doc(`users/${workspaceOwnerId}/meta/workspace`);
@@ -363,9 +403,10 @@ export async function handleServerResetVerifications(
     }
   } catch (err) {
     if (isAdminIamOrCredentialError(err)) {
+      recordAdminReadiness(false);
       res.status(503).json({
         fallbackToClient: true,
-        error: 'Server bulk delete is not yet enabled for this project; using fast client batch reset.',
+        error: 'Server bulk delete is not enabled on this server; using client batched cleanup.',
       });
       return;
     }
@@ -385,7 +426,7 @@ export async function handleServerResetVerifications(
   };
 
   let deleted = 0;
-  writeEvent({ deleted: 0, remaining: total, total, done: false, resetAt });
+  writeEvent({ type: 'progress', deleted: 0, remaining: total, total, done: false, resetAt });
 
   try {
     while (true) {
@@ -400,12 +441,20 @@ export async function handleServerResetVerifications(
 
       deleted += snap.size;
       const remaining = Math.max(0, total - deleted);
-      writeEvent({ deleted, remaining, total: Math.max(total, deleted), done: false, resetAt });
+      writeEvent({
+        type: 'progress',
+        deleted,
+        remaining,
+        total: Math.max(total, deleted),
+        done: false,
+        resetAt,
+      });
 
       if (snap.size < 500) break;
     }
 
     writeEvent({
+      type: 'done',
       deleted,
       remaining: 0,
       total: Math.max(total, deleted),
@@ -416,10 +465,11 @@ export async function handleServerResetVerifications(
   } catch (err) {
     console.error('[ResetVerifications] Error during server batch delete:', err);
     writeEvent({
+      type: 'error',
       deleted,
       remaining: Math.max(0, total - deleted),
       total,
-      done: true,
+      done: false,
       error: 'Verification reset was interrupted on the server. Please retry.',
     });
     res.end();

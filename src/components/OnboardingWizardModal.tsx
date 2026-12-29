@@ -40,6 +40,7 @@ import {
   type SharedWorkspaceConnection,
   type UserAccessRole,
 } from '../utils/workspaceAccess';
+import { formatUserFriendlyError } from '../utils/userErrors';
 
 interface OnboardingWizardModalProps {
   open: boolean;
@@ -185,7 +186,7 @@ export default function OnboardingWizardModal({
         }. Both apps now update in real time.`
       );
     } catch (err) {
-      setJoinError(err instanceof Error ? err.message : 'Could not join workspace.');
+      setJoinError(formatUserFriendlyError(err, { action: 'Joining shared workspace' }));
     } finally {
       setJoining(false);
     }
@@ -204,7 +205,7 @@ export default function OnboardingWizardModal({
       const invite = await createWorkspaceInvite(user.uid, cleanName, inviteRole);
       setGeneratedInvite(invite);
     } catch (err) {
-      setInviteGenError(err instanceof Error ? err.message : 'Could not generate invite code.');
+      setInviteGenError(formatUserFriendlyError(err, { action: 'Generating team invite code' }));
     } finally {
       setGeneratingInvite(false);
     }

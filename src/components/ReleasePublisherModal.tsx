@@ -20,6 +20,7 @@ import {
   type AppReleaseConfig,
   type AppReleaseEntry,
 } from '../utils/appReleases';
+import { formatUserFriendlyError } from '../utils/userErrors';
 
 interface ReleasePublisherModalProps {
   open: boolean;
@@ -137,7 +138,7 @@ export default function ReleasePublisherModal({
       const updatedHistory = await listReleaseHistory().catch(() => history);
       setHistory(updatedHistory);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to publish release update.');
+      setError(formatUserFriendlyError(err, { action: 'Publishing release update' }));
     } finally {
       setPublishing(false);
     }
@@ -149,7 +150,7 @@ export default function ReleasePublisherModal({
       await deleteReleaseHistoryEntry(releaseId);
       setHistory((prev) => prev.filter((item) => item.releaseId !== releaseId));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not delete release history entry.');
+      setError(formatUserFriendlyError(err, { action: 'Deleting release history entry' }));
     } finally {
       setDeletingId(null);
     }

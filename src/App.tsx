@@ -52,7 +52,10 @@ import {
   type ReplaceCloudCatalogResult,
   type ResetVerificationProgress,
 } from './utils/cloudSync';
+import { ApiClientError } from './utils/apiClient';
 import {
+  clearAllCachedCatalogs,
+  clearCachedCatalogsForOtherUsers,
   clearCachedWorkspaceCatalog,
   loadCachedWorkspaceCatalog,
   saveCachedWorkspaceCatalog,
@@ -128,7 +131,11 @@ import CatalogView from './components/CatalogView';
 import NotificationsMenu from './components/NotificationsMenu';
 import type { BatchCardCreationItem } from './components/BulkIntakeWorkspace';
 import type { BundleSellItemInput } from './components/SellModeView';
-import type { DailyAuditUiState, WorkbenchTab } from './components/WorkbenchView';
+import type {
+  DailyAuditUiState,
+  ResetCompletionNotice,
+  WorkbenchTab,
+} from './components/WorkbenchView';
 import type { ApproveReviewedCardPayload } from './components/WorkbenchCardReviewPanel';
 import type { ProposalApprovalFailureReport } from './components/WorkbenchPriceProposalsPanel';
 import {
@@ -155,7 +162,9 @@ import {
   type CardVerificationRecord,
   type CustomCardPhotoMap,
   type ServerVerifyResult,
+  type SweepCardOutcome,
   type VerificationOrigin,
+  buildReconciledSweepSummary,
   buildVerificationRecordFromServerResult,
   computeCardVerificationInputFingerprint,
   isCardEligibleForPriceProposal,
@@ -261,9 +270,13 @@ export default function App() {
   );
   const [resettingVerifications, setResettingVerifications] = useState<boolean>(false);
   const [resetProgress, setResetProgress] = useState<ResetVerificationProgress | null>(null);
-  const [resetCompletionNotice, setResetCompletionNotice] = useState<string | null>(null);
+  const [resetCompletionNotice, setResetCompletionNotice] =
+    useState<ResetCompletionNotice | null>(null);
   const [usageSummary, setUsageSummary] = useState<UsageSummary>(() => getTodayUsageSummary());
   const [cardsServerConfirmed, setCardsServerConfirmed] = useState<boolean>(false);
+  const [cachedCopySavedAt, setCachedCopySavedAt] = useState<string | null>(null);
+  const cardsServerConfirmedRef = useRef<boolean>(false);
+  const activeViewerUidRef = useRef<string | null>(null);
   const [workbenchTabRequest, setWorkbenchTabRequest] = useState<WorkbenchTab | undefined>(
     undefined
   );
@@ -586,28 +599,54 @@ export default function App() {
     }, durationMs);
   }, []);
 
-  // Debounce localStorage + IndexedDB serialization so burst Firestore snapshots / rapid edits write once cleanly (Task 3)
-  const persistCatalog = useCallback((next: CardPaxCatalog) => {
-    const ownerTag = cloudUidRef.current || 'offline_user';
-    localDataOwnerRef.current = ownerTag;
-    pendingPersistRef.current = next;
-    if (persistTimerRef.current) {
-      window.clearTimeout(persistTimerRef.current);
-    }
-    persistTimerRef.current = window.setTimeout(() => {
-      const payload = pendingPersistRef.current;
-      pendingPersistRef.current = null;
-      persistTimerRef.current = null;
-      if (!payload) return;
-      void saveCachedWorkspaceCatalog(ownerTag, payload);
-      try {
-        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(payload));
-        localStorage.setItem(LOCAL_OWNER_UID_KEY, ownerTag);
-      } catch {
-        // Large catalogs may exceed localStorage quota; IndexedDB holds the full snapshot safely
+  // Debounce localStorage + user/workspace-scoped IndexedDB serialization (Tasks 3 & 7).
+  // Never overwrites a non-empty cloud catalog cache with `cards: []` before the server confirms 0 cards.
+  const persistCatalog = useCallback(
+    (next: CardPaxCatalog, options?: { immediate?: boolean }) => {
+      const viewerTag = activeViewerUidRef.current || 'offline_user';
+      const ownerTag = cloudUidRef.current || 'offline_user';
+      const isCloudWorkspace = viewerTag !== 'offline_user' && ownerTag !== 'offline_user';
+      if (isCloudWorkspace && next.cards.length === 0 && !cardsServerConfirmedRef.current) {
+        return;
       }
-    }, 250);
-  }, []);
+
+      localDataOwnerRef.current = ownerTag;
+      const flush = (payload: CardPaxCatalog) => {
+        void saveCachedWorkspaceCatalog(viewerTag, ownerTag, payload);
+        if (!isCloudWorkspace) {
+          try {
+            localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(payload));
+            localStorage.setItem(LOCAL_OWNER_UID_KEY, ownerTag);
+          } catch {
+            // Large catalogs may exceed localStorage quota; IndexedDB holds the full snapshot safely
+          }
+        }
+      };
+
+      if (options?.immediate) {
+        if (persistTimerRef.current) {
+          window.clearTimeout(persistTimerRef.current);
+          persistTimerRef.current = null;
+        }
+        pendingPersistRef.current = null;
+        flush(next);
+        return;
+      }
+
+      pendingPersistRef.current = next;
+      if (persistTimerRef.current) {
+        window.clearTimeout(persistTimerRef.current);
+      }
+      persistTimerRef.current = window.setTimeout(() => {
+        const payload = pendingPersistRef.current;
+        pendingPersistRef.current = null;
+        persistTimerRef.current = null;
+        if (!payload) return;
+        flush(payload);
+      }, 250);
+    },
+    []
+  );
 
   // Clears all cached user inventory from memory and browser storage so sign-out / account switching never leaks data
   const clearLocalSessionCache = useCallback(() => {
@@ -615,12 +654,10 @@ export default function App() {
       window.clearTimeout(persistTimerRef.current);
       persistTimerRef.current = null;
     }
-    const priorOwnerTag = localDataOwnerRef.current;
     pendingPersistRef.current = null;
     localDataOwnerRef.current = 'blank';
-    if (priorOwnerTag && priorOwnerTag !== 'blank') {
-      void clearCachedWorkspaceCatalog(priorOwnerTag);
-    }
+    setCachedCopySavedAt(null);
+    void clearAllCachedCatalogs();
     const blank = createBlankCatalog();
     setCatalog(blank);
     setLoadError(null);
@@ -725,6 +762,8 @@ export default function App() {
   // Auth listener (must gate Firestore listeners on authReady + verified user)
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
+      const prevUid = activeViewerUidRef.current;
+      activeViewerUidRef.current = user?.uid ?? null;
       setCloudUser(user);
       if (!user) {
         cloudUidRef.current = null;
@@ -732,7 +771,9 @@ export default function App() {
         stickyCheckedUidRef.current = null;
         resetKnownCloudDocs(null);
         setCloudSyncing(false);
+        cardsServerConfirmedRef.current = true;
         setCardsServerConfirmed(true);
+        setCachedCopySavedAt(null);
         setCloudSyncProgress(null);
         setCloudSyncError(null);
         setWorkspaceOwnerLabel(null);
@@ -745,7 +786,14 @@ export default function App() {
           clearLocalSessionCache();
         }
       } else {
+        // Task 7: Wipe any cached catalogs belonging to a different user immediately on sign-in/switch
+        if (prevUid && prevUid !== user.uid) {
+          clearLocalSessionCache();
+        }
+        void clearCachedCatalogsForOtherUsers(user.uid);
+        cardsServerConfirmedRef.current = false;
         setCardsServerConfirmed(false);
+        setCachedCopySavedAt(null);
         wasSignedInRef.current = true;
         if (lastBetaNoticeUidRef.current !== user.uid) {
           lastBetaNoticeUidRef.current = user.uid;
@@ -821,34 +869,43 @@ export default function App() {
     const connectingAsSelfOwner = !sharedConnection;
 
     async function connectCloudWorkspace() {
+      const viewerUid = cloudUser!.uid;
       setCloudSyncing(true);
+      cardsServerConfirmedRef.current = false;
       setCardsServerConfirmed(false);
+      setCachedCopySavedAt(null);
       setCloudSyncError(null);
       cloudReadyRef.current = false;
       resetKnownCloudDocs(targetWorkspaceUid);
 
       try {
-        // Task 3: Hydrate the cached catalog from IndexedDB for this workspace immediately
-        // so page reloads NEVER flash an empty catalog while Firestore sync is settling.
-        const cachedEntry = await loadCachedWorkspaceCatalog(targetWorkspaceUid);
-        const cachedForWorkspace = cachedEntry?.catalog ?? null;
-        if (cancelled) return;
-        if (cachedForWorkspace && cachedForWorkspace.cards.length > 0) {
-          localDataOwnerRef.current = targetWorkspaceUid;
-          catalogRef.current = cachedForWorkspace;
-          setCatalog(cachedForWorkspace);
+        let cachedForWorkspace: CardPaxCatalog | null = null;
+
+        // Tasks 3 & 7: For the owner's own workspace, hydrate the user+workspace scoped local
+        // catalog cache immediately before Firestore resolves. For shared workspaces, membership
+        // MUST be verified as active FIRST before any cached copy is hydrated.
+        if (connectingAsSelfOwner) {
+          const cachedEntry = await loadCachedWorkspaceCatalog(viewerUid, targetWorkspaceUid);
+          if (cancelled) return;
+          if (cachedEntry && cachedEntry.catalog.cards.length > 0) {
+            cachedForWorkspace = cachedEntry.catalog;
+            localDataOwnerRef.current = targetWorkspaceUid;
+            catalogRef.current = cachedEntry.catalog;
+            setCatalog(cachedEntry.catalog);
+            setCachedCopySavedAt(cachedEntry.savedAt);
+          }
         }
 
         // Restore sticky invite-code connection from Firestore on fresh browsers/devices
         // before defaulting into the user's personal workspace.
-        if (!sharedConnection && stickyCheckedUidRef.current !== cloudUser!.uid) {
-          stickyCheckedUidRef.current = cloudUser!.uid;
-          const stickyConn = await loadUserActiveSharedWorkspace(cloudUser!.uid);
+        if (!sharedConnection && stickyCheckedUidRef.current !== viewerUid) {
+          stickyCheckedUidRef.current = viewerUid;
+          const stickyConn = await loadUserActiveSharedWorkspace(viewerUid);
           if (cancelled) return;
-          if (stickyConn && stickyConn.workspaceOwnerId !== cloudUser!.uid) {
+          if (stickyConn && stickyConn.workspaceOwnerId !== viewerUid) {
             const stickyMembership = await verifyMembershipStatus(
               stickyConn.workspaceOwnerId,
-              cloudUser!.uid
+              viewerUid
             );
             if (cancelled) return;
             if (stickyMembership && stickyMembership.active) {
@@ -865,20 +922,22 @@ export default function App() {
               });
               return;
             }
-            // Membership was revoked or removed; clear stale sticky link in Firestore
+            // Membership was revoked or removed; purge stale local cache & sticky link
+            void clearCachedWorkspaceCatalog(viewerUid, stickyConn.workspaceOwnerId);
             await saveUserActiveSharedWorkspace(cloudUser!, null);
             if (cancelled) return;
           }
         }
 
         if (sharedConnection) {
-          stickyCheckedUidRef.current = cloudUser!.uid;
+          stickyCheckedUidRef.current = viewerUid;
           const membership = await verifyMembershipStatus(
             sharedConnection.workspaceOwnerId,
-            cloudUser!.uid
+            viewerUid
           );
           if (cancelled) return;
           if (!membership || !membership.active) {
+            void clearCachedWorkspaceCatalog(viewerUid, sharedConnection.workspaceOwnerId);
             saveSharedWorkspaceConnection(null);
             await saveUserActiveSharedWorkspace(cloudUser!, null);
             if (cancelled) return;
@@ -890,6 +949,21 @@ export default function App() {
             );
             return;
           }
+
+          // Membership confirmed active — now safely hydrate user+workspace scoped cached catalog!
+          const sharedCachedEntry = await loadCachedWorkspaceCatalog(
+            viewerUid,
+            sharedConnection.workspaceOwnerId
+          );
+          if (cancelled) return;
+          if (sharedCachedEntry && sharedCachedEntry.catalog.cards.length > 0) {
+            cachedForWorkspace = sharedCachedEntry.catalog;
+            localDataOwnerRef.current = targetWorkspaceUid;
+            catalogRef.current = sharedCachedEntry.catalog;
+            setCatalog(sharedCachedEntry.catalog);
+            setCachedCopySavedAt(sharedCachedEntry.savedAt);
+          }
+
           const effectiveConn: SharedWorkspaceConnection =
             membership.role !== sharedConnection.role
               ? { ...sharedConnection, role: membership.role }
@@ -1003,7 +1077,9 @@ export default function App() {
                   schema: profile.schema || base.schema,
                   counters: restoredCounters,
                 };
-                persistCatalog(next);
+                if (next.cards.length > 0 || cardsServerConfirmedRef.current) {
+                  persistCatalog(next);
+                }
                 return next;
               });
 
@@ -1055,6 +1131,13 @@ export default function App() {
               if (meta.fromCache && remoteCards.length === 0 && hasCachedCards) {
                 return;
               }
+              if (!meta.fromCache) {
+                cardsServerConfirmedRef.current = true;
+                setCardsServerConfirmed(true);
+                setCachedCopySavedAt(null);
+                setCloudSyncing(false);
+                setCloudSyncError(null);
+              }
               setCatalog((prev) => {
                 const base: CardPaxCatalog = prev ?? {
                   schema: 'cardpax-inventory-v1',
@@ -1066,13 +1149,12 @@ export default function App() {
                   ...base,
                   cards: remoteCards,
                 };
-                persistCatalog(next);
+                // Immediately save non-empty catalogs (or server-confirmed empty catalogs) to IndexedDB
+                if (remoteCards.length > 0 || !meta.fromCache) {
+                  persistCatalog(next, { immediate: true });
+                }
                 return next;
               });
-              if (!meta.fromCache) {
-                setCardsServerConfirmed(true);
-                setCloudSyncing(false);
-              }
             },
             onBulkBoxes: (remoteBoxes) => {
               setCatalog((prev) => {
@@ -1086,7 +1168,9 @@ export default function App() {
                   ...base,
                   bulk_boxes: remoteBoxes,
                 };
-                persistCatalog(next);
+                if (next.cards.length > 0 || cardsServerConfirmedRef.current) {
+                  persistCatalog(next);
+                }
                 return next;
               });
             },
@@ -1104,9 +1188,11 @@ export default function App() {
             },
           },
           (err) => {
+            // Task 7: Never mark cached data as server-confirmed when a live read fails.
             console.error('Cloud listener error:', err);
             setCloudSyncing(false);
-            setCardsServerConfirmed(true);
+            cardsServerConfirmedRef.current = false;
+            setCardsServerConfirmed(false);
             setCloudSyncError(
               formatUserFriendlyError(err, { action: 'Live cloud connection' })
             );
@@ -1115,9 +1201,11 @@ export default function App() {
         );
       } catch (err) {
         if (!cancelled) {
+          // Task 7: Never mark cached data as server-confirmed when workspace connection fails.
           console.error('Cloud workspace init failed:', err);
           setCloudSyncing(false);
-          setCardsServerConfirmed(true);
+          cardsServerConfirmedRef.current = false;
+          setCardsServerConfirmed(false);
           const friendly = formatUserFriendlyError(err, {
             action: 'Connecting to your cloud workspace',
           });
@@ -2009,20 +2097,21 @@ export default function App() {
       existing?: CardVerificationRecord,
       origin: VerificationOrigin = 'daily_check'
     ): CardVerificationRecord => {
-      const candidate = buildVerificationRecordFromServerResult(
+      const built = buildVerificationRecordFromServerResult(
         card,
         result,
         existing,
         new Date().toISOString(),
-        {
-          origin,
-          inputFingerprint: computeCardVerificationInputFingerprint(card, {
-            pairedUrl: existing?.pairedUrl ?? null,
-            manualOverride: existing?.manualOverride,
-            setMappings: setMappingsRef.current,
-          }),
-        }
+        { origin }
       );
+      const candidate: CardVerificationRecord = {
+        ...built,
+        inputFingerprint: computeCardVerificationInputFingerprint(card, {
+          pairedUrl: built.pairedUrl ?? null,
+          manualOverride: built.manualOverride,
+          setMappings: setMappingsRef.current,
+        }),
+      };
       if (
         existing &&
         areVerificationsContentEqual(existing, candidate, { includeLastCheckedAt: false })
@@ -2579,19 +2668,21 @@ export default function App() {
     });
     try {
       let deletedCount = localKnownCount;
+      let isCloudReset = false;
       let serverConfirmed = false;
       let resetAtIso = new Date().toISOString();
 
       if (cloudReadyRef.current && cloudUidRef.current) {
+        isCloudReset = true;
         const res = await clearWorkspaceVerifications(cloudUidRef.current, {
           onProgress: (p) => setResetProgress(p),
         });
         deletedCount = res.deletedCount;
-        serverConfirmed = res.verifiedServerCount === 0;
+        serverConfirmed = res.serverConfirmed;
         resetAtIso = res.resetAt;
-        if (res.verifiedServerCount > 0) {
+        if (res.verifiedServerCount !== null && res.verifiedServerCount > 0) {
           throw new Error(
-            `Verification reset incomplete: ${res.verifiedServerCount} verification records still remain on server.`
+            `Verification reset incomplete: ${res.verifiedServerCount.toLocaleString()} verification records still remain on server.`
           );
         }
       }
@@ -2603,15 +2694,20 @@ export default function App() {
       setCardVerifications({});
       saveCardVerifications({});
 
-      const summaryMsg = serverConfirmed
-        ? `Reset complete — cleared ${deletedCount.toLocaleString()} verification records (0 remaining on server, 0 cards modified).`
+      const isConfirmed = !isCloudReset || serverConfirmed;
+      const summaryMsg = isCloudReset
+        ? serverConfirmed
+          ? `Reset complete — cleared ${deletedCount.toLocaleString()} verification records (0 remaining on server, 0 cards modified).`
+          : `Cleared ${deletedCount.toLocaleString()} verification records locally, but the server could not confirm 0 remaining. Reload and check Workbench before running another sweep (0 cards modified).`
         : `Reset complete — cleared ${deletedCount.toLocaleString()} local verification records (0 cards modified).`;
 
-      setResetCompletionNotice(summaryMsg);
-      showToast(summaryMsg);
+      setResetCompletionNotice({ message: summaryMsg, confirmed: isConfirmed });
+      showToast(summaryMsg, isConfirmed ? 'success' : 'error');
       pushNotification({
-        type: 'success',
-        title: 'Verification State Reset Complete',
+        type: isConfirmed ? 'success' : 'warning',
+        title: isConfirmed
+          ? 'Verification State Reset Complete'
+          : 'Verification Reset Unconfirmed on Server',
         message: summaryMsg,
         actionView: 'workbench',
         actionLabel: 'Open Workbench',
@@ -2688,7 +2784,9 @@ export default function App() {
       const currentPhotos = customPhotosRef.current;
       const currentMappings = setMappingsRef.current;
 
-      // Partition candidates into: manual-photo skips, fresh staleness-window skips, and cards to verify
+      // Partition candidates into: manual-photo skips, fresh staleness-window skips, and cards to verify.
+      // Task 2: Every candidate card receives exactly ONE mutually-exclusive outcome in `outcomesByCardId`.
+      const outcomesByCardId: Record<string, SweepCardOutcome> = {};
       const toVerify: CardRecord[] = [];
       let skippedManualCount = 0;
       let skippedFreshCount = 0;
@@ -2698,6 +2796,7 @@ export default function App() {
         const hasCustomPhoto = Boolean(currentPhotos[card.id]);
         if (existing?.manualOverride && hasCustomPhoto && !existing.pairedUrl) {
           skippedManualCount += 1;
+          outcomesByCardId[card.id] = 'skipped_manual';
           continue;
         }
         if (
@@ -2708,6 +2807,7 @@ export default function App() {
           })
         ) {
           skippedFreshCount += 1;
+          outcomesByCardId[card.id] = 'skipped_fresh';
           continue;
         }
         toVerify.push(card);
@@ -2736,38 +2836,51 @@ export default function App() {
       const verificationUpdates: CardVerificationMap = {};
       let completed = skippedManualCount + skippedFreshCount;
       let abortedByReset = false;
-      let networkErrorCount = 0;
 
-      // Split `toVerify` into 20-card server batches and run up to 3 batch calls in parallel
-      const BATCH_SIZE = 20;
-      const BATCH_CONCURRENCY = 3;
-      const batches: CardRecord[][] = [];
-      for (let i = 0; i < toVerify.length; i += BATCH_SIZE) {
-        batches.push(toVerify.slice(i, i + BATCH_SIZE));
-      }
+      const sleepMs = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
-      let nextBatchIdx = 0;
-      const runWorker = async () => {
-        while (!abortedByReset) {
-          const batchIdx = nextBatchIdx++;
-          if (batchIdx >= batches.length) break;
+      const applyCardResult = (card: CardRecord, res: ServerVerifyResult | undefined): boolean => {
+        if (!res || res.timedOut) {
+          return false;
+        }
+        const existing = currentVerifications[card.id];
+        const hasCustomPhoto = Boolean(currentPhotos[card.id]);
 
-          // Periodically check for cross-device / local verification resets
-          if (batchIdx > 0 && batchIdx % 2 === 0) {
-            const resetMidRun = await checkWasVerificationResetSince(
-              sweepStartedAt,
-              initialResetAt,
-              initialLocalEpoch
-            );
-            if (resetMidRun) {
-              abortedByReset = true;
-              break;
-            }
+        if (existing?.manualOverride && hasCustomPhoto && res.status !== 'verified') {
+          const candidate: CardVerificationRecord = {
+            ...existing,
+            lastCheckedAt: new Date().toISOString(),
+            waterfallLog: res.waterfallLog,
+            origin: existing.origin ?? 'daily_check',
+          };
+          if (
+            !areVerificationsContentEqual(existing, candidate, { includeLastCheckedAt: false })
+          ) {
+            verificationUpdates[card.id] = candidate;
           }
+          outcomesByCardId[card.id] = 'skipped_manual';
+          return true;
+        }
 
-          const batchCards = batches[batchIdx];
+        const nextRec = toVerificationRecord(card, res, existing, 'daily_check');
+        if (nextRec !== existing) {
+          verificationUpdates[card.id] = nextRec;
+        }
+        if (nextRec.status === 'needs_review') {
+          outcomesByCardId[card.id] = 'needs_review';
+        } else if (nextRec.status === 'verified' || nextRec.status === 'manual_approved') {
+          outcomesByCardId[card.id] = 'verified';
+        } else {
+          outcomesByCardId[card.id] = 'unverified';
+        }
+        return true;
+      };
+
+      const fetchBatchWithBackoff = async (batchCards: CardRecord[]) => {
+        const MAX_RATE_LIMIT_RETRIES = 2;
+        for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt += 1) {
           try {
-            const batchOutputs = await verifyCardsBatchViaServer(
+            return await verifyCardsBatchViaServer(
               batchCards.map((card) => {
                 const existing = currentVerifications[card.id];
                 return {
@@ -2778,58 +2891,107 @@ export default function App() {
               }),
               { setMappings: currentMappings }
             );
-            const batchResults = new Map<string, ServerVerifyResult>();
-            for (const out of batchOutputs) {
-              if (out.result) {
-                batchResults.set(out.cardId, out.result);
-              }
-            }
-
-            for (const card of batchCards) {
-              const res = batchResults.get(card.id);
-              if (!res) {
-                networkErrorCount += 1;
-                continue;
-              }
-              const existing = currentVerifications[card.id];
-              const hasCustomPhoto = Boolean(currentPhotos[card.id]);
-
-              if (existing?.manualOverride && hasCustomPhoto && res.status !== 'verified') {
-                const candidate: CardVerificationRecord = {
-                  ...existing,
-                  lastCheckedAt: new Date().toISOString(),
-                  waterfallLog: res.waterfallLog,
-                  origin: existing.origin ?? 'daily_check',
-                };
-                if (
-                  !areVerificationsContentEqual(existing, candidate, { includeLastCheckedAt: false })
-                ) {
-                  verificationUpdates[card.id] = candidate;
-                }
-                skippedManualCount += 1;
-              } else {
-                const nextRec = toVerificationRecord(card, res, existing, 'daily_check');
-                if (nextRec !== existing) {
-                  verificationUpdates[card.id] = nextRec;
-                }
-              }
-            }
           } catch (err) {
-            console.warn('Batch verification chunk failed:', err);
-            networkErrorCount += batchCards.length;
-          } finally {
-            completed += batchCards.length;
-            setDailyAudit((prev) => ({
-              ...prev,
-              current: Math.min(candidates.length, completed),
-            }));
+            if (
+              err instanceof ApiClientError &&
+              err.httpStatus === 429 &&
+              attempt < MAX_RATE_LIMIT_RETRIES &&
+              !abortedByReset
+            ) {
+              const waitSec = Math.max(1, Math.min(15, err.retryAfterSeconds ?? 5));
+              await sleepMs(waitSec * 1000);
+              continue;
+            }
+            throw err;
           }
         }
+        return [];
       };
 
-      const workerCount = Math.min(BATCH_CONCURRENCY, Math.max(1, batches.length));
-      if (batches.length > 0) {
-        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      const runPass = async (
+        cardsForPass: CardRecord[],
+        batchSize: number,
+        concurrency: number,
+        updateProgress: boolean
+      ): Promise<CardRecord[]> => {
+        const failedOrTimedOut: CardRecord[] = [];
+        const batches: CardRecord[][] = [];
+        for (let i = 0; i < cardsForPass.length; i += batchSize) {
+          batches.push(cardsForPass.slice(i, i + batchSize));
+        }
+
+        let nextBatchIdx = 0;
+        const runWorker = async () => {
+          while (!abortedByReset) {
+            const batchIdx = nextBatchIdx++;
+            if (batchIdx >= batches.length) break;
+
+            if (batchIdx > 0 && batchIdx % 2 === 0) {
+              const resetMidRun = await checkWasVerificationResetSince(
+                sweepStartedAt,
+                initialResetAt,
+                initialLocalEpoch
+              );
+              if (resetMidRun) {
+                abortedByReset = true;
+                break;
+              }
+            }
+
+            const batchCards = batches[batchIdx];
+            try {
+              const batchOutputs = await fetchBatchWithBackoff(batchCards);
+              const batchResults = new Map<string, ServerVerifyResult>();
+              for (const out of batchOutputs) {
+                if (out.result) {
+                  batchResults.set(out.cardId, out.result);
+                }
+              }
+
+              for (const card of batchCards) {
+                const ok = applyCardResult(card, batchResults.get(card.id));
+                if (!ok) {
+                  failedOrTimedOut.push(card);
+                }
+              }
+            } catch (err) {
+              console.warn('Batch verification chunk failed:', err);
+              for (const card of batchCards) {
+                failedOrTimedOut.push(card);
+              }
+            } finally {
+              if (updateProgress) {
+                completed += batchCards.length;
+                setDailyAudit((prev) => ({
+                  ...prev,
+                  current: Math.min(candidates.length, completed),
+                }));
+              }
+            }
+          }
+        };
+
+        const workerCount = Math.min(concurrency, Math.max(1, batches.length));
+        if (batches.length > 0) {
+          await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+        }
+        return failedOrTimedOut;
+      };
+
+      // Pass 1: Primary 20-card batch sweep
+      const retryCandidates = await runPass(toVerify, 20, 3, true);
+
+      // Pass 2 (Task 1): One bounded retry pass for any timed-out or transiently failed cards
+      if (!abortedByReset && retryCandidates.length > 0) {
+        setDailyAudit((prev) => ({
+          ...prev,
+          phase: 'retrying',
+          current: candidates.length,
+        }));
+        const stillUnreachable = await runPass(retryCandidates, 10, 2, false);
+        for (const card of stillUnreachable) {
+          outcomesByCardId[card.id] = 'timed_out';
+        }
       }
 
       // Final server check right before committing ANY verification records (Task 4)
@@ -2935,51 +3097,65 @@ export default function App() {
         return;
       }
 
-      // Task 2: Compute completion toast & notification strictly from the exact same canonical
-      // settled summary that Workbench renders (1:1 parity guaranteed).
+      // Tasks 1 & 2: Reconciled per-run outcome partition (every checked card counted exactly once;
+      // categories sum identically to candidates.length) + canonical Workbench proposal queue counts.
+      const runSummary = buildReconciledSweepSummary(
+        candidates.map((c) => c.id),
+        outcomesByCardId
+      );
       const settledCatalogCards = catalogRef.current?.cards ?? currentCatalog.cards;
       const settledSummary = summarizeVerificationState(settledCatalogCards, mergedNext);
 
-      const summaryParts = [
-        `${settledSummary.verifiedCount.toLocaleString()} verified`,
-        `${settledSummary.pendingProposalCount.toLocaleString()} pending ${
-          settledSummary.pendingProposalCount === 1 ? 'proposal' : 'proposals'
-        }${
-          settledSummary.flaggedProposalCount > 0
-            ? ` (${settledSummary.flaggedProposalCount.toLocaleString()} flagged, ${settledSummary.safeProposalCount.toLocaleString()} safe)`
-            : ''
-        }`,
+      const outcomeParts = [
+        `${runSummary.verified.toLocaleString()} verified`,
+        `${runSummary.unverified.toLocaleString()} unverified`,
       ];
-      if (settledSummary.unverifiedCount > 0) {
-        summaryParts.push(
-          `${settledSummary.unverifiedCount.toLocaleString()} unverified (kept in Catalog)`
-        );
-      }
-      if (settledSummary.reviewQueueCount > 0) {
-        summaryParts.push(
-          `${settledSummary.reviewQueueCount.toLocaleString()} link ${
-            settledSummary.reviewQueueCount === 1 ? 'review' : 'reviews'
+      if (runSummary.needsReview > 0) {
+        outcomeParts.push(
+          `${runSummary.needsReview.toLocaleString()} link ${
+            runSummary.needsReview === 1 ? 'review' : 'reviews'
           }`
         );
       }
-      if (skippedFreshCount > 0) {
-        summaryParts.push(`${skippedFreshCount.toLocaleString()} fresh skipped`);
+      if (runSummary.skippedFresh > 0) {
+        outcomeParts.push(`${runSummary.skippedFresh.toLocaleString()} fresh skipped`);
       }
-      if (networkErrorCount > 0) {
-        summaryParts.push(`${networkErrorCount.toLocaleString()} lookup timeouts retained`);
+      if (runSummary.skippedManual > 0) {
+        outcomeParts.push(`${runSummary.skippedManual.toLocaleString()} manual photo`);
       }
+      outcomeParts.push(
+        `${runSummary.timedOut.toLocaleString()} timed out${
+          runSummary.timedOut > 0 ? ' (prior retained)' : ''
+        }`
+      );
+
+      const queueText = `${settledSummary.pendingProposalCount.toLocaleString()} pending ${
+        settledSummary.pendingProposalCount === 1 ? 'proposal' : 'proposals'
+      }${
+        settledSummary.flaggedProposalCount > 0
+          ? ` (${settledSummary.safeProposalCount.toLocaleString()} safe, ${settledSummary.flaggedProposalCount.toLocaleString()} flagged)`
+          : ''
+      }`;
+
+      const provisionalNote = runSummary.isProvisional
+        ? ` Provisional queue: ${runSummary.timedOut.toLocaleString()} cards could not be reached after retry and results may change on the next check.`
+        : '';
+
+      const summaryLine = `${runSummary.totalChecked.toLocaleString()} checked (${outcomeParts.join(' · ')}) · Queue: ${queueText}.${provisionalNote}`;
 
       pushNotification({
         type:
-          settledSummary.reviewQueueCount > 0
+          runSummary.isProvisional || settledSummary.reviewQueueCount > 0
             ? 'warning'
             : settledSummary.pendingProposalCount > 0
               ? 'price'
               : 'success',
-        title: isManual
-          ? 'Link & Price Proposal Check Complete'
-          : 'Scheduled Price Proposal Check Complete',
-        message: `${summaryParts.join(' · ')}. All results saved; zero prices were changed automatically.`,
+        title: `${
+          isManual
+            ? 'Link & Price Proposal Check Complete'
+            : 'Scheduled Price Proposal Check Complete'
+        }${runSummary.isProvisional ? ' (Provisional)' : ''}`,
+        message: `${summaryLine} All results saved; zero prices were changed automatically.`,
         actionView:
           settledSummary.pendingProposalCount > 0 || settledSummary.reviewQueueCount > 0
             ? 'workbench'
@@ -2993,7 +3169,10 @@ export default function App() {
       });
 
       if (isManual) {
-        showToast(`Check complete (saved): ${summaryParts.join(', ')}`);
+        showToast(
+          `${runSummary.isProvisional ? 'Check complete (provisional, saved)' : 'Check complete (saved)'}: ${summaryLine}`,
+          runSummary.isProvisional ? 'error' : 'success'
+        );
       }
     },
     [
@@ -3327,41 +3506,16 @@ export default function App() {
     return catalog.cards.filter((c) => isLocatedCard(c) && c.label_status === 'pending').length;
   }, [catalog]);
 
-  const reviewQueueCardIds = useMemo(() => {
-    const ids = new Set<string>();
-    if (!catalog) return ids;
-    for (const c of catalog.cards) {
-      if (isLocatedCard(c) && cardVerifications[c.id]?.status === 'needs_review') {
-        ids.add(c.id);
-      }
-    }
-    return ids;
-  }, [catalog, cardVerifications]);
+  // Task 6: Single canonical verification evaluator shared across header badges,
+  // NotificationsMenu, CatalogView filters, WorkbenchView, and Daily Check summaries.
+  const verificationSummary = useMemo(
+    () => summarizeVerificationState(catalog?.cards ?? [], cardVerifications),
+    [catalog, cardVerifications]
+  );
 
-  const unverifiedCardIds = useMemo(() => {
-    const ids = new Set<string>();
-    if (!catalog) return ids;
-    for (const c of catalog.cards) {
-      if (isLocatedCard(c) && cardVerifications[c.id]?.status === 'unverified') {
-        ids.add(c.id);
-      }
-    }
-    return ids;
-  }, [catalog, cardVerifications]);
-
-  const pendingProposalCount = useMemo(() => {
-    if (!catalog) return 0;
-    let count = 0;
-    for (const c of catalog.cards) {
-      if (!isCardEligibleForPriceProposal(c)) continue;
-      const rec = cardVerifications[c.id];
-      if (!rec || rec.proposalStatus !== 'pending') continue;
-      if (resolveEffectiveProposalEvaluation(c, rec) !== null) {
-        count += 1;
-      }
-    }
-    return count;
-  }, [catalog, cardVerifications]);
+  const reviewQueueCardIds = verificationSummary.reviewQueueCardIds;
+  const unverifiedCardIds = verificationSummary.unverifiedCardIds;
+  const pendingProposalCount = verificationSummary.pendingProposalCount;
 
   const workbenchAlerts = useMemo(() => {
     if (!catalog) {
@@ -3374,9 +3528,17 @@ export default function App() {
       totalLabelAlertCount: analysis.totalLabelAlertCount,
       pendingPriceIds: new Set(analysis.pendingPriceLabels.map((i) => i.card.id)),
       totalBadgeCount:
-        analysis.totalLabelAlertCount + reviewQueueCardIds.size + pendingProposalCount,
+        analysis.totalLabelAlertCount +
+        verificationSummary.reviewQueueCount +
+        verificationSummary.pendingProposalCount,
     };
-  }, [catalog, priceLabelNotices, reviewQueueCardIds, pendingProposalCount, pricingRules]);
+  }, [
+    catalog,
+    priceLabelNotices,
+    verificationSummary.reviewQueueCount,
+    verificationSummary.pendingProposalCount,
+    pricingRules,
+  ]);
 
   const openWorkbenchReview = useCallback(() => {
     setWorkbenchTabRequest('review');
@@ -3720,7 +3882,13 @@ export default function App() {
                 <>
                   <span className="text-[var(--pm-ink-muted)]">·</span>
                   <span className="font-mono text-[11px] font-semibold text-[var(--pm-accent)]">
-                    Syncing live catalog...
+                    {cachedCopySavedAt
+                      ? `Syncing live catalog · showing saved copy from ${new Date(
+                          cachedCopySavedAt
+                        ).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                      : cloudSyncError
+                        ? 'Cloud sync paused (offline/error)'
+                        : 'Syncing live catalog...'}
                   </span>
                 </>
               )}

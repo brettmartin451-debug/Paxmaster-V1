@@ -9,6 +9,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { formatUserFriendlyError } from '../utils/userErrors';
 
 interface WipeDatabaseModalProps {
   open: boolean;
@@ -63,11 +64,7 @@ export default function WipeDatabaseModal({
       await onConfirmWipe();
       setWipedDone(true);
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Could not wipe your database right now. Please try again.'
-      );
+      setError(formatUserFriendlyError(err, { action: 'Wiping database' }));
     } finally {
       setWiping(false);
     }

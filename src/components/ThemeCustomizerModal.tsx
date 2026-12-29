@@ -9,6 +9,7 @@ import {
   type ThemePreferences,
   type WallpaperId,
 } from '../utils/theme';
+import { formatUserFriendlyError } from '../utils/userErrors';
 
 interface ThemeCustomizerModalProps {
   prefs: ThemePreferences;
@@ -93,7 +94,7 @@ export default function ThemeCustomizerModal({
         customWallpaperDataUrl: compressed,
       });
     } catch (err) {
-      setUploadError(err instanceof Error ? err.message : 'Could not load custom wallpaper.');
+      setUploadError(formatUserFriendlyError(err, { action: 'Loading custom wallpaper' }));
     } finally {
       setUploading(false);
     }

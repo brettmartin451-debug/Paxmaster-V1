@@ -5,10 +5,12 @@
  */
 
 const USAGE_STORAGE_KEY = 'paxmaster_daily_usage_v1';
+const USAGE_RESET_META_KEY = 'paxmaster_daily_usage_reset_v1';
 const THRESHOLD_STORAGE_KEY = 'paxmaster_usage_threshold_v1';
 const THRESHOLD_DISMISSED_KEY = 'paxmaster_usage_threshold_dismissed_v1';
 
-// Standard Google Cloud Firestore pay-as-you-go rates (USD per 100,000 operations)
+// Standard Google Cloud Firestore pay-as-you-go rates (USD per 100,000 operations).
+// Used only as a rough upper-bound reference; Firestore Enterprise edition billing differs.
 export const FIRESTORE_RATE_PER_100K = {
   read: 0.06,
   write: 0.18,
@@ -16,7 +18,7 @@ export const FIRESTORE_RATE_PER_100K = {
 } as const;
 
 export interface DailyUsageBucket {
-  dateKey: string; // YYYY-MM-DD in America/Los_Angeles (matches Firestore billing reset)
+  dateKey: string; // YYYY-MM-DD in America/Los_Angeles (Pacific Time billing day)
   workspaceId: string;
   reads: number;
   writes: number;
@@ -31,6 +33,7 @@ export interface UsageSummary extends DailyUsageBucket {
   dailyThreshold: number | null;
   thresholdExceeded: boolean;
   thresholdDismissedToday: boolean;
+  lastResetAtIso: string | null;
 }
 
 type UsageListener = (summary: UsageSummary) => void;
@@ -57,6 +60,55 @@ export function getBillingDateKey(now: Date = new Date()): string {
     // fallback below
   }
   return now.toISOString().slice(0, 10);
+}
+
+/**
+ * Formats an ISO timestamp in Pacific Time (e.g. "08:14 AM PT") so reset notices
+ * match the Pacific Time billing day regardless of the user's local timezone.
+ */
+export function formatPacificTimeShort(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  try {
+    const formatted = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Los_Angeles',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    }).format(date);
+    return `${formatted} PT`;
+  } catch {
+    return `${date.toISOString().slice(11, 16)} UTC`;
+  }
+}
+
+function getResetMetaStore(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(USAGE_RESET_META_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, string>;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {};
+}
+
+function persistResetMetaStore(store: Record<string, string>): void {
+  try {
+    const keys = Object.keys(store).sort();
+    if (keys.length > 28) {
+      for (const oldKey of keys.slice(0, keys.length - 28)) {
+        delete store[oldKey];
+      }
+    }
+    localStorage.setItem(USAGE_RESET_META_KEY, JSON.stringify(store));
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 function getStorageStore(): Record<string, DailyUsageBucket> {
@@ -191,6 +243,9 @@ export function getTodayUsageSummary(
   const thresholdExceeded =
     dailyThreshold !== null && totalFirestoreOps >= dailyThreshold;
 
+  const resetMeta = getResetMetaStore();
+  const lastResetAtIso = resetMeta[bucketKey(ws, dateKey)] || null;
+
   return {
     ...bucket,
     totalFirestoreOps,
@@ -202,6 +257,7 @@ export function getTodayUsageSummary(
     dailyThreshold,
     thresholdExceeded,
     thresholdDismissedToday: isThresholdNoticeDismissedToday(ws, dateKey),
+    lastResetAtIso,
   };
 }
 
@@ -249,18 +305,26 @@ export function recordFirestoreUsage(
 
 export function resetTodayUsageCounters(
   workspaceId: string = activeWorkspaceId
-): void {
+): string {
   const ws = (workspaceId || '').trim() || 'default';
   const dateKey = getBillingDateKey();
+  const key = bucketKey(ws, dateKey);
   const store = getStorageStore();
-  delete store[bucketKey(ws, dateKey)];
+  delete store[key];
   persistStorageStore(store);
+
+  const resetAtIso = new Date().toISOString();
+  const resetMeta = getResetMetaStore();
+  resetMeta[key] = resetAtIso;
+  persistResetMetaStore(resetMeta);
+
   try {
     localStorage.removeItem(`${THRESHOLD_DISMISSED_KEY}:${ws}`);
   } catch {
     // ignore
   }
   notifyListeners();
+  return resetAtIso;
 }
 
 function notifyListeners(): void {

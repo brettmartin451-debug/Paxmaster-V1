@@ -45,6 +45,7 @@ import {
   type UserAccessRole,
 } from './workspaceAccess';
 import { getAuthAndAppCheckHeaders } from './apiClient';
+import { markFirestoreCacheObserved } from './localCatalogCache';
 import { recordFirestoreUsage } from './usageTracker';
 import { formatUserFriendlyError } from './userErrors';
 
@@ -2054,6 +2055,9 @@ export function subscribeToCloudWorkspace(
       (snap) => {
         const fromCache = snap.metadata.fromCache;
         const hasPendingWrites = snap.metadata.hasPendingWrites;
+        if (fromCache && snap.size > 0) {
+          markFirestoreCacheObserved(true);
+        }
         const isServerSyncedComplete = !fromCache && snap.size < LIVE_CARDS_LIMIT;
         const wasLiveSynced = knownDocs.cardsLiveSynced;
         if (!fromCache) {
@@ -3547,18 +3551,21 @@ export interface ResetVerificationProgress {
 
 export interface ResetVerificationStateResult {
   deletedCount: number;
-  verifiedServerCount: number;
+  verifiedServerCount: number | null;
+  serverConfirmed: boolean;
   resetAt: string;
   via: 'server' | 'client';
 }
 
 /**
- * Owner / Co-Owner verification-state reset (Task 8):
- * 1. First tries the fast server-side bulk delete endpoint (`POST /api/workspace/reset-verifications`)
+ * Owner / Co-Owner verification-state reset (Task 10):
+ * 1. First tries the optional server-side bulk delete endpoint (`POST /api/workspace/reset-verifications`)
  *    which verifies Owner/Co-Owner access, stamps `verificationResetAt`, deletes in 500-op batches,
- *    and streams live `{ deleted, remaining, total }` progress.
- * 2. If server Admin IAM isn't enabled yet (HTTP 503 fallbackToClient), seamlessly falls back to
- *    fast client-side 500-op batched deletes with the exact same live `remaining` progress callback.
+ *    and streams live `{ type, deleted, remaining, total, done, resetAt }` progress.
+ *    Requires BOTH an explicit terminal `done` event AND a successful server count read-back
+ *    confirming 0 remaining before marking `serverConfirmed: true`.
+ * 2. If server bulk delete is unavailable or its stream closes without a terminal `done` event,
+ *    falls back to client-side 500-op batched deletes with live `remaining` progress and server count read-back.
  * NEVER reads, modifies, or deletes any card documents, bulk boxes, counters, or custom photos.
  */
 export async function clearWorkspaceVerifications(
@@ -3572,7 +3579,9 @@ export async function clearWorkspaceVerifications(
   }
   ensureKnownUid(workspaceOwnerId);
 
-  // Path 1: Fast server-side streaming bulk delete
+  let serverPartialDeleted = 0;
+
+  // Path 1: Optional server-side streaming bulk delete
   try {
     const securityHeaders = await getAuthAndAppCheckHeaders();
     const res = await fetch('/api/workspace/reset-verifications', {
@@ -3591,71 +3600,98 @@ export async function clearWorkspaceVerifications(
       let serverDeleted = 0;
       let serverResetAt = new Date().toISOString();
       let streamError: string | null = null;
+      let receivedTerminalDone = false;
+
+      const processLine = (rawLine: string) => {
+        const trimmed = rawLine.trim();
+        if (!trimmed) return;
+        try {
+          const evt = JSON.parse(trimmed) as {
+            type?: string;
+            done?: boolean;
+            deleted?: number;
+            remaining?: number;
+            total?: number;
+            resetAt?: string;
+            error?: string;
+          };
+          if (evt.error || evt.type === 'error') {
+            streamError =
+              evt.error || 'Verification reset was interrupted on the server. Please retry.';
+            return;
+          }
+          if (typeof evt.resetAt === 'string') {
+            serverResetAt = evt.resetAt;
+          }
+          if (typeof evt.deleted === 'number') {
+            serverDeleted = evt.deleted;
+            serverPartialDeleted = Math.max(serverPartialDeleted, evt.deleted);
+            options?.onProgress?.({
+              deleted: evt.deleted,
+              remaining: Math.max(0, evt.remaining ?? 0),
+              total: Math.max(evt.total ?? evt.deleted, evt.deleted),
+              via: 'server',
+            });
+          }
+          if (evt.type === 'done' || (evt.done === true && !evt.error)) {
+            receivedTerminalDone = true;
+          }
+        } catch {
+          // ignore malformed progress line
+        }
+      };
 
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          buffer += decoder.decode();
+          break;
+        }
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() ?? '';
         for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          try {
-            const evt = JSON.parse(trimmed) as {
-              deleted?: number;
-              remaining?: number;
-              total?: number;
-              resetAt?: string;
-              error?: string;
-            };
-            if (evt.error) {
-              streamError = evt.error;
-              continue;
-            }
-            if (typeof evt.resetAt === 'string') {
-              serverResetAt = evt.resetAt;
-            }
-            if (typeof evt.deleted === 'number') {
-              serverDeleted = evt.deleted;
-              options?.onProgress?.({
-                deleted: evt.deleted,
-                remaining: Math.max(0, evt.remaining ?? 0),
-                total: Math.max(evt.total ?? evt.deleted, evt.deleted),
-                via: 'server',
-              });
-            }
-          } catch {
-            // ignore malformed progress line
-          }
+          processLine(line);
         }
+      }
+      if (buffer.trim()) {
+        processLine(buffer);
       }
 
       if (streamError) {
         throw new Error(streamError);
       }
 
-      recordFirestoreUsage({ deletes: serverDeleted }, workspaceOwnerId);
-      knownDocs.verifications.clear();
-      knownDocs.verificationSnapshots.clear();
+      if (receivedTerminalDone) {
+        recordFirestoreUsage({ deletes: serverDeleted }, workspaceOwnerId);
+        knownDocs.verifications.clear();
+        knownDocs.verificationSnapshots.clear();
 
-      let verifiedServerCount = 0;
-      try {
-        const colRef = collection(db, 'users', workspaceOwnerId, 'verifications');
-        const countSnap = await getCountFromServer(
-          query(colRef, where('ownerId', '==', workspaceOwnerId))
-        );
-        verifiedServerCount = countSnap.data().count;
-      } catch {
-        verifiedServerCount = 0;
+        let verifiedServerCount: number | null = null;
+        try {
+          const colRef = collection(db, 'users', workspaceOwnerId, 'verifications');
+          const countSnap = await getCountFromServer(
+            query(colRef, where('ownerId', '==', workspaceOwnerId))
+          );
+          verifiedServerCount = countSnap.data().count;
+        } catch {
+          // Do NOT assume 0 when count read-back fails (Task 10)
+          verifiedServerCount = null;
+        }
+
+        return {
+          deletedCount: serverDeleted,
+          verifiedServerCount,
+          serverConfirmed: verifiedServerCount === 0,
+          resetAt: serverResetAt,
+          via: 'server',
+        };
       }
-
-      return {
-        deletedCount: serverDeleted,
-        verifiedServerCount,
-        resetAt: serverResetAt,
-        via: 'server',
-      };
+      // Stream closed without an explicit terminal `done` event — do NOT claim completion;
+      // fall through to client-side batched cleanup to finish and positively confirm 0 remaining.
+      console.warn(
+        '[ResetVerifications] Server reset stream ended without terminal done event; continuing via client batched cleanup.'
+      );
     }
 
     if (res.status === 401 || res.status === 403 || res.status === 429) {
@@ -3667,20 +3703,21 @@ export async function clearWorkspaceVerifications(
         )
       );
     }
-    // 503 fallbackToClient or non-streamable response falls through to fast 500-op client batch delete
+    // 503 fallbackToClient or incomplete stream falls through to client 500-op batch delete
   } catch (err) {
-    // Re-throw explicit permission/auth/rate-limit errors; fall back on server-unavailable
+    // Re-throw explicit permission/auth/rate-limit/stream-interrupted errors; fall back on server-unavailable
     if (
       err instanceof Error &&
       (err.message.includes('permission') ||
         err.message.includes('sign-in') ||
-        err.message.includes('Too many'))
+        err.message.includes('Too many') ||
+        err.message.includes('interrupted'))
     ) {
       throw err;
     }
   }
 
-  // Path 2: Fast client-side 500-op batched delete with live remaining progress
+  // Path 2: Client-side 500-op batched delete with live remaining progress & positive server read-back
   const resetAt = new Date().toISOString();
   const sharedMetaPath = `users/${workspaceOwnerId}/meta/workspace`;
   try {
@@ -3706,37 +3743,49 @@ export async function clearWorkspaceVerifications(
   }
 
   options?.onProgress?.({
-    deleted: 0,
+    deleted: serverPartialDeleted,
     remaining: totalEstimate,
-    total: totalEstimate,
+    total: serverPartialDeleted + totalEstimate,
     via: 'client',
   });
 
-  const deletedCount = await deleteAllOwnerSubcollectionDocs(
+  const clientDeletedCount = await deleteAllOwnerSubcollectionDocs(
     workspaceOwnerId,
     'verifications',
     {
       totalEstimate,
       onProgress: (deleted, remaining, total) => {
-        options?.onProgress?.({ deleted, remaining, total, via: 'client' });
+        options?.onProgress?.({
+          deleted: serverPartialDeleted + deleted,
+          remaining,
+          total: serverPartialDeleted + total,
+          via: 'client',
+        });
       },
     }
   );
   knownDocs.verifications.clear();
   knownDocs.verificationSnapshots.clear();
 
-  let verifiedServerCount = 0;
+  let verifiedServerCount: number | null = null;
   try {
     const colRef = collection(db, 'users', workspaceOwnerId, 'verifications');
     const countSnap = await getCountFromServer(
       query(colRef, where('ownerId', '==', workspaceOwnerId))
     );
     verifiedServerCount = countSnap.data().count;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, `users/${workspaceOwnerId}/verifications`);
+  } catch {
+    // Do NOT claim server-confirmed 0 when count read-back fails (Task 10)
+    verifiedServerCount = null;
   }
 
-  return { deletedCount, verifiedServerCount, resetAt, via: 'client' };
+  return {
+    deletedCount: serverPartialDeleted + clientDeletedCount,
+    verifiedServerCount,
+    serverConfirmed: verifiedServerCount === 0,
+    resetAt,
+    via: 'client',
+  };
 }
 
 // ---- Live Shared Workspace Invites & Team Member Management ----

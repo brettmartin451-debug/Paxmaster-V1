@@ -57,12 +57,18 @@ import {
   type UserAccessRole,
 } from '../utils/workspaceAccess';
 import {
+  formatPacificTimeShort,
   getTodayUsageSummary,
   resetTodayUsageCounters,
   setDailyOpThreshold,
   subscribeToUsageSummary,
   type UsageSummary,
 } from '../utils/usageTracker';
+import {
+  getLocalCatalogCacheStatus,
+  subscribeToLocalCatalogCacheStatus,
+  type LocalCatalogCacheStatus,
+} from '../utils/localCatalogCache';
 import { getAppCheckClientStatus, isPersistentLocalCacheActive } from '../firebase';
 import { authedApiFetch } from '../utils/apiClient';
 import { formatUserFriendlyError } from '../utils/userErrors';
@@ -141,8 +147,11 @@ export default function HelpCenterModal({
   const [joinError, setJoinError] = useState<string | null>(null);
   const [joinSuccess, setJoinSuccess] = useState<string | null>(null);
 
-  // Usage & Safety state (Tasks 10 & 12)
+  // Usage & Safety state (Tasks 3, 9 & 11)
   const [usageSummary, setUsageSummary] = useState<UsageSummary>(() => getTodayUsageSummary());
+  const [localCacheStatus, setLocalCacheStatus] = useState<LocalCatalogCacheStatus>(() =>
+    getLocalCatalogCacheStatus()
+  );
   const [thresholdInput, setThresholdInput] = useState<string>(() =>
     getTodayUsageSummary().dailyThreshold !== null
       ? String(getTodayUsageSummary().dailyThreshold)
@@ -154,10 +163,12 @@ export default function HelpCenterModal({
     authRequired: boolean;
     adminBulkDeleteReady: boolean;
     rateLimits?: {
+      scope?: string;
+      windowSeconds?: number;
       verifyPerMinPerUser: number;
-      verifyPerMinGlobal: number;
+      verifyPerMinInstance: number;
       batchPerMinPerUser: number;
-      batchPerMinGlobal: number;
+      batchPerMinInstance: number;
     };
   } | null>(null);
 
@@ -197,11 +208,15 @@ export default function HelpCenterModal({
 
   useEffect(() => {
     if (!open || tab !== 'usage') return;
-    const unsub = subscribeToUsageSummary((summary) => {
+    const unsubUsage = subscribeToUsageSummary((summary) => {
       setUsageSummary(summary);
+    });
+    const unsubCache = subscribeToLocalCatalogCacheStatus((status) => {
+      setLocalCacheStatus(status);
     });
     const current = getTodayUsageSummary();
     setUsageSummary(current);
+    setLocalCacheStatus(getLocalCatalogCacheStatus());
     setThresholdInput(current.dailyThreshold !== null ? String(current.dailyThreshold) : '');
 
     let cancelled = false;
@@ -222,7 +237,8 @@ export default function HelpCenterModal({
     }
     return () => {
       cancelled = true;
-      unsub();
+      unsubUsage();
+      unsubCache();
     };
   }, [open, tab, user]);
 
@@ -965,29 +981,36 @@ export default function HelpCenterModal({
             </div>
           )}
 
-          {/* TAB 3B: Owner Usage & Safety Panel (Tasks 10 & 12) */}
+          {/* TAB 3B: Owner Usage & Safety Panel (Tasks 3, 9 & 11) */}
           {tab === 'usage' && canViewUsageSafety && (
             <div className="space-y-4">
               <div className="p-4 rounded-xl bg-[var(--pm-surface-muted)]/60 border border-[var(--pm-border)] flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--pm-accent)]">
-                    Local Device Activity · {usageSummary.dateKey} (PT)
+                    Local Device Activity · {usageSummary.dateKey} (Pacific Time billing day)
                   </div>
                   <h3 className="text-base font-bold text-[var(--pm-ink)] mt-0.5">
                     Firestore Usage &amp; Daily Safety Threshold
                   </h3>
                   <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
                     Tracks Firestore operations performed by this browser session locally (zero extra
-                    database writes). Useful for monitoring pay-as-you-go activity after imports,
-                    checks, and resets.
+                    database writes). Daily counters roll over at midnight Pacific Time
+                    (America/Los_Angeles).
                   </p>
+                  {usageSummary.lastResetAtIso && (
+                    <p className="text-[11px] font-mono text-[var(--pm-ink-muted)] mt-1">
+                      Counter reset at {formatPacificTimeShort(usageSummary.lastResetAtIso)}
+                    </p>
+                  )}
                 </div>
                 <button
                   type="button"
                   onClick={() => {
-                    resetTodayUsageCounters();
-                    setThresholdSavedNotice('Today’s local usage counter was reset.');
-                    setTimeout(() => setThresholdSavedNotice(null), 2500);
+                    const resetAtIso = resetTodayUsageCounters();
+                    setThresholdSavedNotice(
+                      `Counter reset at ${formatPacificTimeShort(resetAtIso)}.`
+                    );
+                    setTimeout(() => setThresholdSavedNotice(null), 3500);
                   }}
                   className="min-h-[34px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap"
                 >
@@ -1007,7 +1030,7 @@ export default function HelpCenterModal({
                     <p className="mt-0.5">
                       This device has recorded{' '}
                       <strong>{usageSummary.totalFirestoreOps.toLocaleString()}</strong> Firestore
-                      operations today (threshold:{' '}
+                      operations in this Pacific Time billing day (threshold:{' '}
                       <strong>{usageSummary.dailyThreshold?.toLocaleString()}</strong>). Adjust
                       the threshold below or avoid repeated full sweeps today.
                     </p>
@@ -1016,29 +1039,36 @@ export default function HelpCenterModal({
               )}
 
               {/* Metrics Grid */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-                {[
-                  { label: 'Reads Today', value: usageSummary.reads.toLocaleString() },
-                  { label: 'Writes Today', value: usageSummary.writes.toLocaleString() },
-                  { label: 'Deletes Today', value: usageSummary.deletes.toLocaleString() },
-                  { label: 'Verify Calls', value: usageSummary.verifyCalls.toLocaleString() },
-                  {
-                    label: 'Est. Cost (Blaze)',
-                    value: `$${usageSummary.estimatedCostUsd.toFixed(4)}`,
-                  },
-                ].map((stat) => (
-                  <div
-                    key={stat.label}
-                    className="p-3.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)]"
-                  >
-                    <div className="text-[11px] font-semibold text-[var(--pm-ink-muted)]">
-                      {stat.label}
+              <div className="space-y-1.5">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                  {[
+                    { label: 'Reads Today (PT)', value: usageSummary.reads.toLocaleString() },
+                    { label: 'Writes Today (PT)', value: usageSummary.writes.toLocaleString() },
+                    { label: 'Deletes Today (PT)', value: usageSummary.deletes.toLocaleString() },
+                    { label: 'Verify Calls (PT)', value: usageSummary.verifyCalls.toLocaleString() },
+                    {
+                      label: 'Ref. Upper Bound (Std.)',
+                      value: `$${usageSummary.estimatedCostUsd.toFixed(4)}`,
+                    },
+                  ].map((stat) => (
+                    <div
+                      key={stat.label}
+                      className="p-3.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)]"
+                    >
+                      <div className="text-[11px] font-semibold text-[var(--pm-ink-muted)]">
+                        {stat.label}
+                      </div>
+                      <div className="mt-1 font-mono tabular-nums text-lg font-bold text-[var(--pm-ink)]">
+                        {stat.value}
+                      </div>
                     </div>
-                    <div className="mt-1 font-mono tabular-nums text-lg font-bold text-[var(--pm-ink)]">
-                      {stat.value}
-                    </div>
-                  </div>
-                ))}
+                  ))}
+                </div>
+                <p className="text-[11px] text-[var(--pm-ink-muted)] px-1">
+                  Reference upper bound only, calculated from standard Firestore rates ($0.06/100k
+                  reads, $0.18/100k writes, $0.02/100k deletes). Firestore Enterprise edition
+                  billing differs and actual billed cost may be lower.
+                </p>
               </div>
 
               {/* Daily Threshold Control */}
@@ -1049,7 +1079,8 @@ export default function HelpCenterModal({
                   </h4>
                   <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
                     Show an in-app warning banner when combined reads + writes + deletes on this
-                    device exceed your daily limit. Leave blank to disable alerts.
+                    device exceed your daily limit (Pacific Time billing day). Leave blank to
+                    disable alerts.
                   </p>
                 </div>
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
@@ -1111,7 +1142,21 @@ export default function HelpCenterModal({
               {/* Client & Server Security / Caching Safeguards Overview */}
               {(() => {
                 const appCheckClient = getAppCheckClientStatus();
-                const localCacheActive = isPersistentLocalCacheActive();
+                const firestoreCacheConfigured = isPersistentLocalCacheActive();
+                const cacheUnavailable =
+                  localCacheStatus.hydrationState === 'unavailable' ||
+                  localCacheStatus.lastSaveOk === false ||
+                  (!firestoreCacheConfigured && localCacheStatus.backend === 'none');
+                const cacheStatusDescription = cacheUnavailable
+                  ? `Unavailable on this browser (${localCacheStatus.lastError || 'IndexedDB/local storage restricted'}). Reloads will fetch live from server.`
+                  : localCacheStatus.hydrationState === 'hydrated'
+                    ? `Active — hydrated ${localCacheStatus.hydratedCardCount.toLocaleString()} cards from local ${localCacheStatus.backend === 'indexeddb' ? 'IndexedDB' : 'storage'} cache${firestoreCacheConfigured ? ' (Firestore persistent cache enabled)' : ''}.`
+                    : localCacheStatus.lastSaveOk === true
+                      ? `Active — saved local catalog copy in ${localCacheStatus.backend === 'indexeddb' ? 'IndexedDB' : 'storage'} for instant next reload${firestoreCacheConfigured ? ' (Firestore persistent cache enabled)' : ''}.`
+                      : firestoreCacheConfigured
+                        ? 'Ready — local catalog cache waiting for first workspace sync on this browser.'
+                        : 'Memory-only fallback (browser restricted IndexedDB persistence).';
+
                 return (
                   <div className="p-4 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] space-y-2.5 text-xs">
                     <h4 className="text-sm font-bold text-[var(--pm-ink)] flex items-center gap-1.5">
@@ -1121,12 +1166,10 @@ export default function HelpCenterModal({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
                       <div className="p-3 rounded-xl bg-[var(--pm-surface-muted)]/50 border border-[var(--pm-border-subtle)]">
                         <div className="font-semibold text-[var(--pm-ink)]">
-                          Persistent Local Cache
+                          Local Catalog Cache
                         </div>
                         <p className="text-[var(--pm-ink-muted)] mt-0.5">
-                          {localCacheActive
-                            ? 'Active (multi-tab IndexedDB cache reduces repeat page-load reads).'
-                            : 'Memory-only fallback (browser restricted IndexedDB persistence).'}
+                          {cacheStatusDescription}
                         </p>
                       </div>
                       <div className="p-3 rounded-xl bg-[var(--pm-surface-muted)]/50 border border-[var(--pm-border-subtle)]">
@@ -1138,14 +1181,14 @@ export default function HelpCenterModal({
                           <strong className="text-[var(--pm-ink)]">
                             {appCheckClient.enabled
                               ? `Active (${appCheckClient.provider})`
-                              : 'Ready (awaiting site key)'}
+                              : 'Not configured'}
                           </strong>
                           {serverSecurityStatus && (
                             <>
                               {' '}
                               · Server:{' '}
                               <strong className="text-[var(--pm-ink)]">
-                                {serverSecurityStatus.appCheckEnforced ? 'Enforced' : 'Monitoring'}
+                                {serverSecurityStatus.appCheckEnforced ? 'Enforced' : 'Not enforced'}
                               </strong>
                             </>
                           )}
@@ -1157,18 +1200,18 @@ export default function HelpCenterModal({
                         </div>
                         <p className="text-[var(--pm-ink-muted)] mt-0.5">
                           {serverSecurityStatus?.rateLimits
-                            ? `Firebase ID token required · Batch ${serverSecurityStatus.rateLimits.batchPerMinPerUser}/min per user (${serverSecurityStatus.rateLimits.batchPerMinGlobal}/min global).`
-                            : 'Firebase ID token required with per-user & global rate limits on verification endpoints.'}
+                            ? `Firebase ID token required · Scope: ${serverSecurityStatus.rateLimits.scope || 'per-instance (in-memory on this server process)'} · Batch ${serverSecurityStatus.rateLimits.batchPerMinPerUser.toLocaleString()} cards/min per user (${serverSecurityStatus.rateLimits.batchPerMinInstance.toLocaleString()}/min per instance); single ${serverSecurityStatus.rateLimits.verifyPerMinPerUser}/min per user.`
+                            : 'Firebase ID token required · Per-instance (in-memory on this server process) rate limits apply to verification endpoints.'}
                         </p>
                       </div>
                       <div className="p-3 rounded-xl bg-[var(--pm-surface-muted)]/50 border border-[var(--pm-border-subtle)]">
                         <div className="font-semibold text-[var(--pm-ink)]">
-                          Fast Bulk Reset Engine
+                          Verification Reset Engine
                         </div>
                         <p className="text-[var(--pm-ink-muted)] mt-0.5">
                           {serverSecurityStatus?.adminBulkDeleteReady
-                            ? 'Server-side bulk delete active (500-op batched cleanup).'
-                            : 'Client 500-op batched cleanup active (automatic server upgrade once IAM is granted).'}
+                            ? 'Server-side 500-op batched cleanup is enabled on this server.'
+                            : 'Client-side 500-op batched cleanup is active (optional server-side bulk delete is not enabled on this server).'}
                         </p>
                       </div>
                     </div>

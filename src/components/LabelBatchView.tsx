@@ -20,6 +20,7 @@ import {
   getNextBatchName,
   isLocatedCard,
 } from '../utils/catalogUtils';
+import { formatUserFriendlyError } from '../utils/userErrors';
 import {
   EXPORT_OPTIONS_META,
   type ExportOption,
@@ -263,7 +264,7 @@ export default function LabelBatchView({
       setConnectedPrinter(info);
       setStatusSuccess(`Connected to ${info.name}. Ready to print directly.`);
     } catch (err) {
-      setStatusError(err instanceof Error ? err.message : 'Serial printer connection failed.');
+      setStatusError(formatUserFriendlyError(err, { action: 'Connecting to serial printer' }));
     } finally {
       setConnectingPrinter(false);
     }
@@ -278,7 +279,7 @@ export default function LabelBatchView({
       setConnectedPrinter(info);
       setStatusSuccess(`Connected to ${info.name}. Ready to print directly.`);
     } catch (err) {
-      setStatusError(err instanceof Error ? err.message : 'USB printer connection failed.');
+      setStatusError(formatUserFriendlyError(err, { action: 'Connecting to USB printer' }));
     } finally {
       setConnectingPrinter(false);
     }
@@ -293,7 +294,7 @@ export default function LabelBatchView({
       setConnectedPrinter(info);
       setStatusSuccess(`Detected local DYMO Connect printer: ${info.name}.`);
     } catch (err) {
-      setStatusError(err instanceof Error ? err.message : 'DYMO Connect service not detected.');
+      setStatusError(formatUserFriendlyError(err, { action: 'Detecting DYMO Connect printer' }));
     } finally {
       setConnectingPrinter(false);
     }
@@ -383,7 +384,7 @@ export default function LabelBatchView({
           }
         }
       } catch (err) {
-        setStatusError(err instanceof Error ? err.message : 'Label export failed.');
+        setStatusError(formatUserFriendlyError(err, { action: 'Exporting labels' }));
       } finally {
         setExporting(false);
       }

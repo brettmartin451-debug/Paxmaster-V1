@@ -177,13 +177,53 @@ export interface ParsedFirestoreError {
   operationType: string | null;
 }
 
+function sanitizeFirestoreMessage(raw: string, fallbackCode?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    return fallbackCode ? `Cloud database error (${fallbackCode}).` : 'Cloud database request failed.';
+  }
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.error === 'string') {
+          return sanitizeFirestoreMessage(parsed.error, fallbackCode);
+        }
+        if (parsed.error && typeof parsed.error === 'object') {
+          const inner = parsed.error as Record<string, unknown>;
+          if (typeof inner.message === 'string') {
+            return sanitizeFirestoreMessage(inner.message, fallbackCode);
+          }
+        }
+        if (typeof parsed.message === 'string') {
+          return sanitizeFirestoreMessage(parsed.message, fallbackCode);
+        }
+      }
+    } catch {
+      // fall through to generic message
+    }
+    return fallbackCode
+      ? `Cloud database operation failed (${fallbackCode}). Please try again.`
+      : 'Cloud database operation failed. Please try again.';
+  }
+  const braceIdx = trimmed.indexOf('{');
+  if (braceIdx !== -1 && trimmed.endsWith('}')) {
+    const inner = sanitizeFirestoreMessage(trimmed.slice(braceIdx), fallbackCode);
+    if (inner && !inner.includes('{')) return inner;
+    const prefix = trimmed.slice(0, braceIdx).replace(/[:\-\s]+$/, '').trim();
+    if (prefix.length >= 6 && !prefix.includes('{')) return prefix;
+    return 'Cloud database operation failed. Please try again.';
+  }
+  return trimmed;
+}
+
 export function extractFirestoreErrorDetails(error: unknown): ParsedFirestoreError {
   if (error && typeof error === 'object') {
     const rec = error as Record<string, unknown>;
     if (typeof rec.code === 'string' && typeof rec.firestoreMessage === 'string') {
       return {
         code: rec.code,
-        message: rec.firestoreMessage,
+        message: sanitizeFirestoreMessage(rec.firestoreMessage, rec.code),
         path: typeof rec.path === 'string' ? rec.path : null,
         operationType: typeof rec.phase === 'string' ? rec.phase : null,
       };
@@ -191,7 +231,7 @@ export function extractFirestoreErrorDetails(error: unknown): ParsedFirestoreErr
     if (typeof rec.code === 'string' && typeof rec.message === 'string') {
       return {
         code: rec.code,
-        message: rec.message,
+        message: sanitizeFirestoreMessage(rec.message, rec.code),
         path: null,
         operationType: null,
       };
@@ -203,9 +243,10 @@ export function extractFirestoreErrorDetails(error: unknown): ParsedFirestoreErr
       const parsed = JSON.parse(error.message) as Partial<FirestoreErrorInfo>;
       if (parsed && typeof parsed.error === 'string') {
         const codeMatch = parsed.error.match(/\(([^)]+)\)/);
+        const code = parsed.code || (codeMatch ? codeMatch[1] : 'firestore-error');
         return {
-          code: parsed.code || (codeMatch ? codeMatch[1] : 'firestore-error'),
-          message: parsed.error,
+          code,
+          message: sanitizeFirestoreMessage(parsed.error, code),
           path: parsed.path ?? null,
           operationType: parsed.operationType ?? null,
         };
@@ -214,9 +255,10 @@ export function extractFirestoreErrorDetails(error: unknown): ParsedFirestoreErr
       // Plain error message
     }
     const codeMatch = error.message.match(/\[([a-z0-9/_-]+)\]/i) || error.message.match(/\(([^)]+)\)/);
+    const code = codeMatch ? codeMatch[1] : 'unknown';
     return {
-      code: codeMatch ? codeMatch[1] : 'unknown',
-      message: error.message,
+      code,
+      message: sanitizeFirestoreMessage(error.message, code === 'unknown' ? undefined : code),
       path: null,
       operationType: null,
     };
@@ -224,7 +266,7 @@ export function extractFirestoreErrorDetails(error: unknown): ParsedFirestoreErr
 
   return {
     code: 'unknown',
-    message: String(error),
+    message: sanitizeFirestoreMessage(String(error)),
     path: null,
     operationType: null,
   };

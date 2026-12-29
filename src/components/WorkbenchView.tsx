@@ -58,11 +58,16 @@ export type WorkbenchTab =
 
 export interface DailyAuditUiState {
   running: boolean;
-  phase?: 'checking' | 'persisting';
+  phase?: 'checking' | 'retrying' | 'persisting';
   current: number;
   total: number;
   skippedFresh?: number;
   lastRunAt: string | null;
+}
+
+export interface ResetCompletionNotice {
+  message: string;
+  confirmed: boolean;
 }
 
 interface WorkbenchViewProps {
@@ -80,7 +85,7 @@ interface WorkbenchViewProps {
   canResetVerificationState: boolean;
   resettingVerifications: boolean;
   resetProgress?: ResetVerificationProgress | null;
-  resetCompletionNotice?: string | null;
+  resetCompletionNotice?: ResetCompletionNotice | null;
   onDismissResetCompletionNotice?: () => void;
   resetBlockedReason?: string | null;
   onResetVerificationState: () => Promise<string | null | void>;
@@ -181,15 +186,17 @@ export default function WorkbenchView({
   const pendingProposalCount = verificationSummary.pendingProposalCount;
   const totalVerificationRecords = verificationSummary.totalRecords;
 
+  // Task 4: Always display ALL five per-origin counts (including 0-count origins)
+  // so the origin breakdown sums identically to `totalVerificationRecords`.
   const originBreakdownParts = useMemo(() => {
     const { byOrigin } = verificationSummary;
-    const parts: string[] = [];
-    if (byOrigin.daily_check > 0) parts.push(`${byOrigin.daily_check.toLocaleString()} Daily Check`);
-    if (byOrigin.price_refresh > 0) parts.push(`${byOrigin.price_refresh.toLocaleString()} Price Refresh`);
-    if (byOrigin.manual_review > 0) parts.push(`${byOrigin.manual_review.toLocaleString()} Manual Review`);
-    if (byOrigin.card_preview > 0) parts.push(`${byOrigin.card_preview.toLocaleString()} Card Preview`);
-    if (byOrigin.unattributed > 0) parts.push(`${byOrigin.unattributed.toLocaleString()} Prior`);
-    return parts;
+    return [
+      `${byOrigin.daily_check.toLocaleString()} Daily Check`,
+      `${byOrigin.price_refresh.toLocaleString()} Price Refresh`,
+      `${byOrigin.manual_review.toLocaleString()} Manual Review`,
+      `${byOrigin.card_preview.toLocaleString()} Card Preview`,
+      `${byOrigin.unattributed.toLocaleString()} Unattributed/Legacy`,
+    ];
   }, [verificationSummary]);
 
   const analysis = useMemo(
@@ -238,7 +245,9 @@ export default function WorkbenchView({
               {dailyAudit.running
                 ? dailyAudit.phase === 'persisting'
                   ? 'Saving results to cloud...'
-                  : `Checking ${dailyAudit.current}/${dailyAudit.total}...`
+                  : dailyAudit.phase === 'retrying'
+                    ? 'Retrying timed-out lookups...'
+                    : `Checking ${dailyAudit.current}/${dailyAudit.total}...`
                 : 'Run Daily Link & Price Check'}
             </button>
             <button
@@ -290,19 +299,12 @@ export default function WorkbenchView({
             <p className="font-mono tabular-nums">
               Last full check:{' '}
               <strong className="text-[var(--pm-ink)]">{formatRelativeCheckTime(dailyAudit.lastRunAt)}</strong>
-              {totalVerificationRecords > 0 && (
-                <>
-                  {' '}
-                  ·{' '}
-                  <span>{totalVerificationRecords.toLocaleString()} verification records</span>
-                </>
-              )}
-              {originBreakdownParts.length > 0 && (
-                <span className="text-[11px] text-[var(--pm-ink-muted)]">
-                  {' '}
-                  ({originBreakdownParts.join(' · ')})
-                </span>
-              )}
+              {' '}·{' '}
+              <span>{totalVerificationRecords.toLocaleString()} verification records</span>
+              <span className="text-[11px] text-[var(--pm-ink-muted)]">
+                {' '}
+                ({originBreakdownParts.join(' · ')})
+              </span>
             </p>
           </div>
 
@@ -415,21 +417,33 @@ export default function WorkbenchView({
           </div>
         )}
 
-        {/* Explicit Reset Completion Confirmation Banner (Task 8) */}
+        {/* Explicit Reset Completion Banner (Task 10: green ONLY when positively confirmed 0 remaining) */}
         {!resettingVerifications && resetCompletionNotice && (
           <div
-            role="status"
-            className="rounded-xl border border-emerald-300/80 dark:border-emerald-700/60 bg-emerald-50/90 dark:bg-emerald-950/35 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-emerald-950 dark:text-emerald-200"
+            role={resetCompletionNotice.confirmed ? 'status' : 'alert'}
+            className={
+              resetCompletionNotice.confirmed
+                ? 'rounded-xl border border-emerald-300/80 dark:border-emerald-700/60 bg-emerald-50/90 dark:bg-emerald-950/35 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-emerald-950 dark:text-emerald-200'
+                : 'rounded-xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/90 dark:bg-amber-950/40 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-950 dark:text-amber-200'
+            }
           >
             <div className="flex items-center gap-2 font-medium">
-              <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-              <span>{resetCompletionNotice}</span>
+              {resetCompletionNotice.confirmed ? (
+                <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+              )}
+              <span>{resetCompletionNotice.message}</span>
             </div>
             {onDismissResetCompletionNotice && (
               <button
                 type="button"
                 onClick={onDismissResetCompletionNotice}
-                className="px-2 py-1 rounded-lg border border-emerald-300/70 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/50 font-semibold shrink-0"
+                className={
+                  resetCompletionNotice.confirmed
+                    ? 'px-2 py-1 rounded-lg border border-emerald-300/70 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/50 font-semibold shrink-0'
+                    : 'px-2 py-1 rounded-lg border border-amber-300/70 hover:bg-amber-100/80 dark:hover:bg-amber-900/50 font-semibold shrink-0'
+                }
               >
                 Dismiss
               </button>
@@ -467,6 +481,9 @@ export default function WorkbenchView({
               <p className="font-bold">
                 Clear all {totalVerificationRecords.toLocaleString()} verification records for this
                 workspace?
+              </p>
+              <p className="font-mono text-[11px] opacity-90">
+                Origin breakdown: {originBreakdownParts.join(' · ')}
               </p>
               <p>
                 Removes all review flags ({reviewQueueCount}), pending proposals (

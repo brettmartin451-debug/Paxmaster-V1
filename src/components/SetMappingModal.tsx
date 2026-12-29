@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { CardRecord } from '../types/catalog';
 import { formatCurrency, formatPlacement } from '../utils/catalogUtils';
+import { formatUserFriendlyError } from '../utils/userErrors';
 import {
   DEFAULT_CATEGORY_ID,
   KNOWN_CATEGORIES,
@@ -162,9 +163,10 @@ export default function SetMappingModal({
           if (!cancelled) {
             setGroups([]);
             setFetchError(
-              err instanceof Error
-                ? err.message
-                : 'Failed to load tcgcsv groups. You can paste a Group ID manually below.'
+              formatUserFriendlyError(err, {
+                action: 'Loading tcgcsv groups',
+                dataSafeHint: 'You can paste a Group ID manually below.',
+              })
             );
           }
         }),
@@ -449,10 +451,10 @@ export default function SetMappingModal({
           [previewKey]: {
             status: 'error',
             loading: false,
-            error:
-              err instanceof Error
-                ? err.message
-                : 'Timed out loading this group. Click Retry Group to try again.',
+            error: formatUserFriendlyError(err, {
+              action: 'Loading pricing preview for this set',
+              dataSafeHint: 'Click Retry Group to try again.',
+            }),
             items: [],
           },
         }));

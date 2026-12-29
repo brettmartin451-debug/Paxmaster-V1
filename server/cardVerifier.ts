@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { lookup } from 'node:dns/promises';
 import net from 'node:net';
 
@@ -101,6 +102,7 @@ export interface ServerVerifyResult {
   candidates: VerifiedCandidate[];
   waterfallLog: string[];
   reason: string | null;
+  timedOut?: boolean;
 }
 
 export interface ServerPairUrlResult {
@@ -375,23 +377,77 @@ async function readBoundedText(res: Response, maxBytes = 1_500_000): Promise<str
   return Buffer.concat(chunks).toString('utf8');
 }
 
+class CardDeadlineExceededError extends Error {
+  constructor(message = 'Per-card verification deadline exceeded.') {
+    super(message);
+    this.name = 'CardDeadlineExceededError';
+  }
+}
+
+const cardDeadlineStorage = new AsyncLocalStorage<AbortSignal>();
+
+function getActiveDeadlineSignal(): AbortSignal | undefined {
+  return cardDeadlineStorage.getStore();
+}
+
+function throwIfDeadlineAborted(signal: AbortSignal | undefined = getActiveDeadlineSignal()): void {
+  if (signal?.aborted) {
+    throw new CardDeadlineExceededError();
+  }
+}
+
+function buildFetchSignal(stepTimeoutMs: number, explicitSignal?: AbortSignal): AbortSignal {
+  const deadlineSignal = explicitSignal ?? getActiveDeadlineSignal();
+  const stepSignal = AbortSignal.timeout(stepTimeoutMs);
+  if (!deadlineSignal) return stepSignal;
+  return AbortSignal.any([deadlineSignal, stepSignal]);
+}
+
+async function raceWithDeadline<T>(
+  promise: Promise<T>,
+  deadlineSignal: AbortSignal | undefined = getActiveDeadlineSignal()
+): Promise<T> {
+  if (!deadlineSignal) return promise;
+  if (deadlineSignal.aborted) {
+    throw new CardDeadlineExceededError();
+  }
+  return await new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new CardDeadlineExceededError());
+    };
+    deadlineSignal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        deadlineSignal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        deadlineSignal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function safeFetchPublicText(
   urlStr: string,
   headers: Record<string, string>,
   timeoutMs = 9500
 ): Promise<{ status: number; ok: boolean; finalUrl: string; text: string; contentType: string }> {
-  const initialCheck = await validatePublicExternalUrl(urlStr);
+  throwIfDeadlineAborted();
+  const initialCheck = await raceWithDeadline(validatePublicExternalUrl(urlStr));
   if (!initialCheck.ok) {
     throw new Error(initialCheck.error);
   }
 
   let currentUrl = initialCheck.url.toString();
   for (let redirects = 0; redirects < 5; redirects++) {
+    throwIfDeadlineAborted();
     const res = await fetch(currentUrl, {
       method: 'GET',
       headers,
       redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: buildFetchSignal(timeoutMs),
     });
 
     if (res.status >= 300 && res.status < 400) {
@@ -440,6 +496,7 @@ async function safeFetchText(
   headers: Record<string, string>,
   timeoutMs = 8000
 ): Promise<{ status: number; ok: boolean; finalUrl: string; text: string }> {
+  throwIfDeadlineAborted();
   const check = validateAllowedUrl(urlStr);
   if (!check.ok) {
     throw new Error(check.error);
@@ -447,11 +504,12 @@ async function safeFetchText(
 
   let currentUrl = check.url.toString();
   for (let redirects = 0; redirects < 4; redirects++) {
+    throwIfDeadlineAborted();
     const res = await fetch(currentUrl, {
       method: 'GET',
       headers,
       redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: buildFetchSignal(timeoutMs),
     });
 
     if (res.status >= 300 && res.status < 400) {
@@ -466,7 +524,7 @@ async function safeFetchText(
       continue;
     }
 
-    const raw = await readBoundedText(res, 1_500_000);
+    const raw = await raceWithDeadline(readBoundedText(res, 1_500_000));
     return {
       status: res.status,
       ok: res.ok,
@@ -482,24 +540,30 @@ async function verifyImageReachable(urlStr: string | null | undefined): Promise<
   const key = `img_ok:${urlStr}`;
   const cached = getCached<boolean>(key);
   if (cached !== null) return cached;
+  const deadlineSignal = getActiveDeadlineSignal();
+  if (deadlineSignal?.aborted) return false;
   try {
     const res = await fetch(urlStr!, {
       method: 'HEAD',
       headers: { 'User-Agent': BROWSER_UA },
-      signal: AbortSignal.timeout(4500),
+      signal: buildFetchSignal(4500, deadlineSignal),
     });
     const ok = res.ok;
     setCached(key, ok);
     return ok;
   } catch {
-    setCached(key, false);
+    if (!deadlineSignal?.aborted) {
+      setCached(key, false);
+    }
     return false;
   }
 }
 
 async function verifyPublicImageReachable(urlStr: string | null | undefined): Promise<boolean> {
   if (!urlStr) return false;
-  const check = await validatePublicExternalUrl(urlStr);
+  const deadlineSignal = getActiveDeadlineSignal();
+  if (deadlineSignal?.aborted) return false;
+  const check = await raceWithDeadline(validatePublicExternalUrl(urlStr), deadlineSignal);
   if (!check.ok) return false;
   const normalized = check.url.toString();
   const key = `pub_img_ok:${normalized}`;
@@ -511,7 +575,7 @@ async function verifyPublicImageReachable(urlStr: string | null | undefined): Pr
       method: 'HEAD',
       headers: { 'User-Agent': BROWSER_UA, Accept: 'image/*,*/*;q=0.8' },
       redirect: 'manual',
-      signal: AbortSignal.timeout(4500),
+      signal: buildFetchSignal(4500, deadlineSignal),
     });
     if (res.ok) {
       const ct = (res.headers.get('content-type') || '').toLowerCase();
@@ -525,7 +589,7 @@ async function verifyPublicImageReachable(urlStr: string | null | undefined): Pr
         method: 'GET',
         headers: { 'User-Agent': BROWSER_UA, Accept: 'image/*,*/*;q=0.8', Range: 'bytes=0-0' },
         redirect: 'manual',
-        signal: AbortSignal.timeout(4500),
+        signal: buildFetchSignal(4500, deadlineSignal),
       });
       getRes.body?.cancel().catch(() => {});
       const ok = getRes.ok || getRes.status === 206 || (getRes.status >= 300 && getRes.status < 400);
@@ -535,7 +599,9 @@ async function verifyPublicImageReachable(urlStr: string | null | undefined): Pr
     setCached(key, false);
     return false;
   } catch {
-    setCached(key, false);
+    if (!deadlineSignal?.aborted) {
+      setCached(key, false);
+    }
     return false;
   }
 }
@@ -738,6 +804,9 @@ export async function fetchTcgcsvJson<T>(
   pathStr: string,
   options?: { forceRefresh?: boolean }
 ): Promise<T> {
+  const deadlineSignal = getActiveDeadlineSignal();
+  throwIfDeadlineAborted(deadlineSignal);
+
   const cacheKey = `tcgcsv:${pathStr}`;
   if (!options?.forceRefresh) {
     const cached = getCached<T>(cacheKey);
@@ -745,7 +814,7 @@ export async function fetchTcgcsvJson<T>(
 
     const existing = inFlightTcgcsv.get(cacheKey);
     if (existing) {
-      return existing as Promise<T>;
+      return await raceWithDeadline(existing as Promise<T>, deadlineSignal);
     }
   } else {
     serverCache.delete(cacheKey);
@@ -757,6 +826,8 @@ export async function fetchTcgcsvJson<T>(
     throw new Error(check.error);
   }
 
+  // Keep shared group fetch independent of any single card's deadline so other cards
+  // in the same set still benefit from the warm cache, while racing THIS caller's deadline.
   const task = (async (): Promise<T> => {
     const res = await fetch(check.url.toString(), {
       method: 'GET',
@@ -779,13 +850,17 @@ export async function fetchTcgcsvJson<T>(
   })();
 
   inFlightTcgcsv.set(cacheKey, task);
-  try {
-    return await task;
-  } finally {
-    if (inFlightTcgcsv.get(cacheKey) === task) {
-      inFlightTcgcsv.delete(cacheKey);
-    }
-  }
+  // Prevent unhandled rejection if caller aborts before shared task rejects:
+  // attach .catch() to the promise returned by .finally() (which re-rejects on failure).
+  task
+    .finally(() => {
+      if (inFlightTcgcsv.get(cacheKey) === task) {
+        inFlightTcgcsv.delete(cacheKey);
+      }
+    })
+    .catch(() => {});
+
+  return await raceWithDeadline(task, deadlineSignal);
 }
 
 function findMatchingGroups(
@@ -3192,93 +3267,297 @@ export async function verifyCardWaterfall(
     pairedUrl?: string;
     manualOverride?: boolean;
     mappedGroup?: { categoryId: number; groupId: number };
+    timeoutMs?: number;
   }
 ): Promise<ServerVerifyResult> {
   const waterfallLog: string[] = [];
-  const deadline = Date.now() + MAX_WATERFALL_CARD_TIMEOUT_MS;
-  const isTimedOut = () => Date.now() > deadline;
-
-  // Step 0 (Task 1 determinism fix):
-  // Only run direct HTML scraping on a saved pairedUrl when the user manually paired/overrode it
-  // (`manualOverride === true`) OR when it points to a custom non-waterfall domain.
-  // Automated TCGplayer/PriceCharting/etc. URLs from prior runs MUST re-enter the deterministic
-  // structured API waterfall (tcgcsv -> PriceCharting -> ...) so repeat checks on unchanged data
-  // follow the exact same deterministic path and produce identical prices and flags.
-  const shouldDirectCheckPairedUrl = Boolean(
-    options?.pairedUrl &&
-      (options.manualOverride === true || !isAutomatedWaterfallDomain(options.pairedUrl))
+  const effectiveTimeoutMs = Math.max(
+    1_000,
+    Math.min(MAX_WATERFALL_CARD_TIMEOUT_MS, options?.timeoutMs ?? MAX_WATERFALL_CARD_TIMEOUT_MS)
   );
+  const deadlineController = new AbortController();
+  const deadlineTimer = setTimeout(() => {
+    deadlineController.abort(new CardDeadlineExceededError());
+  }, effectiveTimeoutMs);
+  const isTimedOut = () => deadlineController.signal.aborted;
 
-  if (shouldDirectCheckPairedUrl && options?.pairedUrl) {
-    const pairCheck = await pairCardFromDirectUrl(options.pairedUrl, card);
-    if (!pairCheck.paired) {
-      waterfallLog.push(`Saved link check failed: ${pairCheck.statusMessage}`);
-      return {
-        status: 'broken_link',
-        source: 'None',
-        pairedUrl: options.pairedUrl,
-        imageUrl: null,
-        fallbackImageUrl: null,
-        matchedTitle: null,
-        matchedSet: null,
-        matchedNumber: null,
-        matchedFinish: null,
-        marketPrice: null,
-        candidates: [],
-        waterfallLog,
-        reason: `Paired card link is broken or unreachable: ${pairCheck.statusMessage}`,
-      };
-    }
-    if (!pairCheck.imageUrl) {
-      waterfallLog.push(`Saved link live, but no card image could be loaded.`);
-      return {
-        status: 'no_image',
-        source: pairCheck.source === 'Unknown' ? 'None' : pairCheck.source,
-        pairedUrl: pairCheck.pairedUrl,
-        imageUrl: null,
-        fallbackImageUrl: null,
-        matchedTitle: pairCheck.matchedTitle,
-        matchedSet: pairCheck.matchedSet,
-        matchedNumber: pairCheck.matchedNumber,
-        matchedFinish: pairCheck.matchedFinish,
-        marketPrice: pairCheck.marketPrice,
-        candidates: [],
-        waterfallLog,
-        reason: 'Paired card link returned no viewable card image — upload a photo or re-pair in Workbench.',
-      };
-    }
-    waterfallLog.push(
-      `Verified saved ${pairCheck.siteName || pairCheck.source} link (${pairCheck.pairedUrl})`
-    );
+  const buildTimeoutResult = (stageLabel: string): ServerVerifyResult => {
+    waterfallLog.push(`Per-card deadline (${Math.round(effectiveTimeoutMs / 1000)}s) exceeded during ${stageLabel}.`);
     return {
-      status: 'verified',
-      source: pairCheck.source === 'Unknown' ? 'Web Link' : pairCheck.source,
-      pairedUrl: pairCheck.pairedUrl,
-      imageUrl: pairCheck.imageUrl,
-      fallbackImageUrl: pairCheck.fallbackImageUrl,
-      matchedTitle: pairCheck.matchedTitle,
-      matchedSet: pairCheck.matchedSet,
-      matchedNumber: pairCheck.matchedNumber,
-      matchedFinish: pairCheck.matchedFinish,
-      marketPrice: pairCheck.marketPrice,
+      status: 'not_found',
+      timedOut: true,
+      source: 'None',
+      pairedUrl: null,
+      imageUrl: null,
+      fallbackImageUrl: null,
+      matchedTitle: null,
+      matchedSet: null,
+      matchedNumber: null,
+      matchedFinish: null,
+      marketPrice: null,
       candidates: [],
       waterfallLog,
-      reason: null,
+      reason: `Verification timed out during ${stageLabel} before upstream sources responded.`,
     };
-  }
+  };
 
-  const formatStepOutcome = (
-    source: VerificationSource,
-    step: {
-      status: 'verified' | 'ambiguous' | 'miss';
-      candidate?: VerifiedCandidate;
-      candidates?: VerifiedCandidate[];
-    }
-  ): ServerVerifyResult | null => {
-    if (step.status === 'ambiguous' && step.candidates) {
+  try {
+    return await cardDeadlineStorage.run(deadlineController.signal, async (): Promise<ServerVerifyResult> => {
+      // Step 0 (Task 1 determinism fix + real deadline enforcement):
+      // Only run direct HTML scraping on a saved pairedUrl when the user manually paired/overrode it
+      // (`manualOverride === true`) OR when it points to a custom non-waterfall domain.
+      // Automated TCGplayer/PriceCharting/etc. URLs from prior runs MUST re-enter the deterministic
+      // structured API waterfall (tcgcsv -> PriceCharting -> ...) so repeat checks on unchanged data
+      // follow the exact same deterministic path and produce identical prices and flags.
+      const shouldDirectCheckPairedUrl = Boolean(
+        options?.pairedUrl &&
+          (options.manualOverride === true || !isAutomatedWaterfallDomain(options.pairedUrl))
+      );
+
+      if (shouldDirectCheckPairedUrl && options?.pairedUrl) {
+        try {
+          const pairCheck = await pairCardFromDirectUrl(options.pairedUrl, card);
+          if (isTimedOut()) {
+            return buildTimeoutResult('saved link verification');
+          }
+          if (!pairCheck.paired) {
+            waterfallLog.push(`Saved link check failed: ${pairCheck.statusMessage}`);
+            return {
+              status: 'broken_link',
+              source: 'None',
+              pairedUrl: options.pairedUrl,
+              imageUrl: null,
+              fallbackImageUrl: null,
+              matchedTitle: null,
+              matchedSet: null,
+              matchedNumber: null,
+              matchedFinish: null,
+              marketPrice: null,
+              candidates: [],
+              waterfallLog,
+              reason: `Paired card link is broken or unreachable: ${pairCheck.statusMessage}`,
+            };
+          }
+          if (!pairCheck.imageUrl) {
+            waterfallLog.push(`Saved link live, but no card image could be loaded.`);
+            return {
+              status: 'no_image',
+              source: pairCheck.source === 'Unknown' ? 'None' : pairCheck.source,
+              pairedUrl: pairCheck.pairedUrl,
+              imageUrl: null,
+              fallbackImageUrl: null,
+              matchedTitle: pairCheck.matchedTitle,
+              matchedSet: pairCheck.matchedSet,
+              matchedNumber: pairCheck.matchedNumber,
+              matchedFinish: pairCheck.matchedFinish,
+              marketPrice: pairCheck.marketPrice,
+              candidates: [],
+              waterfallLog,
+              reason: 'Paired card link returned no viewable card image — upload a photo or re-pair in Workbench.',
+            };
+          }
+          waterfallLog.push(
+            `Verified saved ${pairCheck.siteName || pairCheck.source} link (${pairCheck.pairedUrl})`
+          );
+          return {
+            status: 'verified',
+            source: pairCheck.source === 'Unknown' ? 'Web Link' : pairCheck.source,
+            pairedUrl: pairCheck.pairedUrl,
+            imageUrl: pairCheck.imageUrl,
+            fallbackImageUrl: pairCheck.fallbackImageUrl,
+            matchedTitle: pairCheck.matchedTitle,
+            matchedSet: pairCheck.matchedSet,
+            matchedNumber: pairCheck.matchedNumber,
+            matchedFinish: pairCheck.matchedFinish,
+            marketPrice: pairCheck.marketPrice,
+            candidates: [],
+            waterfallLog,
+            reason: null,
+          };
+        } catch (err) {
+          if (isTimedOut() || err instanceof CardDeadlineExceededError) {
+            return buildTimeoutResult('saved link verification');
+          }
+          throw err;
+        }
+      }
+
+      const formatStepOutcome = (
+        source: VerificationSource,
+        step: {
+          status: 'verified' | 'ambiguous' | 'miss';
+          candidate?: VerifiedCandidate;
+          candidates?: VerifiedCandidate[];
+        }
+      ): ServerVerifyResult | null => {
+        if (step.status === 'ambiguous' && step.candidates) {
+          return {
+            status: 'ambiguous',
+            source,
+            pairedUrl: null,
+            imageUrl: null,
+            fallbackImageUrl: null,
+            matchedTitle: null,
+            matchedSet: null,
+            matchedNumber: null,
+            matchedFinish: null,
+            marketPrice: null,
+            candidates: step.candidates,
+            waterfallLog,
+            reason: `Multiple matching ${source} prints found for ${card.name} — review and pick the exact card in Workbench.`,
+          };
+        }
+        if (step.status === 'verified' && step.candidate) {
+          const c = step.candidate;
+          if (!c.imageUrl) {
+            return {
+              status: 'no_image',
+              source,
+              pairedUrl: c.url,
+              imageUrl: null,
+              fallbackImageUrl: null,
+              matchedTitle: c.title,
+              matchedSet: c.subtitle,
+              matchedNumber: card.number || null,
+              matchedFinish: c.finish || null,
+              marketPrice: c.marketPrice,
+              candidates: [c],
+              waterfallLog,
+              reason: `Matched card on ${source}, but card image could not be retrieved — upload a photo or review in Workbench.`,
+            };
+          }
+          return {
+            status: 'verified',
+            source,
+            pairedUrl: c.url,
+            imageUrl: c.imageUrl,
+            fallbackImageUrl: c.fallbackImageUrl ?? null,
+            matchedTitle: c.title,
+            matchedSet: c.subtitle,
+            matchedNumber: card.number || null,
+            matchedFinish: c.finish || null,
+            marketPrice: c.marketPrice,
+            candidates: [c],
+            waterfallLog,
+            reason: null,
+          };
+        }
+        return null;
+      };
+
+      // Priority 1: TCGplayer (English cat 3 & Japan cat 85) — runs under real deadline AbortSignal
+      try {
+        const tcgStep = await tryTcgplayerStep(card, options?.mappedGroup);
+        waterfallLog.push(`1) TCGplayer: ${tcgStep.log}`);
+        const tcgResult = formatStepOutcome('TCGplayer', tcgStep);
+        if (tcgResult) return tcgResult;
+        if (isTimedOut()) return buildTimeoutResult('TCGplayer lookup');
+      } catch (err) {
+        if (isTimedOut() || err instanceof CardDeadlineExceededError) {
+          return buildTimeoutResult('TCGplayer lookup');
+        }
+        throw err;
+      }
+
+      // Priority 2: PriceCharting
+      if (!isTimedOut()) {
+        try {
+          const pcStep = await tryPriceChartingStep(card);
+          waterfallLog.push(`2) PriceCharting: ${pcStep.log}`);
+          const pcResult = formatStepOutcome('PriceCharting', pcStep);
+          if (pcResult) return pcResult;
+          if (isTimedOut()) return buildTimeoutResult('PriceCharting lookup');
+        } catch (err) {
+          if (isTimedOut() || err instanceof CardDeadlineExceededError) {
+            return buildTimeoutResult('PriceCharting lookup');
+          }
+          throw err;
+        }
+      } else {
+        return buildTimeoutResult('PriceCharting lookup');
+      }
+
+      // Pokémon-only public APIs (Priority 3: Bulbapedia, then alphabetical: 4 Limitless TCG, 5 Pokémon TCG API, 6 TCGdex)
+      if (!isPokemonCard(card)) {
+        waterfallLog.push(
+          'Non-Pokémon card detected — skipped Pokémon-only public APIs (Bulbapedia, Limitless TCG, Pokémon TCG API, TCGdex).'
+        );
+      } else if (!isTimedOut()) {
+        // Priority 3: Bulbapedia
+        try {
+          const bulbaStep = await tryBulbapediaStep(card);
+          waterfallLog.push(`3) Bulbapedia: ${bulbaStep.log}`);
+          const bulbaResult = formatStepOutcome('Bulbapedia', bulbaStep);
+          if (bulbaResult) return bulbaResult;
+          if (isTimedOut()) return buildTimeoutResult('Bulbapedia lookup');
+        } catch (err) {
+          if (isTimedOut() || err instanceof CardDeadlineExceededError) {
+            return buildTimeoutResult('Bulbapedia lookup');
+          }
+          throw err;
+        }
+
+        // Priority 4 (Alphabetical #1): Limitless TCG
+        if (!isTimedOut()) {
+          try {
+            const limitlessStep = await tryLimitlessStep(card);
+            waterfallLog.push(`4) Limitless TCG: ${limitlessStep.log}`);
+            const limitlessResult = formatStepOutcome('Limitless TCG', limitlessStep);
+            if (limitlessResult) return limitlessResult;
+            if (isTimedOut()) return buildTimeoutResult('Limitless TCG lookup');
+          } catch (err) {
+            if (isTimedOut() || err instanceof CardDeadlineExceededError) {
+              return buildTimeoutResult('Limitless TCG lookup');
+            }
+            throw err;
+          }
+        } else {
+          return buildTimeoutResult('Limitless TCG lookup');
+        }
+
+        // Priority 5 (Alphabetical #2): Pokémon TCG API
+        if (!isTimedOut()) {
+          try {
+            const pokeApiStep = await tryPokemonTcgApiStep(card);
+            waterfallLog.push(`5) Pokémon TCG API: ${pokeApiStep.log}`);
+            const pokeApiResult = formatStepOutcome('Pokémon TCG API', pokeApiStep);
+            if (pokeApiResult) return pokeApiResult;
+            if (isTimedOut()) return buildTimeoutResult('Pokémon TCG API lookup');
+          } catch (err) {
+            if (isTimedOut() || err instanceof CardDeadlineExceededError) {
+              return buildTimeoutResult('Pokémon TCG API lookup');
+            }
+            throw err;
+          }
+        } else {
+          return buildTimeoutResult('Pokémon TCG API lookup');
+        }
+
+        // Priority 6 (Alphabetical #3): TCGdex (Multi-Language: EN, JA, ZH-CN, ZH-TW, KO, FR, DE, ES, IT, PT, TH, ID, NL, PL)
+        if (!isTimedOut()) {
+          try {
+            const tcgdexStep = await tryTcgdexStep(card);
+            waterfallLog.push(`6) TCGdex: ${tcgdexStep.log}`);
+            const tcgdexResult = formatStepOutcome('TCGdex', tcgdexStep);
+            if (tcgdexResult) return tcgdexResult;
+            if (isTimedOut()) return buildTimeoutResult('TCGdex lookup');
+          } catch (err) {
+            if (isTimedOut() || err instanceof CardDeadlineExceededError) {
+              return buildTimeoutResult('TCGdex lookup');
+            }
+            throw err;
+          }
+        } else {
+          return buildTimeoutResult('TCGdex lookup');
+        }
+      } else {
+        return buildTimeoutResult('secondary source lookups');
+      }
+
+      const langInfo = detectPokemonLanguages(card);
       return {
-        status: 'ambiguous',
-        source,
+        status: 'not_found',
+        source: 'None',
         pairedUrl: null,
         imageUrl: null,
         fallbackImageUrl: null,
@@ -3287,122 +3566,16 @@ export async function verifyCardWaterfall(
         matchedNumber: null,
         matchedFinish: null,
         marketPrice: null,
-        candidates: step.candidates,
+        candidates: [],
         waterfallLog,
-        reason: `Multiple matching ${source} prints found for ${card.name} — review and pick the exact card in Workbench.`,
+        reason: langInfo.isNonEnglish
+          ? `${langInfo.label} variant not found across TCGplayer, PriceCharting, Bulbapedia, Limitless TCG, Pokémon TCG API, or TCGdex — paste a direct link or upload your own card photo in Workbench.`
+          : 'Could not verify a unique card link & artwork across TCGplayer, PriceCharting, Bulbapedia, Limitless TCG, Pokémon TCG API, or TCGdex — review and pair in Workbench.',
       };
-    }
-    if (step.status === 'verified' && step.candidate) {
-      const c = step.candidate;
-      if (!c.imageUrl) {
-        return {
-          status: 'no_image',
-          source,
-          pairedUrl: c.url,
-          imageUrl: null,
-          fallbackImageUrl: null,
-          matchedTitle: c.title,
-          matchedSet: c.subtitle,
-          matchedNumber: card.number || null,
-          matchedFinish: c.finish || null,
-          marketPrice: c.marketPrice,
-          candidates: [c],
-          waterfallLog,
-          reason: `Matched card on ${source}, but card image could not be retrieved — upload a photo or review in Workbench.`,
-        };
-      }
-      return {
-        status: 'verified',
-        source,
-        pairedUrl: c.url,
-        imageUrl: c.imageUrl,
-        fallbackImageUrl: c.fallbackImageUrl ?? null,
-        matchedTitle: c.title,
-        matchedSet: c.subtitle,
-        matchedNumber: card.number || null,
-        matchedFinish: c.finish || null,
-        marketPrice: c.marketPrice,
-        candidates: [c],
-        waterfallLog,
-        reason: null,
-      };
-    }
-    return null;
-  };
-
-  // Priority 1: TCGplayer (English cat 3 & Japan cat 85)
-  const tcgStep = await tryTcgplayerStep(card, options?.mappedGroup);
-  waterfallLog.push(`1) TCGplayer: ${tcgStep.log}`);
-  const tcgResult = formatStepOutcome('TCGplayer', tcgStep);
-  if (tcgResult) return tcgResult;
-
-  // Priority 2: PriceCharting
-  if (!isTimedOut()) {
-    const pcStep = await tryPriceChartingStep(card);
-    waterfallLog.push(`2) PriceCharting: ${pcStep.log}`);
-    const pcResult = formatStepOutcome('PriceCharting', pcStep);
-    if (pcResult) return pcResult;
-  } else {
-    waterfallLog.push('2) PriceCharting: skipped (per-card timeout budget reached).');
+    });
+  } finally {
+    clearTimeout(deadlineTimer);
   }
-
-  // Pokémon-only public APIs (Priority 3: Bulbapedia, then alphabetical: 4 Limitless TCG, 5 Pokémon TCG API, 6 TCGdex)
-  if (!isPokemonCard(card)) {
-    waterfallLog.push(
-      'Non-Pokémon card detected — skipped Pokémon-only public APIs (Bulbapedia, Limitless TCG, Pokémon TCG API, TCGdex).'
-    );
-  } else if (!isTimedOut()) {
-    // Priority 3: Bulbapedia
-    const bulbaStep = await tryBulbapediaStep(card);
-    waterfallLog.push(`3) Bulbapedia: ${bulbaStep.log}`);
-    const bulbaResult = formatStepOutcome('Bulbapedia', bulbaStep);
-    if (bulbaResult) return bulbaResult;
-
-    // Priority 4 (Alphabetical #1): Limitless TCG
-    if (!isTimedOut()) {
-      const limitlessStep = await tryLimitlessStep(card);
-      waterfallLog.push(`4) Limitless TCG: ${limitlessStep.log}`);
-      const limitlessResult = formatStepOutcome('Limitless TCG', limitlessStep);
-      if (limitlessResult) return limitlessResult;
-    }
-
-    // Priority 5 (Alphabetical #2): Pokémon TCG API
-    if (!isTimedOut()) {
-      const pokeApiStep = await tryPokemonTcgApiStep(card);
-      waterfallLog.push(`5) Pokémon TCG API: ${pokeApiStep.log}`);
-      const pokeApiResult = formatStepOutcome('Pokémon TCG API', pokeApiStep);
-      if (pokeApiResult) return pokeApiResult;
-    }
-
-    // Priority 6 (Alphabetical #3): TCGdex (Multi-Language: EN, JA, ZH-CN, ZH-TW, KO, FR, DE, ES, IT, PT, TH, ID, NL, PL)
-    if (!isTimedOut()) {
-      const tcgdexStep = await tryTcgdexStep(card);
-      waterfallLog.push(`6) TCGdex: ${tcgdexStep.log}`);
-      const tcgdexResult = formatStepOutcome('TCGdex', tcgdexStep);
-      if (tcgdexResult) return tcgdexResult;
-    }
-  } else {
-    waterfallLog.push('3–6) Secondary public APIs skipped (per-card timeout budget reached).');
-  }
-
-  const langInfo = detectPokemonLanguages(card);
-  return {
-    status: 'not_found',
-    source: 'None',
-    pairedUrl: null,
-    imageUrl: null,
-    fallbackImageUrl: null,
-    matchedTitle: null,
-    matchedSet: null,
-    matchedNumber: null,
-    matchedFinish: null,
-    marketPrice: null,
-    candidates: [],
-    waterfallLog,
-    reason: langInfo.isNonEnglish
-      ? `${langInfo.label} variant not found across TCGplayer, PriceCharting, Bulbapedia, Limitless TCG, Pokémon TCG API, or TCGdex — paste a direct link or upload your own card photo in Workbench.`
-      : 'Could not verify a unique card link & artwork across TCGplayer, PriceCharting, Bulbapedia, Limitless TCG, Pokémon TCG API, or TCGdex — review and pair in Workbench.',
-  };
 }
 
 export interface BatchVerifyRequestItem {

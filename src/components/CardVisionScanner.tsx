@@ -228,7 +228,7 @@ export default function CardVisionScanner({ onScanComplete }: CardVisionScannerP
         }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not process image.');
+      setError(formatUserFriendlyError(err, { action: 'Processing card photo' }));
     }
   };
 

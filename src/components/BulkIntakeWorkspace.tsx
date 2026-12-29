@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { authedApiFetch } from '../utils/apiClient';
+import { formatUserFriendlyError } from '../utils/userErrors';
 import type { CardRecord, CatalogCounters } from '../types/catalog';
 import {
   STANDARD_CONDITIONS,
@@ -477,8 +478,7 @@ export default function BulkIntakeWorkspace({
         updateTab(tab.tabId, (t) => ({
           ...t,
           fetchingPrice: false,
-          priceError:
-            err instanceof Error ? err.message : 'Failed to fetch Market Price from APIs.',
+          priceError: formatUserFriendlyError(err, { action: 'Fetching market price' }),
         }));
       }
     },
@@ -638,7 +638,7 @@ export default function BulkIntakeWorkspace({
         updateTab(tabId, (t) => ({
           ...t,
           scanning: false,
-          scanError: err instanceof Error ? err.message : 'Vision identification failed.',
+          scanError: formatUserFriendlyError(err, { action: 'Card vision scan' }),
         }));
       }
     },
@@ -678,7 +678,7 @@ export default function BulkIntakeWorkspace({
         updateTab(draft.tabId, (t) => ({
           ...t,
           scanning: false,
-          scanError: err instanceof Error ? err.message : 'Could not read image.',
+          scanError: formatUserFriendlyError(err, { action: 'Reading card photo' }),
         }));
       }
     }
@@ -694,7 +694,7 @@ export default function BulkIntakeWorkspace({
     } catch (err) {
       updateTab(activeTab.tabId, (t) => ({
         ...t,
-        scanError: err instanceof Error ? err.message : 'Could not read image.',
+        scanError: formatUserFriendlyError(err, { action: 'Reading card photo' }),
       }));
     }
   };

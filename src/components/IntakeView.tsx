@@ -27,6 +27,7 @@ import {
   selectPriceRowForCard,
   suggestGroupForSet,
 } from '../utils/tcgcsv';
+import { formatUserFriendlyError } from '../utils/userErrors';
 import CardVisionScanner, { type VisionIdentifiedCard } from './CardVisionScanner';
 import BulkIntakeWorkspace, { type BatchCardCreationItem } from './BulkIntakeWorkspace';
 
@@ -195,7 +196,7 @@ export default function IntakeView({
   useEffect(() => {
     if (showGroupPicker && tcgcsvGroups.length === 0) {
       ensureGroupsLoaded().catch((err) => {
-        setPriceError(err instanceof Error ? err.message : 'Failed to fetch tcgcsv groups.');
+        setPriceError(formatUserFriendlyError(err, { action: 'Loading tcgcsv groups' }));
       });
     }
   }, [showGroupPicker, tcgcsvGroups.length, ensureGroupsLoaded]);
@@ -291,9 +292,7 @@ export default function IntakeView({
           selection.row.subTypeName || 'Normal'
         );
       } catch (err) {
-        setPriceError(
-          err instanceof Error ? err.message : 'Failed to fetch pricing from tcgcsv.com.'
-        );
+        setPriceError(formatUserFriendlyError(err, { action: 'Fetching market pricing' }));
       } finally {
         setFetchingPrice(false);
       }
