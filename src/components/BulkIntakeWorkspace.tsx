@@ -16,6 +16,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import { authedApiFetch } from '../utils/apiClient';
 import type { CardRecord, CatalogCounters } from '../types/catalog';
 import {
   STANDARD_CONDITIONS,
@@ -569,15 +570,13 @@ export default function BulkIntakeWorkspace({
         scanError: null,
       }));
       try {
-        const res = await fetch('/api/intake/identify', {
+        const res = await authedApiFetch('/api/intake/identify', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          actionLabel: 'Card vision scan',
           body: JSON.stringify({ frontImage: dataUrl, mimeType: 'image/jpeg' }),
         });
         const payload = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(payload.error || `Vision scan failed (HTTP ${res.status}).`);
-        }
         const card = payload.card as VisionIdentifiedCard;
         const stdCond = STANDARD_CONDITIONS.find(
           (c) => c.toUpperCase() === (card.condition || '').toUpperCase()

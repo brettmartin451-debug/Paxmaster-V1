@@ -9,6 +9,8 @@ import {
   SwitchCamera,
   X,
 } from 'lucide-react';
+import { authedApiFetch } from '../utils/apiClient';
+import { formatUserFriendlyError } from '../utils/userErrors';
 
 export interface VisionIdentifiedCard {
   is_slab: boolean;
@@ -153,9 +155,10 @@ export default function CardVisionScanner({ onScanComplete }: CardVisionScannerP
       setError(null);
 
       try {
-        const response = await fetch('/api/intake/identify', {
+        const response = await authedApiFetch('/api/intake/identify', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          actionLabel: 'Card vision scan',
           body: JSON.stringify({
             frontImage: frontDataUrl,
             backImage: backDataUrl || undefined,
@@ -164,15 +167,11 @@ export default function CardVisionScanner({ onScanComplete }: CardVisionScannerP
         });
 
         const payload = await response.json().catch(() => ({}));
-        if (!response.ok) {
-          throw new Error(payload.error || `Scan failed (HTTP ${response.status}).`);
-        }
-
         const card = payload.card as VisionIdentifiedCard;
         setLastIdentified(card);
         onScanComplete(card);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to scan card.');
+        setError(formatUserFriendlyError(err, { action: 'Card vision scan' }));
       } finally {
         setScanning(false);
       }

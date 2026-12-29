@@ -17,18 +17,24 @@ import { buildExternalCardLinks } from '../utils/cardImages';
 import {
   type CardVerificationRecord,
   type ServerVerifyResult,
+  type VerificationOrigin,
   applyConditionMultiplier,
   getConditionMultiplier,
   isSafeExternalHref,
   verifyCardViaServer,
 } from '../utils/cardVerification';
+import { formatUserFriendlyError } from '../utils/userErrors';
 
 interface CardImagePreviewModalProps {
   card: CardRecord;
   setMappings: SetMappingMap;
   verification?: CardVerificationRecord;
   customPhotoUrl?: string;
-  onVerificationResult?: (card: CardRecord, result: ServerVerifyResult) => void;
+  onVerificationResult?: (
+    card: CardRecord,
+    result: ServerVerifyResult,
+    origin?: VerificationOrigin
+  ) => void;
   onVerifyActivityChange?: (delta: 1 | -1) => void;
   onSendToWorkbench?: (card: CardRecord, reason: string) => void;
   onClose: () => void;
@@ -59,32 +65,54 @@ export default function CardImagePreviewModal({
 
   const externalLinks = buildExternalCardLinks(card);
 
-  const runLiveVerify = useCallback(async () => {
-    setLoading(true);
-    setFetchError(null);
-    setImgFailed(false);
-    onVerifyActivityChange?.(1);
-    try {
-      const res = await verifyCardViaServer(card, {
-        pairedUrl: verification?.pairedUrl,
-        setMappings,
-      });
-      setLiveResult(res);
-      if (customPhotoUrl) {
-        setImgSrc(customPhotoUrl);
-        setFallbackSrc(res.imageUrl || res.fallbackImageUrl);
-      } else {
-        setImgSrc(res.imageUrl || res.fallbackImageUrl || null);
-        setFallbackSrc(res.fallbackImageUrl || null);
+  const runLiveVerify = useCallback(
+    async (persistToWorkspace: boolean) => {
+      setLoading(true);
+      setFetchError(null);
+      setImgFailed(false);
+      if (persistToWorkspace) {
+        onVerifyActivityChange?.(1);
       }
-      onVerificationResult?.(card, res);
-    } catch (err) {
-      setFetchError(err instanceof Error ? err.message : 'Live verification failed.');
-    } finally {
-      onVerifyActivityChange?.(-1);
-      setLoading(false);
-    }
-  }, [card, verification?.pairedUrl, setMappings, customPhotoUrl, onVerificationResult, onVerifyActivityChange]);
+      try {
+        const res = await verifyCardViaServer(card, {
+          pairedUrl: verification?.pairedUrl,
+          manualOverride: verification?.manualOverride,
+          setMappings,
+        });
+        setLiveResult(res);
+        if (customPhotoUrl) {
+          setImgSrc(customPhotoUrl);
+          setFallbackSrc(res.imageUrl || res.fallbackImageUrl);
+        } else {
+          setImgSrc(res.imageUrl || res.fallbackImageUrl || null);
+          setFallbackSrc(res.fallbackImageUrl || null);
+        }
+        // Task 5: Viewing a card image never silently creates verification records in Firestore;
+        // only an explicit "Re-verify & Price" click persists a record (attributed as card_preview).
+        if (persistToWorkspace) {
+          onVerificationResult?.(card, res, 'card_preview');
+        }
+      } catch (err) {
+        setFetchError(
+          formatUserFriendlyError(err, { action: 'Card artwork lookup' })
+        );
+      } finally {
+        if (persistToWorkspace) {
+          onVerifyActivityChange?.(-1);
+        }
+        setLoading(false);
+      }
+    },
+    [
+      card,
+      verification?.pairedUrl,
+      verification?.manualOverride,
+      setMappings,
+      customPhotoUrl,
+      onVerificationResult,
+      onVerifyActivityChange,
+    ]
+  );
 
   useEffect(() => {
     setImgFailed(false);
@@ -104,7 +132,8 @@ export default function CardImagePreviewModal({
       setLoading(false);
       return;
     }
-    runLiveVerify();
+    // Display-only lookup on preview open (does not create a verification record)
+    void runLiveVerify(false);
     // Only auto-run on card change
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [card.id]);
@@ -388,7 +417,7 @@ export default function CardImagePreviewModal({
             <button
               type="button"
               disabled={loading}
-              onClick={runLiveVerify}
+              onClick={() => void runLiveVerify(true)}
               className="min-h-[40px] px-3.5 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] hover:bg-[#EFE8D8] disabled:opacity-40 text-xs font-semibold text-[#14213D] flex items-center gap-1.5"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />

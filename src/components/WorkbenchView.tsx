@@ -31,10 +31,11 @@ import {
   type CardVerificationMap,
   type CustomCardPhotoMap,
   type ServerVerifyResult,
+  type VerificationOrigin,
   formatRelativeCheckTime,
-  isCardEligibleForPriceProposal,
-  resolveEffectiveProposalEvaluation,
+  summarizeVerificationState,
 } from '../utils/cardVerification';
+import type { ResetVerificationProgress } from '../utils/cloudSync';
 import WorkbenchCardReviewPanel, {
   type ApproveReviewedCardPayload,
 } from './WorkbenchCardReviewPanel';
@@ -57,8 +58,10 @@ export type WorkbenchTab =
 
 export interface DailyAuditUiState {
   running: boolean;
+  phase?: 'checking' | 'persisting';
   current: number;
   total: number;
+  skippedFresh?: number;
   lastRunAt: string | null;
 }
 
@@ -71,8 +74,14 @@ interface WorkbenchViewProps {
   dailyAudit: DailyAuditUiState;
   autoDailyAuditEnabled: boolean;
   onToggleAutoDailyAudit: (enabled: boolean) => void;
+  checkStalenessHours: number;
+  onChangeCheckStalenessHours: (hours: number) => void;
+  onForceFullDailyCheck?: () => void;
   canResetVerificationState: boolean;
   resettingVerifications: boolean;
+  resetProgress?: ResetVerificationProgress | null;
+  resetCompletionNotice?: string | null;
+  onDismissResetCompletionNotice?: () => void;
   resetBlockedReason?: string | null;
   onResetVerificationState: () => Promise<string | null | void>;
   initialTab?: WorkbenchTab;
@@ -84,7 +93,11 @@ interface WorkbenchViewProps {
   onRepriceAndQueueLabel: (card: CardRecord, newAsking: number) => void;
   onSyncAllPriceLabels: (items: LabelPriceUpdateItem[]) => void;
   onApproveReviewedCard: (payload: ApproveReviewedCardPayload) => void;
-  onSingleCardVerified: (card: CardRecord, result: ServerVerifyResult) => void;
+  onSingleCardVerified: (
+    card: CardRecord,
+    result: ServerVerifyResult,
+    origin?: VerificationOrigin
+  ) => void;
   onVerifyActivityChange?: (delta: 1 | -1) => void;
   approvingCardIds?: ReadonlySet<string>;
   bulkApprovingProposals?: boolean;
@@ -109,8 +122,14 @@ export default function WorkbenchView({
   dailyAudit,
   autoDailyAuditEnabled,
   onToggleAutoDailyAudit,
+  checkStalenessHours,
+  onChangeCheckStalenessHours,
+  onForceFullDailyCheck,
   canResetVerificationState,
   resettingVerifications,
+  resetProgress = null,
+  resetCompletionNotice = null,
+  onDismissResetCompletionNotice,
   resetBlockedReason,
   onResetVerificationState,
   initialTab,
@@ -152,30 +171,26 @@ export default function WorkbenchView({
     }
   }, [initialTab]);
 
-  const reviewQueueCount = useMemo(
-    () =>
-      cards.filter((c) => isLocatedCard(c) && verifications[c.id]?.status === 'needs_review')
-        .length,
+  // Canonical verification summary shared 1:1 with Daily Check completion toasts & notifications (Tasks 2 & 5)
+  const verificationSummary = useMemo(
+    () => summarizeVerificationState(cards, verifications),
     [cards, verifications]
   );
 
-  // Task 2b & Task 6: Count strictly eligible active cards with resolvable pending proposals
-  const pendingProposalCount = useMemo(
-    () =>
-      cards.filter((c) => {
-        if (!isCardEligibleForPriceProposal(c)) return false;
-        const rec = verifications[c.id];
-        if (!rec || rec.proposalStatus !== 'pending') return false;
-        return resolveEffectiveProposalEvaluation(c, rec) !== null;
-      }).length,
-    [cards, verifications]
-  );
+  const reviewQueueCount = verificationSummary.reviewQueueCount;
+  const pendingProposalCount = verificationSummary.pendingProposalCount;
+  const totalVerificationRecords = verificationSummary.totalRecords;
 
-  // Task 6: Count strictly over verification records belonging to cards currently in the catalog
-  const totalVerificationRecords = useMemo(
-    () => cards.filter((c) => Boolean(verifications[c.id])).length,
-    [cards, verifications]
-  );
+  const originBreakdownParts = useMemo(() => {
+    const { byOrigin } = verificationSummary;
+    const parts: string[] = [];
+    if (byOrigin.daily_check > 0) parts.push(`${byOrigin.daily_check.toLocaleString()} Daily Check`);
+    if (byOrigin.price_refresh > 0) parts.push(`${byOrigin.price_refresh.toLocaleString()} Price Refresh`);
+    if (byOrigin.manual_review > 0) parts.push(`${byOrigin.manual_review.toLocaleString()} Manual Review`);
+    if (byOrigin.card_preview > 0) parts.push(`${byOrigin.card_preview.toLocaleString()} Card Preview`);
+    if (byOrigin.unattributed > 0) parts.push(`${byOrigin.unattributed.toLocaleString()} Prior`);
+    return parts;
+  }, [verificationSummary]);
 
   const analysis = useMemo(
     () =>
@@ -221,7 +236,9 @@ export default function WorkbenchView({
                 <ShieldCheck className="w-3.5 h-3.5" />
               )}
               {dailyAudit.running
-                ? `Checking ${dailyAudit.current}/${dailyAudit.total}...`
+                ? dailyAudit.phase === 'persisting'
+                  ? 'Saving results to cloud...'
+                  : `Checking ${dailyAudit.current}/${dailyAudit.total}...`
                 : 'Run Daily Link & Price Check'}
             </button>
             <button
@@ -280,10 +297,46 @@ export default function WorkbenchView({
                   <span>{totalVerificationRecords.toLocaleString()} verification records</span>
                 </>
               )}
+              {originBreakdownParts.length > 0 && (
+                <span className="text-[11px] text-[var(--pm-ink-muted)]">
+                  {' '}
+                  ({originBreakdownParts.join(' · ')})
+                </span>
+              )}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {/* Staleness Window Control (Task 7): skip unchanged fresh cards during Daily Check */}
+            <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-[var(--pm-ink)]">
+              <span className="font-semibold text-[11px]">Re-check window:</span>
+              <select
+                value={checkStalenessHours}
+                onChange={(e) => onChangeCheckStalenessHours(Number(e.target.value))}
+                disabled={dailyAudit.running}
+                aria-label="Re-check staleness window"
+                className="bg-transparent font-mono text-[11px] font-bold text-[var(--pm-ink)] focus:outline-none cursor-pointer"
+              >
+                <option value={6}>6h</option>
+                <option value={12}>12h</option>
+                <option value={24}>24h (Default)</option>
+                <option value={72}>72h</option>
+                <option value={0}>Always re-check</option>
+              </select>
+            </label>
+
+            {onForceFullDailyCheck && checkStalenessHours > 0 && totalVerificationRecords > 0 && (
+              <button
+                type="button"
+                disabled={dailyAudit.running}
+                onClick={onForceFullDailyCheck}
+                title="Ignore the re-check window and verify every eligible card right now"
+                className="min-h-[34px] px-2.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] disabled:opacity-45 text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)] text-[11px] font-semibold whitespace-nowrap transition-colors"
+              >
+                Force Full Re-check
+              </button>
+            )}
+
             {/* Opt-in 24h Automatic Sweep Toggle (OFF by default) */}
             <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] cursor-pointer select-none">
               <input
@@ -319,11 +372,70 @@ export default function WorkbenchView({
                 ) : (
                   <RotateCcw className="w-3.5 h-3.5 text-[var(--pm-accent)]" />
                 )}
-                Reset Verification State
+                {resettingVerifications && resetProgress
+                  ? `Resetting (${resetProgress.remaining.toLocaleString()} left)...`
+                  : 'Reset Verification State'}
               </button>
             )}
           </div>
         </div>
+
+        {/* Live Verification Reset Progress Banner (Task 8) */}
+        {resettingVerifications && resetProgress && (
+          <div
+            role="status"
+            className="rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)]/70 px-4 py-3 space-y-2 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-[var(--pm-ink)]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--pm-accent)]" />
+                <span>
+                  Resetting verification state ({resetProgress.via === 'server' ? 'server bulk delete' : 'batched cleanup'})...
+                </span>
+              </div>
+              <span className="font-mono tabular-nums font-bold text-[var(--pm-accent)]">
+                {resetProgress.remaining.toLocaleString()} remaining ·{' '}
+                {resetProgress.deleted.toLocaleString()}/
+                {Math.max(resetProgress.total, resetProgress.deleted).toLocaleString()} cleared
+              </span>
+            </div>
+            {resetProgress.total > 0 && (
+              <div className="w-full h-2 bg-[var(--pm-surface)] rounded-full overflow-hidden border border-[var(--pm-border-subtle)]">
+                <div
+                  className="h-full bg-[var(--pm-accent)] transition-all duration-200"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round((resetProgress.deleted / Math.max(1, resetProgress.total)) * 100)
+                    )}%`,
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Explicit Reset Completion Confirmation Banner (Task 8) */}
+        {!resettingVerifications && resetCompletionNotice && (
+          <div
+            role="status"
+            className="rounded-xl border border-emerald-300/80 dark:border-emerald-700/60 bg-emerald-50/90 dark:bg-emerald-950/35 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-emerald-950 dark:text-emerald-200"
+          >
+            <div className="flex items-center gap-2 font-medium">
+              <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span>{resetCompletionNotice}</span>
+            </div>
+            {onDismissResetCompletionNotice && (
+              <button
+                type="button"
+                onClick={onDismissResetCompletionNotice}
+                className="px-2 py-1 rounded-lg border border-emerald-300/70 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/50 font-semibold shrink-0"
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Refusal Notice when attempting Reset during an active verification operation (Task 4) */}
         {canResetVerificationState && resetRefusalNotice && (
@@ -397,13 +509,34 @@ export default function WorkbenchView({
         )}
 
         {dailyAudit.running && dailyAudit.total > 0 && (
-          <div className="w-full h-2 bg-[var(--pm-surface-muted)] rounded-full overflow-hidden">
-            <div
-              className="h-full bg-[var(--pm-accent)] transition-all duration-300"
-              style={{
-                width: `${Math.min(100, Math.round((dailyAudit.current / dailyAudit.total) * 100))}%`,
-              }}
-            />
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px] font-mono text-[var(--pm-ink-muted)]">
+              <span>
+                {dailyAudit.phase === 'persisting'
+                  ? 'Saving settled verification results to Firestore...'
+                  : `Checking cards ${dailyAudit.current.toLocaleString()}/${dailyAudit.total.toLocaleString()}`}
+                {(dailyAudit.skippedFresh ?? 0) > 0
+                  ? ` · ${(dailyAudit.skippedFresh ?? 0).toLocaleString()} fresh skipped`
+                  : ''}
+              </span>
+              <span>
+                {dailyAudit.phase === 'persisting'
+                  ? 'Persisting...'
+                  : `${Math.min(100, Math.round((dailyAudit.current / dailyAudit.total) * 100))}%`}
+              </span>
+            </div>
+            <div className="w-full h-2 bg-[var(--pm-surface-muted)] rounded-full overflow-hidden">
+              <div
+                className="h-full bg-[var(--pm-accent)] transition-all duration-300"
+                style={{
+                  width: `${
+                    dailyAudit.phase === 'persisting'
+                      ? 100
+                      : Math.min(100, Math.round((dailyAudit.current / dailyAudit.total) * 100))
+                  }%`,
+                }}
+              />
+            </div>
           </div>
         )}
       </section>

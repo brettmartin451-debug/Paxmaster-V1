@@ -57,6 +57,8 @@ interface CatalogViewProps {
   unverifiedCardIds: Set<string>;
   pendingProposalCount: number;
   dailyAuditRunning: boolean;
+  serverCatalogConfirmed?: boolean;
+  cloudSyncing?: boolean;
   pricingRules: PricingRules;
   canViewCostBasis?: boolean;
   onSelectCard: (cardId: string) => void;
@@ -115,6 +117,8 @@ export default function CatalogView({
   unverifiedCardIds,
   pendingProposalCount,
   dailyAuditRunning,
+  serverCatalogConfirmed = true,
+  cloudSyncing = false,
   pricingRules,
   canViewCostBasis = true,
   onSelectCard,
@@ -1443,37 +1447,49 @@ export default function CatalogView({
         </div>
       )}
 
-      {/* Empty State */}
+      {/* Empty / Syncing State (Task 3: never show empty catalog while server sync is pending) */}
       {filteredCards.length === 0 ? (
-        <div className="pm-card border rounded-2xl p-10 text-center">
-          <p className="font-display text-lg font-semibold text-[var(--pm-ink)]">
-            {locatedCards.length === 0 ? 'No cards in catalog yet' : 'No matching cards found'}
-          </p>
-          <p className="mt-1.5 text-sm text-[var(--pm-ink-muted)] max-w-md mx-auto">
-            {locatedCards.length === 0
-              ? 'Import a catalog JSON file or log your first card through Intake.'
-              : 'Try broadening your search or clearing active filters.'}
-          </p>
-          <div className="mt-5 flex items-center justify-center gap-3">
-            {hasActiveFilters ? (
-              <button
-                type="button"
-                onClick={resetFilters}
-                className="min-h-[42px] px-5 py-2 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-sm font-semibold transition-colors"
-              >
-                Clear Filters
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={onGoToIntake}
-                className="min-h-[42px] px-5 py-2 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-sm font-semibold transition-colors"
-              >
-                Add First Card
-              </button>
-            )}
+        locatedCards.length === 0 && (!serverCatalogConfirmed || cloudSyncing) ? (
+          <div className="pm-card border rounded-2xl p-10 text-center space-y-2">
+            <Loader2 className="w-7 h-7 animate-spin text-[var(--pm-accent)] mx-auto" />
+            <p className="font-display text-lg font-semibold text-[var(--pm-ink)]">
+              Syncing catalog from cloud...
+            </p>
+            <p className="text-sm text-[var(--pm-ink-muted)] max-w-md mx-auto">
+              Waiting for the cloud server to confirm your workspace inventory. Your cards are safe.
+            </p>
           </div>
-        </div>
+        ) : (
+          <div className="pm-card border rounded-2xl p-10 text-center">
+            <p className="font-display text-lg font-semibold text-[var(--pm-ink)]">
+              {locatedCards.length === 0 ? 'No cards in catalog yet' : 'No matching cards found'}
+            </p>
+            <p className="mt-1.5 text-sm text-[var(--pm-ink-muted)] max-w-md mx-auto">
+              {locatedCards.length === 0
+                ? 'Import a catalog JSON file or log your first card through Intake.'
+                : 'Try broadening your search or clearing active filters.'}
+            </p>
+            <div className="mt-5 flex items-center justify-center gap-3">
+              {hasActiveFilters ? (
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="min-h-[42px] px-5 py-2 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-sm font-semibold transition-colors"
+                >
+                  Clear Filters
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onGoToIntake}
+                  className="min-h-[42px] px-5 py-2 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-sm font-semibold transition-colors"
+                >
+                  Add First Card
+                </button>
+              )}
+            </div>
+          </div>
+        )
       ) : (
         <>
           {/* Desktop Data Table — Clean, Low-Noise Layout */}

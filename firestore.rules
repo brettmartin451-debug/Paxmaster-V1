@@ -237,7 +237,8 @@ service cloud.firestore {
           'ownerId', 'cardId', 'status', 'issueType', 'reason', 'source', 'pairedUrl',
           'imageUrl', 'fallbackImageUrl', 'matchedTitle', 'matchedSet', 'matchedNumber',
           'matchedFinish', 'proposedMarket', 'rawNmMarket', 'proposalStatus', 'proposalFlag',
-          'candidates', 'waterfallLog', 'lastCheckedAt', 'manualOverride', 'createdAt', 'updatedAt'
+          'candidates', 'waterfallLog', 'lastCheckedAt', 'manualOverride',
+          'origin', 'inputFingerprint', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == userId
         && isValidId(data.ownerId)
@@ -250,6 +251,8 @@ service cloud.firestore {
         && optStr(data, 'proposalStatus', 24)
         && optStr(data, 'proposalFlag', 32)
         && optBool(data, 'manualOverride')
+        && optStr(data, 'origin', 24)
+        && optStr(data, 'inputFingerprint', 128)
         && isValidVerificationCandidates(data)
         && isValidWaterfallLog(data)
         && data.createdAt is timestamp
@@ -628,7 +631,8 @@ service cloud.firestore {
               'imageUrl', 'fallbackImageUrl', 'matchedTitle', 'matchedSet',
               'matchedNumber', 'matchedFinish', 'proposedMarket', 'rawNmMarket',
               'proposalStatus', 'proposalFlag', 'candidates',
-              'waterfallLog', 'lastCheckedAt', 'manualOverride', 'updatedAt'
+              'waterfallLog', 'lastCheckedAt', 'manualOverride',
+              'origin', 'inputFingerprint', 'updatedAt'
             ])
           )
           && hasWorkspace(userId);

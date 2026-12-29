@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { User } from 'firebase/auth';
 import {
+  Activity,
   Check,
   Cloud,
   CloudOff,
@@ -37,6 +38,7 @@ interface CloudAccountMenuProps {
   onSignOut: () => void;
   onPushLocalToCloud: () => void;
   onOpenTeamSync: () => void;
+  onOpenUsageSafety?: () => void;
   onOpenReleasePublisher?: () => void;
   onOpenWipeDatabase?: () => void;
   onLeaveSharedWorkspace: () => void;
@@ -59,6 +61,7 @@ export default function CloudAccountMenu({
   onSignOut,
   onPushLocalToCloud,
   onOpenTeamSync,
+  onOpenUsageSafety,
   onOpenReleasePublisher,
   onOpenWipeDatabase,
   onLeaveSharedWorkspace,
@@ -351,6 +354,20 @@ export default function CloudAccountMenu({
                 <Users className="w-3.5 h-3.5" />
                 {sharedConnection ? 'Live Sync & Role Settings' : 'Share Live Database / Team'}
               </button>
+
+              {canPushCatalog && onOpenUsageSafety && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpen(false);
+                    onOpenUsageSafety();
+                  }}
+                  className="w-full min-h-[38px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Activity className="w-3.5 h-3.5 text-[var(--pm-accent)]" />
+                  Usage &amp; Safety
+                </button>
+              )}
 
               {canPushCatalog && (
                 <button

@@ -30,6 +30,8 @@ import {
 import { type PricingRules, computeRuleAskingPrice } from '../utils/pricingRules';
 import type { SetMappingMap } from '../utils/tcgcsv';
 import { verifyCardViaServer, verificationSourceToSrcTag } from '../utils/cardVerification';
+import { authedApiFetch } from '../utils/apiClient';
+import { formatUserFriendlyError } from '../utils/userErrors';
 import {
   type ExtractedVideoFrame,
   type GridLayoutPreset,
@@ -410,9 +412,10 @@ export default function BulkMediaImportView({
           `Scanning page ${p + 1} of ${gridPages.length} (${gridLayout.toUpperCase()}) with AI Vision...`
         );
 
-        const res = await fetch('/api/intake/bulk-scan', {
+        const res = await authedApiFetch('/api/intake/bulk-scan', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          actionLabel: `Grid scan (page ${p + 1})`,
           signal: controller.signal,
           body: JSON.stringify({
             mode: 'grid',
@@ -422,9 +425,6 @@ export default function BulkMediaImportView({
         });
 
         const payload = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(payload?.error || `Bulk scan failed on page ${p + 1} (HTTP ${res.status}).`);
-        }
 
         const rawCards = Array.isArray(payload?.cards) ? (payload.cards as BulkVisionCardRaw[]) : [];
         for (const raw of rawCards) {
@@ -458,7 +458,7 @@ export default function BulkMediaImportView({
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
       if (mountedRef.current) {
-        setScanError(err instanceof Error ? err.message : 'Failed scanning grid photo(s).');
+        setScanError(formatUserFriendlyError(err, { action: 'Grid photo scan' }));
       }
     } finally {
       if (mountedRef.current) {
@@ -492,9 +492,10 @@ export default function BulkMediaImportView({
           })...`
         );
 
-        const res = await fetch('/api/intake/bulk-scan', {
+        const res = await authedApiFetch('/api/intake/bulk-scan', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          actionLabel: `Video scan (batch ${chunkIdx + 1})`,
           signal: controller.signal,
           body: JSON.stringify({
             mode: 'video_frames',
@@ -504,11 +505,6 @@ export default function BulkMediaImportView({
         });
 
         const payload = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(
-            payload?.error || `Video scan failed on batch ${chunkIdx + 1} (HTTP ${res.status}).`
-          );
-        }
 
         const rawCards = Array.isArray(payload?.cards) ? (payload.cards as BulkVisionCardRaw[]) : [];
         const chunkKeys = new Set<string>();

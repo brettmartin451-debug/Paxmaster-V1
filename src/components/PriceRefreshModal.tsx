@@ -41,6 +41,7 @@ import {
   isSafeExternalHref,
   verifyCardViaServer,
 } from '../utils/cardVerification';
+import { formatUserFriendlyError } from '../utils/userErrors';
 import SetMappingModal from './SetMappingModal';
 
 interface PriceRefreshModalProps {
@@ -176,6 +177,7 @@ function buildProposalVerificationUpdate(params: {
         waterfallLog: waterfallLog.length > 0 ? waterfallLog : existing.waterfallLog || [],
         lastCheckedAt: checkedAtIso,
         manualOverride: existing.manualOverride,
+        origin: existing.origin ?? 'price_refresh',
       },
       queuedNewProposal: false,
       preservedExistingPending: true,
@@ -233,6 +235,7 @@ function buildProposalVerificationUpdate(params: {
       waterfallLog,
       lastCheckedAt: checkedAtIso,
       manualOverride: existing?.manualOverride,
+      origin: 'price_refresh',
     },
     queuedNewProposal: hasPriceChange,
     preservedExistingPending: false,
@@ -371,10 +374,9 @@ export default function PriceRefreshModal({
             products = productsRes.data;
             prices = pricesRes.data;
           } catch (err) {
-            const errMsg =
-              err instanceof Error
-                ? err.message
-                : `Failed to fetch group ${group.groupId} from tcgcsv.com.`;
+            const errMsg = formatUserFriendlyError(err, {
+              action: `Fetching ${group.groupName}`,
+            });
             errors.push(
               `${group.groupName} (ID ${group.groupId}): ${errMsg} — retrying via 7-source waterfall`
             );
@@ -705,9 +707,7 @@ export default function PriceRefreshModal({
                     cardId: card.id,
                     cardName: card.name,
                     set: card.set,
-                    reason: `Waterfall lookup failed (${
-                      err instanceof Error ? err.message : 'network error'
-                    })`,
+                    reason: formatUserFriendlyError(err, { action: 'Card lookup' }),
                   });
                 } finally {
                   completed += 1;

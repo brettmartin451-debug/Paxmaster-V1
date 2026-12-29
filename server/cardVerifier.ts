@@ -3163,17 +3163,53 @@ async function tryTcgdexStep(card: VerifyCardInput): Promise<{
 
 // ---- Full Waterfall Verifier (POST /api/cards/verify) ----
 
+function isAutomatedWaterfallDomain(urlStr: string): boolean {
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    return (
+      host === 'tcgplayer.com' ||
+      host.endsWith('.tcgplayer.com') ||
+      host === 'pricecharting.com' ||
+      host.endsWith('.pricecharting.com') ||
+      host === 'bulbapedia.bulbagarden.net' ||
+      host === 'limitlesstcg.com' ||
+      host.endsWith('.limitlesstcg.com') ||
+      host === 'tcgdex.net' ||
+      host.endsWith('.tcgdex.net') ||
+      host === 'pokemontcg.io' ||
+      host.endsWith('.pokemontcg.io')
+    );
+  } catch {
+    return false;
+  }
+}
+
+const MAX_WATERFALL_CARD_TIMEOUT_MS = 18_000;
+
 export async function verifyCardWaterfall(
   card: VerifyCardInput,
   options?: {
     pairedUrl?: string;
+    manualOverride?: boolean;
     mappedGroup?: { categoryId: number; groupId: number };
   }
 ): Promise<ServerVerifyResult> {
   const waterfallLog: string[] = [];
+  const deadline = Date.now() + MAX_WATERFALL_CARD_TIMEOUT_MS;
+  const isTimedOut = () => Date.now() > deadline;
 
-  // Step 0: If card already has a confirmed pairedUrl, verify it first to detect broken links!
-  if (options?.pairedUrl) {
+  // Step 0 (Task 1 determinism fix):
+  // Only run direct HTML scraping on a saved pairedUrl when the user manually paired/overrode it
+  // (`manualOverride === true`) OR when it points to a custom non-waterfall domain.
+  // Automated TCGplayer/PriceCharting/etc. URLs from prior runs MUST re-enter the deterministic
+  // structured API waterfall (tcgcsv -> PriceCharting -> ...) so repeat checks on unchanged data
+  // follow the exact same deterministic path and produce identical prices and flags.
+  const shouldDirectCheckPairedUrl = Boolean(
+    options?.pairedUrl &&
+      (options.manualOverride === true || !isAutomatedWaterfallDomain(options.pairedUrl))
+  );
+
+  if (shouldDirectCheckPairedUrl && options?.pairedUrl) {
     const pairCheck = await pairCardFromDirectUrl(options.pairedUrl, card);
     if (!pairCheck.paired) {
       waterfallLog.push(`Saved link check failed: ${pairCheck.statusMessage}`);
@@ -3301,17 +3337,21 @@ export async function verifyCardWaterfall(
   if (tcgResult) return tcgResult;
 
   // Priority 2: PriceCharting
-  const pcStep = await tryPriceChartingStep(card);
-  waterfallLog.push(`2) PriceCharting: ${pcStep.log}`);
-  const pcResult = formatStepOutcome('PriceCharting', pcStep);
-  if (pcResult) return pcResult;
+  if (!isTimedOut()) {
+    const pcStep = await tryPriceChartingStep(card);
+    waterfallLog.push(`2) PriceCharting: ${pcStep.log}`);
+    const pcResult = formatStepOutcome('PriceCharting', pcStep);
+    if (pcResult) return pcResult;
+  } else {
+    waterfallLog.push('2) PriceCharting: skipped (per-card timeout budget reached).');
+  }
 
   // Pokémon-only public APIs (Priority 3: Bulbapedia, then alphabetical: 4 Limitless TCG, 5 Pokémon TCG API, 6 TCGdex)
   if (!isPokemonCard(card)) {
     waterfallLog.push(
       'Non-Pokémon card detected — skipped Pokémon-only public APIs (Bulbapedia, Limitless TCG, Pokémon TCG API, TCGdex).'
     );
-  } else {
+  } else if (!isTimedOut()) {
     // Priority 3: Bulbapedia
     const bulbaStep = await tryBulbapediaStep(card);
     waterfallLog.push(`3) Bulbapedia: ${bulbaStep.log}`);
@@ -3319,22 +3359,30 @@ export async function verifyCardWaterfall(
     if (bulbaResult) return bulbaResult;
 
     // Priority 4 (Alphabetical #1): Limitless TCG
-    const limitlessStep = await tryLimitlessStep(card);
-    waterfallLog.push(`4) Limitless TCG: ${limitlessStep.log}`);
-    const limitlessResult = formatStepOutcome('Limitless TCG', limitlessStep);
-    if (limitlessResult) return limitlessResult;
+    if (!isTimedOut()) {
+      const limitlessStep = await tryLimitlessStep(card);
+      waterfallLog.push(`4) Limitless TCG: ${limitlessStep.log}`);
+      const limitlessResult = formatStepOutcome('Limitless TCG', limitlessStep);
+      if (limitlessResult) return limitlessResult;
+    }
 
     // Priority 5 (Alphabetical #2): Pokémon TCG API
-    const pokeApiStep = await tryPokemonTcgApiStep(card);
-    waterfallLog.push(`5) Pokémon TCG API: ${pokeApiStep.log}`);
-    const pokeApiResult = formatStepOutcome('Pokémon TCG API', pokeApiStep);
-    if (pokeApiResult) return pokeApiResult;
+    if (!isTimedOut()) {
+      const pokeApiStep = await tryPokemonTcgApiStep(card);
+      waterfallLog.push(`5) Pokémon TCG API: ${pokeApiStep.log}`);
+      const pokeApiResult = formatStepOutcome('Pokémon TCG API', pokeApiStep);
+      if (pokeApiResult) return pokeApiResult;
+    }
 
     // Priority 6 (Alphabetical #3): TCGdex (Multi-Language: EN, JA, ZH-CN, ZH-TW, KO, FR, DE, ES, IT, PT, TH, ID, NL, PL)
-    const tcgdexStep = await tryTcgdexStep(card);
-    waterfallLog.push(`6) TCGdex: ${tcgdexStep.log}`);
-    const tcgdexResult = formatStepOutcome('TCGdex', tcgdexStep);
-    if (tcgdexResult) return tcgdexResult;
+    if (!isTimedOut()) {
+      const tcgdexStep = await tryTcgdexStep(card);
+      waterfallLog.push(`6) TCGdex: ${tcgdexStep.log}`);
+      const tcgdexResult = formatStepOutcome('TCGdex', tcgdexStep);
+      if (tcgdexResult) return tcgdexResult;
+    }
+  } else {
+    waterfallLog.push('3–6) Secondary public APIs skipped (per-card timeout budget reached).');
   }
 
   const langInfo = detectPokemonLanguages(card);
@@ -3355,4 +3403,60 @@ export async function verifyCardWaterfall(
       ? `${langInfo.label} variant not found across TCGplayer, PriceCharting, Bulbapedia, Limitless TCG, Pokémon TCG API, or TCGdex — paste a direct link or upload your own card photo in Workbench.`
       : 'Could not verify a unique card link & artwork across TCGplayer, PriceCharting, Bulbapedia, Limitless TCG, Pokémon TCG API, or TCGdex — review and pair in Workbench.',
   };
+}
+
+export interface BatchVerifyRequestItem {
+  card: VerifyCardInput;
+  pairedUrl?: string;
+  manualOverride?: boolean;
+  mappedGroup?: { categoryId: number; groupId: number };
+}
+
+export interface BatchVerifyResponseItem {
+  cardId: string;
+  result?: ServerVerifyResult;
+  error?: string;
+}
+
+/**
+ * Verifies a batch of cards with bounded server-side concurrency (Task 7).
+ * Cards in the same set share warm in-memory tcgcsv group caches for high throughput.
+ */
+export async function verifyCardsBatchWaterfall(
+  items: BatchVerifyRequestItem[],
+  concurrency = 6
+): Promise<BatchVerifyResponseItem[]> {
+  const results: BatchVerifyResponseItem[] = new Array(items.length);
+  const workerCount = Math.max(1, Math.min(concurrency, items.length, 8));
+  let cursor = 0;
+
+  const worker = async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= items.length) break;
+
+      const item = items[idx];
+      const cardId = String(item.card?.id || `item_${idx}`);
+      try {
+        const result = await verifyCardWaterfall(item.card, {
+          pairedUrl: item.pairedUrl,
+          manualOverride: item.manualOverride,
+          mappedGroup: item.mappedGroup,
+        });
+        results[idx] = { cardId, result };
+      } catch (err) {
+        results[idx] = {
+          cardId,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Card verification failed for this item.',
+        };
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
 }

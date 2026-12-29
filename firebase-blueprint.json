@@ -378,6 +378,14 @@
         "manualOverride": {
           "type": "boolean"
         },
+        "origin": {
+          "type": "string",
+          "enum": ["daily_check", "price_refresh", "card_preview", "manual_review"]
+        },
+        "inputFingerprint": {
+          "type": "string",
+          "maxLength": 128
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

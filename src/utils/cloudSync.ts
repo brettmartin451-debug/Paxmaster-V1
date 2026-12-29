@@ -44,6 +44,9 @@ import {
   type SharedWorkspaceConnection,
   type UserAccessRole,
 } from './workspaceAccess';
+import { getAuthAndAppCheckHeaders } from './apiClient';
+import { recordFirestoreUsage } from './usageTracker';
+import { formatUserFriendlyError } from './userErrors';
 
 const SAFE_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const SAFE_DATA_URL_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
@@ -201,9 +204,14 @@ export interface WorkspaceMemberRecord {
   inviteCode: string;
 }
 
+export interface CardsSnapshotMeta {
+  fromCache: boolean;
+  hasPendingWrites: boolean;
+}
+
 export interface CloudSyncCallbacks {
   onProfile: (profile: CloudWorkspaceProfile) => void;
-  onCards: (cards: CardRecord[]) => void;
+  onCards: (cards: CardRecord[], meta: CardsSnapshotMeta) => void;
   onBulkBoxes: (boxes: BulkBoxRecord[]) => void;
   onVerifications: (verifications: CardVerificationMap) => void;
   onSetMappings: (mappings: SetMappingMap) => void;
@@ -622,6 +630,13 @@ function buildVerificationFields(rec: CardVerificationRecord): Record<string, un
     rec.proposalFlag === 'suspect_variant'
       ? rec.proposalFlag
       : null;
+  const origin =
+    rec.origin === 'daily_check' ||
+    rec.origin === 'price_refresh' ||
+    rec.origin === 'card_preview' ||
+    rec.origin === 'manual_review'
+      ? rec.origin
+      : null;
   return {
     status,
     issueType: optStr(rec.issueType, 32),
@@ -642,6 +657,8 @@ function buildVerificationFields(rec: CardVerificationRecord): Record<string, un
     waterfallLog: sanitizeWaterfallLog(rec.waterfallLog),
     lastCheckedAt: reqStr(rec.lastCheckedAt, 40, new Date().toISOString()),
     manualOverride: typeof rec.manualOverride === 'boolean' ? rec.manualOverride : false,
+    origin,
+    inputFingerprint: optStr(rec.inputFingerprint, 128),
   };
 }
 
@@ -847,6 +864,15 @@ function docToVerificationRecord(raw: Record<string, unknown>): CardVerification
     lastCheckedAt:
       typeof raw.lastCheckedAt === 'string' ? raw.lastCheckedAt : new Date().toISOString(),
     manualOverride: typeof raw.manualOverride === 'boolean' ? raw.manualOverride : undefined,
+    origin:
+      raw.origin === 'daily_check' ||
+      raw.origin === 'price_refresh' ||
+      raw.origin === 'card_preview' ||
+      raw.origin === 'manual_review'
+        ? raw.origin
+        : null,
+    inputFingerprint:
+      typeof raw.inputFingerprint === 'string' ? raw.inputFingerprint : null,
   };
 }
 
@@ -1166,6 +1192,68 @@ async function executeSingleItemWithRetry(item: BatchWriteItem): Promise<void> {
  * Co-Owners, bills identical write units to batches, runs a sequential preflight on item #0
  * before parallel waves, and tracks exact server-acknowledged writes (never inferred).
  */
+const MAX_FIRESTORE_BATCH_OPS = 500;
+const MAX_FIRESTORE_BATCH_BYTES = 4_500_000; // Safe headroom below Firestore's 10 MiB request cap
+
+function estimateBatchItemBytes(item: BatchWriteItem): number {
+  if (item.kind === 'delete' || !item.data) return 160;
+  try {
+    return Math.min(900_000, JSON.stringify(item.data).length + 256);
+  } catch {
+    return 2048;
+  }
+}
+
+function packBatchChunks(
+  items: BatchWriteItem[],
+  maxOpsPerChunk: number
+): BatchWriteItem[][] {
+  const safeMaxOps = Math.max(1, Math.min(maxOpsPerChunk, MAX_FIRESTORE_BATCH_OPS));
+  if (safeMaxOps === 1) {
+    return items.map((it) => [it]);
+  }
+  const chunks: BatchWriteItem[][] = [];
+  let current: BatchWriteItem[] = [];
+  let currentBytes = 0;
+
+  for (const item of items) {
+    const itemBytes = estimateBatchItemBytes(item);
+    if (
+      current.length > 0 &&
+      (current.length >= safeMaxOps || currentBytes + itemBytes > MAX_FIRESTORE_BATCH_BYTES)
+    ) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(item);
+    currentBytes += itemBytes;
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
+function recordBatchItemsUsage(items: BatchWriteItem[], workspaceOwnerId?: string): void {
+  let writes = 0;
+  let deletes = 0;
+  for (const item of items) {
+    if (item.kind === 'delete') deletes += 1;
+    else writes += 1;
+  }
+  recordFirestoreUsage({ writes, deletes }, workspaceOwnerId);
+}
+
+/**
+ * Commits Firestore write/delete items in batched `writeBatch` requests up to Firestore's
+ * 500-operation batch limit (Task 6 & Task 8).
+ * - Always runs a single-item sequential preflight on item #0 FIRST so auth, membership,
+ *   or rule failures abort cleanly before any bulk waves execute.
+ * - Uses byte-budget packing so large documents never exceed Firestore's 10 MiB request limit.
+ * - If a multi-op batch fails, automatically splits recursively to isolate any bad document
+ *   or recover from per-request payload/expression limits while reporting exact failing doc IDs.
+ */
 async function commitInChunks(
   items: BatchWriteItem[],
   pathLabel: string,
@@ -1173,24 +1261,26 @@ async function commitInChunks(
 ): Promise<ChunkCommitResult> {
   if (items.length === 0) return { committedChunks: 0, committedItems: 0 };
 
-  const chunkSize = Math.max(1, options?.chunkSize ?? 1);
-  const concurrency = Math.max(1, Math.min(options?.concurrency ?? 10, 14));
+  const chunkSize = Math.max(1, Math.min(options?.chunkSize ?? MAX_FIRESTORE_BATCH_OPS, MAX_FIRESTORE_BATCH_OPS));
+  const concurrency = Math.max(1, Math.min(options?.concurrency ?? 4, 8));
   const phase: CloudReplacePhase = options?.phase ?? 'write_cards';
   const abortedBeforeDeletes = options?.abortedBeforeDeletes ?? true;
   const isolateOnFailure = options?.isolateOnFailure ?? true;
   const workspaceOwnerId = options?.workspaceOwnerId;
 
-  const chunks: BatchWriteItem[][] = [];
-  for (let i = 0; i < items.length; i += chunkSize) {
-    chunks.push(items.slice(i, i + chunkSize));
-  }
+  // Separate item #0 as a 1-op sequential preflight so invalid workspaces abort at 0 committed docs
+  const preflightChunk = [items[0]];
+  const remainingChunks =
+    items.length > 1 ? packBatchChunks(items.slice(1), chunkSize) : [];
+  const allChunks: BatchWriteItem[][] = [preflightChunk, ...remainingChunks];
 
   let committedItems = 0;
   let committedChunks = 0;
 
-  const commitChunk = async (chunk: BatchWriteItem[]) => {
+  const commitBatchRaw = async (chunk: BatchWriteItem[]): Promise<void> => {
     if (chunk.length === 1) {
       await executeSingleItemWithRetry(chunk[0]);
+      recordBatchItemsUsage(chunk, workspaceOwnerId);
       return;
     }
     const batch = writeBatch(db);
@@ -1204,16 +1294,72 @@ async function commitInChunks(
       }
     }
     await batch.commit();
+    recordBatchItemsUsage(chunk, workspaceOwnerId);
+  };
+
+  /**
+   * Commits a chunk; on transient errors retries once; if a multi-op batch fails due to a
+   * payload/expression ceiling or single bad doc, recursively splits in half so valid halves
+   * succeed cleanly and any bad doc is isolated with exact diagnostics.
+   */
+  const commitChunkAdaptive = async (
+    chunk: BatchWriteItem[]
+  ): Promise<{ failedItem?: BatchWriteItem; error?: unknown; committedCount: number }> => {
+    try {
+      await commitBatchRaw(chunk);
+      return { committedCount: chunk.length };
+    } catch (err) {
+      const code = extractFirestoreErrorDetails(err).code;
+      const transient =
+        code === 'unavailable' ||
+        code === 'deadline-exceeded' ||
+        code === 'aborted' ||
+        code === 'resource-exhausted';
+
+      if (transient) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        try {
+          await commitBatchRaw(chunk);
+          return { committedCount: chunk.length };
+        } catch (retryErr) {
+          if (chunk.length === 1) {
+            return { failedItem: chunk[0], error: retryErr, committedCount: 0 };
+          }
+          // Fall through to split below if batch size contributed to failure
+        }
+      }
+
+      if (chunk.length === 1) {
+        return { failedItem: chunk[0], error: err, committedCount: 0 };
+      }
+
+      // Split batch in half and commit left then right to recover from size limits or isolate exact failing doc
+      const mid = Math.ceil(chunk.length / 2);
+      const leftRes = await commitChunkAdaptive(chunk.slice(0, mid));
+      if (leftRes.error) {
+        return leftRes;
+      }
+      const rightRes = await commitChunkAdaptive(chunk.slice(mid));
+      if (rightRes.error) {
+        return {
+          failedItem: rightRes.failedItem,
+          error: rightRes.error,
+          committedCount: leftRes.committedCount + rightRes.committedCount,
+        };
+      }
+      return { committedCount: leftRes.committedCount + rightRes.committedCount };
+    }
   };
 
   const buildFailureError = async (
     chunk: BatchWriteItem[],
     chunkIndex: number,
-    error: unknown
+    error: unknown,
+    isolatedItem?: BatchWriteItem
   ): Promise<CloudBatchSyncError> => {
     const parsed = extractFirestoreErrorDetails(error);
     const chunkDocIds = chunk.map((it) => it.docId || it.ref.id);
-    const targetItem = chunk[0];
+    const targetItem = isolatedItem || chunk[0];
     const failedDocId = targetItem?.docId || targetItem?.ref.id || null;
 
     let failedDocDetails: string | null = null;
@@ -1239,7 +1385,7 @@ async function commitInChunks(
       path: failedDocId ? `${pathLabel}/${failedDocId}` : pathLabel,
       targetWorkspaceOwnerId: workspaceOwnerId,
       chunkIndex,
-      totalChunks: chunks.length,
+      totalChunks: allChunks.length,
       chunkDocIds,
       failedDocId,
       failedDocDetails,
@@ -1254,7 +1400,7 @@ async function commitInChunks(
       code: err.code,
       message: err.firestoreMessage,
       phase: err.phase,
-      item: `${chunkIndex + 1}/${chunks.length}`,
+      batch: `${chunkIndex + 1}/${allChunks.length}`,
       failedDocId,
       actuallyWrittenCards,
       actuallyWrittenBoxes,
@@ -1266,49 +1412,57 @@ async function commitInChunks(
     return err;
   };
 
-  // Step 1: Sequential preflight on chunk #0 FIRST!
-  // If auth, workspace existence, membership, or rules fail, abort immediately at 0 committed docs.
-  try {
-    await commitChunk(chunks[0]);
-    committedChunks += 1;
-    committedItems += chunks[0].length;
-    options?.onProgress?.(committedItems, items.length);
-  } catch (error) {
+  // Step 1: Sequential 1-doc preflight on item #0 FIRST
+  const preflightOutcome = await commitChunkAdaptive(allChunks[0]);
+  if (preflightOutcome.error) {
     if (isolateOnFailure) {
-      throw await buildFailureError(chunks[0], 0, error);
+      throw await buildFailureError(
+        allChunks[0],
+        0,
+        preflightOutcome.error,
+        preflightOutcome.failedItem
+      );
     }
-    handleFirestoreError(error, OperationType.WRITE, pathLabel);
+    handleFirestoreError(preflightOutcome.error, OperationType.WRITE, pathLabel);
   }
+  committedChunks += 1;
+  committedItems += preflightOutcome.committedCount;
+  options?.onProgress?.(committedItems, items.length);
 
-  if (chunks.length === 1) {
+  if (allChunks.length === 1) {
     return { committedChunks, committedItems };
   }
 
-  // Step 2: Bounded sequential waves for remaining chunks so errors halt cleanly between waves
-  // and committedItems always reflects exact server-acknowledged writes.
-  for (let start = 1; start < chunks.length; start += concurrency) {
-    const waveEnd = Math.min(chunks.length, start + concurrency);
+  // Step 2: Bounded parallel waves of up to 500-op batches
+  for (let start = 1; start < allChunks.length; start += concurrency) {
+    const waveEnd = Math.min(allChunks.length, start + concurrency);
     const waveIndices: number[] = [];
     for (let idx = start; idx < waveEnd; idx += 1) {
       waveIndices.push(idx);
     }
 
-    const results = await Promise.allSettled(
+    const results = await Promise.all(
       waveIndices.map(async (chunkIndex) => {
-        await commitChunk(chunks[chunkIndex]);
-        return chunkIndex;
+        const outcome = await commitChunkAdaptive(allChunks[chunkIndex]);
+        return { chunkIndex, outcome };
       })
     );
 
-    let firstFailure: { chunkIndex: number; reason: unknown } | null = null;
-    for (let i = 0; i < results.length; i += 1) {
-      const r = results[i];
-      const chunkIndex = waveIndices[i];
-      if (r.status === 'fulfilled') {
+    let firstFailure: {
+      chunkIndex: number;
+      error: unknown;
+      failedItem?: BatchWriteItem;
+    } | null = null;
+    for (const { chunkIndex, outcome } of results) {
+      committedItems += outcome.committedCount;
+      if (!outcome.error) {
         committedChunks += 1;
-        committedItems += chunks[chunkIndex].length;
       } else if (!firstFailure) {
-        firstFailure = { chunkIndex, reason: r.reason };
+        firstFailure = {
+          chunkIndex,
+          error: outcome.error,
+          failedItem: outcome.failedItem,
+        };
       }
     }
 
@@ -1317,12 +1471,13 @@ async function commitInChunks(
     if (firstFailure) {
       if (isolateOnFailure) {
         throw await buildFailureError(
-          chunks[firstFailure.chunkIndex],
+          allChunks[firstFailure.chunkIndex],
           firstFailure.chunkIndex,
-          firstFailure.reason
+          firstFailure.error,
+          firstFailure.failedItem
         );
       }
-      handleFirestoreError(firstFailure.reason, OperationType.WRITE, pathLabel);
+      handleFirestoreError(firstFailure.error, OperationType.WRITE, pathLabel);
     }
   }
 
@@ -1897,8 +2052,21 @@ export function subscribeToCloudWorkspace(
       ),
       { includeMetadataChanges: true },
       (snap) => {
-        const isServerSyncedComplete = !snap.metadata.fromCache && snap.size < LIVE_CARDS_LIMIT;
-        if (deliveredCardsInitial && snap.docChanges().length === 0) {
+        const fromCache = snap.metadata.fromCache;
+        const hasPendingWrites = snap.metadata.hasPendingWrites;
+        const isServerSyncedComplete = !fromCache && snap.size < LIVE_CARDS_LIMIT;
+        const wasLiveSynced = knownDocs.cardsLiveSynced;
+        if (!fromCache) {
+          const readCount = !deliveredCardsInitial
+            ? Math.max(1, snap.size)
+            : snap.docChanges().length;
+          if (readCount > 0) {
+            recordFirestoreUsage({ reads: readCount }, workspaceOwnerId);
+          }
+        }
+        // Still notify callback when transitioning from cached snapshot -> server-confirmed snapshot
+        // even if docChanges().length === 0, so Task 3 clears the syncing state cleanly.
+        if (deliveredCardsInitial && snap.docChanges().length === 0 && (fromCache || wasLiveSynced)) {
           if (isServerSyncedComplete) {
             knownDocs.cardsLiveSynced = true;
           } else if (snap.size >= LIVE_CARDS_LIMIT) {
@@ -1926,7 +2094,7 @@ export function subscribeToCloudWorkspace(
         cards.sort(
           (a, b) => (b.date_added || '').localeCompare(a.date_added || '') || b.id.localeCompare(a.id)
         );
-        callbacks.onCards(cards);
+        callbacks.onCards(cards, { fromCache, hasPendingWrites });
       },
       (error) => {
         try {
@@ -1951,6 +2119,10 @@ export function subscribeToCloudWorkspace(
       { includeMetadataChanges: true },
       (snap) => {
         const isServerSyncedComplete = !snap.metadata.fromCache && snap.size < LIVE_BOXES_LIMIT;
+        if (!snap.metadata.fromCache) {
+          const readCount = !deliveredBoxesInitial ? snap.size : snap.docChanges().length;
+          if (readCount > 0) recordFirestoreUsage({ reads: readCount }, workspaceOwnerId);
+        }
         if (deliveredBoxesInitial && snap.docChanges().length === 0) {
           if (isServerSyncedComplete) {
             knownDocs.bulkBoxesLiveSynced = true;
@@ -1999,6 +2171,10 @@ export function subscribeToCloudWorkspace(
       (snap) => {
         const isServerSyncedComplete =
           !snap.metadata.fromCache && snap.size < LIVE_VERIFICATIONS_LIMIT;
+        if (!snap.metadata.fromCache) {
+          const readCount = !deliveredVerificationsInitial ? snap.size : snap.docChanges().length;
+          if (readCount > 0) recordFirestoreUsage({ reads: readCount }, workspaceOwnerId);
+        }
         if (deliveredVerificationsInitial && snap.docChanges().length === 0) {
           if (isServerSyncedComplete) {
             knownDocs.verificationsLiveSynced = true;
@@ -2228,8 +2404,8 @@ export async function syncUpsertCardsBatch(
 
   if (items.length === 0) return;
   await commitInChunks(items, `users/${workspaceOwnerId}/cards`, {
-    chunkSize: 1,
-    concurrency: 10,
+    chunkSize: MAX_FIRESTORE_BATCH_OPS,
+    concurrency: 4,
     phase: 'write_cards',
     workspaceOwnerId,
   });
@@ -2327,7 +2503,12 @@ export async function syncUpsertVerifications(
   }
 
   if (items.length === 0) return;
-  await commitInChunks(items, `users/${workspaceOwnerId}/verifications`);
+  await commitInChunks(items, `users/${workspaceOwnerId}/verifications`, {
+    chunkSize: MAX_FIRESTORE_BATCH_OPS,
+    concurrency: 4,
+    workspaceOwnerId,
+    isolateOnFailure: false,
+  });
   for (const id of newlyCreated) {
     knownDocs.verifications.add(id);
   }
@@ -2385,20 +2566,23 @@ function commitBatchWithServerTimeout(
  * proposalStatus='approved') in a SINGLE Firestore writeBatch per card so card and
  * verification state can NEVER diverge on partial failure or mid-bulk connectivity loss.
  *
+ * Uses bounded parallelism (default 8 in flight, clamped 5–10 — Task 9) so bulk approval
+ * scales cleanly while isolating each item's commit and error reporting independently.
  * Updates `knownDocs` ONLY for items confirmed committed by the server.
  */
 export async function syncApprovePriceProposalsAtomic(
   workspaceOwnerId: string,
   items: AtomicProposalApprovalItem[],
   role: UserAccessRole = 'owner',
-  options?: { timeoutMs?: number }
+  options?: { timeoutMs?: number; concurrency?: number }
 ): Promise<AtomicProposalApprovalResult> {
   ensureKnownUid(workspaceOwnerId);
   const succeededCardIds: string[] = [];
   const failed: AtomicProposalApprovalFailure[] = [];
   const timeoutMs = options?.timeoutMs ?? 15000;
+  const concurrency = Math.max(1, Math.min(options?.concurrency ?? 8, 10));
 
-  for (const item of items) {
+  const approveOne = async (item: AtomicProposalApprovalItem): Promise<void> => {
     const cardId = item.card.id;
     if (!isValidFirestoreDocId(cardId, 64)) {
       failed.push({
@@ -2406,7 +2590,7 @@ export async function syncApprovePriceProposalsAtomic(
         code: 'invalid-argument',
         message: 'Invalid card document ID.',
       });
-      continue;
+      return;
     }
 
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -2415,12 +2599,13 @@ export async function syncApprovePriceProposalsAtomic(
         code: 'unavailable',
         message: 'Network offline — approval was not committed to cloud.',
       });
-      continue;
+      return;
     }
 
     const batch = writeBatch(db);
     let createdCard = false;
     let createdVerification = false;
+    let writeOps = 0;
 
     if (!item.skipCardWrite) {
       const cardRef = doc(db, 'users', workspaceOwnerId, 'cards', cardId);
@@ -2437,12 +2622,14 @@ export async function syncApprovePriceProposalsAtomic(
               ...mergedAssistantFields,
               updatedAt: serverTimestamp(),
             });
+            writeOps += 1;
           }
         } else {
           batch.update(cardRef, {
             ...fullFields,
             updatedAt: serverTimestamp(),
           });
+          writeOps += 1;
         }
       } else {
         const createFields =
@@ -2457,6 +2644,7 @@ export async function syncApprovePriceProposalsAtomic(
           updatedAt: serverTimestamp(),
         });
         createdCard = true;
+        writeOps += 1;
       }
     }
 
@@ -2470,6 +2658,7 @@ export async function syncApprovePriceProposalsAtomic(
         ...verFields,
         updatedAt: serverTimestamp(),
       });
+      writeOps += 1;
     } else {
       batch.set(verRef, {
         ownerId: workspaceOwnerId,
@@ -2479,10 +2668,12 @@ export async function syncApprovePriceProposalsAtomic(
         updatedAt: serverTimestamp(),
       });
       createdVerification = true;
+      writeOps += 1;
     }
 
     try {
       await commitBatchWithServerTimeout(batch.commit(), timeoutMs);
+      recordFirestoreUsage({ writes: writeOps }, workspaceOwnerId);
       if (createdCard) knownDocs.cards.add(cardId);
       if (createdVerification) knownDocs.verifications.add(cardId);
       knownDocs.verificationSnapshots.set(cardId, verFingerprint);
@@ -2492,11 +2683,31 @@ export async function syncApprovePriceProposalsAtomic(
       failed.push({
         cardId,
         code: parsed.code,
-        message: parsed.message,
+        message: formatUserFriendlyError(error, {
+          action: `Price approval for ${cardId}`,
+          dataSafeHint: 'This card was left unchanged so it stays consistent.',
+        }),
       });
     }
+  };
+
+  if (items.length <= 1) {
+    if (items.length === 1) await approveOne(items[0]);
+    return { succeededCardIds, failed };
   }
 
+  let cursor = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  const runWorker = async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= items.length) break;
+      await approveOne(items[idx]);
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
   return { succeededCardIds, failed };
 }
 
@@ -2968,11 +3179,12 @@ export async function replaceCloudCatalog(
 
   let chunksCommitted = 0;
 
-  // Phase 2: Commit ALL card writes FIRST (single-doc waves — abort before any deletes on failure)
+  // Phase 2: Commit ALL card writes FIRST in batched writeBatch commits up to 500 ops (Task 6)
+  // Abort before any deletes if any batch fails.
   options?.onProgress?.({ phase: 'write_cards', done: 0, total: cardWriteItems.length });
   const cardCommit = await commitInChunks(cardWriteItems, `users/${workspaceOwnerId}/cards`, {
-    chunkSize: 1,
-    concurrency: writeConcurrency,
+    chunkSize: MAX_FIRESTORE_BATCH_OPS,
+    concurrency: Math.min(writeConcurrency, 4),
     phase: 'write_cards',
     workspaceOwnerId,
     abortedBeforeDeletes: true,
@@ -2981,11 +3193,11 @@ export async function replaceCloudCatalog(
   });
   chunksCommitted += cardCommit.committedChunks;
 
-  // Phase 3: Commit ALL bulk box writes BEFORE any deletes
+  // Phase 3: Commit ALL bulk box writes BEFORE any deletes (batched up to 500 ops)
   options?.onProgress?.({ phase: 'write_boxes', done: 0, total: boxWriteItems.length });
   const boxCommit = await commitInChunks(boxWriteItems, `users/${workspaceOwnerId}/bulkBoxes`, {
-    chunkSize: 1,
-    concurrency: writeConcurrency,
+    chunkSize: MAX_FIRESTORE_BATCH_OPS,
+    concurrency: Math.min(writeConcurrency, 4),
     phase: 'write_boxes',
     workspaceOwnerId,
     abortedBeforeDeletes: true,
@@ -3159,8 +3371,8 @@ export async function replaceCloudCatalog(
       staleDeleteItems,
       `users/${workspaceOwnerId}/cleanup`,
       {
-        chunkSize: 1,
-        concurrency: deleteConcurrency,
+        chunkSize: MAX_FIRESTORE_BATCH_OPS,
+        concurrency: Math.min(deleteConcurrency, 4),
         phase: 'delete_stale',
         workspaceOwnerId,
         abortedBeforeDeletes: false,
@@ -3230,24 +3442,32 @@ export interface WipeWorkspaceSummary {
 }
 
 /**
- * Deletes every document in a single owner-scoped subcollection using bounded paginated
- * batches (`where('ownerId', '==', ownerUid)` + `limit(350)`), matching Firestore rules.
+ * Deletes every document in a single owner-scoped subcollection using 500-op batched deletes
+ * (`where('ownerId', '==', ownerUid)` + `limit(500)`), with optional live progress reporting.
  */
 async function deleteAllOwnerSubcollectionDocs(
   ownerUid: string,
-  subcollection: 'cards' | 'bulkBoxes' | 'verifications' | 'setMappings' | 'customPhotos'
+  subcollection: 'cards' | 'bulkBoxes' | 'verifications' | 'setMappings' | 'customPhotos',
+  options?: {
+    totalEstimate?: number;
+    onProgress?: (deleted: number, remaining: number, total: number) => void;
+  }
 ): Promise<number> {
   let deleted = 0;
+  let total = Math.max(0, options?.totalEstimate ?? 0);
   const pathLabel = `users/${ownerUid}/${subcollection}`;
   const colRef = collection(db, 'users', ownerUid, subcollection);
 
-  // Bounded safety loop (handles up to 35,000 docs per subcollection cleanly)
+  // Bounded safety loop (handles up to 50,000 docs per subcollection cleanly)
   for (let round = 0; round < 100; round += 1) {
     let snap;
     try {
       snap = await getDocs(
-        query(colRef, where('ownerId', '==', ownerUid), limit(350))
+        query(colRef, where('ownerId', '==', ownerUid), limit(MAX_FIRESTORE_BATCH_OPS))
       );
+      if (snap.size > 0) {
+        recordFirestoreUsage({ reads: snap.size }, ownerUid);
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, pathLabel);
     }
@@ -3257,13 +3477,23 @@ async function deleteAllOwnerSubcollectionDocs(
     const batchItems: BatchWriteItem[] = snap.docs.map((docSnap) => ({
       kind: 'delete',
       ref: docSnap.ref,
+      docId: docSnap.id,
     }));
-    await commitInChunks(batchItems, pathLabel);
+    await commitInChunks(batchItems, pathLabel, {
+      chunkSize: MAX_FIRESTORE_BATCH_OPS,
+      concurrency: 4,
+      workspaceOwnerId: ownerUid,
+      isolateOnFailure: false,
+    });
     deleted += batchItems.length;
+    total = Math.max(total, deleted);
+    const remaining = Math.max(0, total - deleted);
+    options?.onProgress?.(deleted, remaining, total);
 
-    if (snap.docs.length < 350) break;
+    if (snap.docs.length < MAX_FIRESTORE_BATCH_OPS) break;
   }
 
+  options?.onProgress?.(deleted, 0, Math.max(total, deleted));
   return deleted;
 }
 
@@ -3308,29 +3538,149 @@ export async function wipeOwnerCloudWorkspace(
   return { cards, bulkBoxes, verifications, setMappings, customPhotos };
 }
 
+export interface ResetVerificationProgress {
+  deleted: number;
+  remaining: number;
+  total: number;
+  via: 'server' | 'client';
+}
+
 export interface ResetVerificationStateResult {
   deletedCount: number;
   verifiedServerCount: number;
   resetAt: string;
+  via: 'server' | 'client';
 }
 
 /**
- * Owner / Co-Owner verification-state reset:
- * 1. Stamps `verificationResetAt` on `users/{workspaceOwnerId}/meta/workspace` BEFORE
- *    deleting records so any in-flight sweep on another device detects the reset immediately
- *    and discards pre-reset results instead of writing them back after the reset.
- * 2. Deletes ONLY documents in `users/{workspaceOwnerId}/verifications` so stale
- *    review/quarantine records are cleared.
+ * Owner / Co-Owner verification-state reset (Task 8):
+ * 1. First tries the fast server-side bulk delete endpoint (`POST /api/workspace/reset-verifications`)
+ *    which verifies Owner/Co-Owner access, stamps `verificationResetAt`, deletes in 500-op batches,
+ *    and streams live `{ deleted, remaining, total }` progress.
+ * 2. If server Admin IAM isn't enabled yet (HTTP 503 fallbackToClient), seamlessly falls back to
+ *    fast client-side 500-op batched deletes with the exact same live `remaining` progress callback.
  * NEVER reads, modifies, or deletes any card documents, bulk boxes, counters, or custom photos.
  */
 export async function clearWorkspaceVerifications(
-  workspaceOwnerId: string
+  workspaceOwnerId: string,
+  options?: {
+    onProgress?: (progress: ResetVerificationProgress) => void;
+  }
 ): Promise<ResetVerificationStateResult> {
   if (!isValidFirestoreDocId(workspaceOwnerId, 128)) {
     throw new Error('Invalid workspace owner ID.');
   }
   ensureKnownUid(workspaceOwnerId);
 
+  // Path 1: Fast server-side streaming bulk delete
+  try {
+    const securityHeaders = await getAuthAndAppCheckHeaders();
+    const res = await fetch('/api/workspace/reset-verifications', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...securityHeaders,
+      },
+      body: JSON.stringify({ workspaceOwnerId }),
+    });
+
+    if (res.ok && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let serverDeleted = 0;
+      let serverResetAt = new Date().toISOString();
+      let streamError: string | null = null;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const evt = JSON.parse(trimmed) as {
+              deleted?: number;
+              remaining?: number;
+              total?: number;
+              resetAt?: string;
+              error?: string;
+            };
+            if (evt.error) {
+              streamError = evt.error;
+              continue;
+            }
+            if (typeof evt.resetAt === 'string') {
+              serverResetAt = evt.resetAt;
+            }
+            if (typeof evt.deleted === 'number') {
+              serverDeleted = evt.deleted;
+              options?.onProgress?.({
+                deleted: evt.deleted,
+                remaining: Math.max(0, evt.remaining ?? 0),
+                total: Math.max(evt.total ?? evt.deleted, evt.deleted),
+                via: 'server',
+              });
+            }
+          } catch {
+            // ignore malformed progress line
+          }
+        }
+      }
+
+      if (streamError) {
+        throw new Error(streamError);
+      }
+
+      recordFirestoreUsage({ deletes: serverDeleted }, workspaceOwnerId);
+      knownDocs.verifications.clear();
+      knownDocs.verificationSnapshots.clear();
+
+      let verifiedServerCount = 0;
+      try {
+        const colRef = collection(db, 'users', workspaceOwnerId, 'verifications');
+        const countSnap = await getCountFromServer(
+          query(colRef, where('ownerId', '==', workspaceOwnerId))
+        );
+        verifiedServerCount = countSnap.data().count;
+      } catch {
+        verifiedServerCount = 0;
+      }
+
+      return {
+        deletedCount: serverDeleted,
+        verifiedServerCount,
+        resetAt: serverResetAt,
+        via: 'server',
+      };
+    }
+
+    if (res.status === 401 || res.status === 403 || res.status === 429) {
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(
+        formatUserFriendlyError(
+          { httpStatus: res.status, message: body?.error || '' },
+          { action: 'Verification reset' }
+        )
+      );
+    }
+    // 503 fallbackToClient or non-streamable response falls through to fast 500-op client batch delete
+  } catch (err) {
+    // Re-throw explicit permission/auth/rate-limit errors; fall back on server-unavailable
+    if (
+      err instanceof Error &&
+      (err.message.includes('permission') ||
+        err.message.includes('sign-in') ||
+        err.message.includes('Too many'))
+    ) {
+      throw err;
+    }
+  }
+
+  // Path 2: Fast client-side 500-op batched delete with live remaining progress
   const resetAt = new Date().toISOString();
   const sharedMetaPath = `users/${workspaceOwnerId}/meta/workspace`;
   try {
@@ -3338,14 +3688,39 @@ export async function clearWorkspaceVerifications(
       verificationResetAt: resetAt,
       updatedAt: serverTimestamp(),
     });
+    recordFirestoreUsage({ writes: 1 }, workspaceOwnerId);
     knownDocs.sharedMetaExists = true;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, sharedMetaPath);
   }
 
+  let totalEstimate = knownDocs.verifications.size;
+  try {
+    const colRef = collection(db, 'users', workspaceOwnerId, 'verifications');
+    const preCount = await getCountFromServer(
+      query(colRef, where('ownerId', '==', workspaceOwnerId))
+    );
+    totalEstimate = preCount.data().count;
+  } catch {
+    // keep local estimate if pre-count fails
+  }
+
+  options?.onProgress?.({
+    deleted: 0,
+    remaining: totalEstimate,
+    total: totalEstimate,
+    via: 'client',
+  });
+
   const deletedCount = await deleteAllOwnerSubcollectionDocs(
     workspaceOwnerId,
-    'verifications'
+    'verifications',
+    {
+      totalEstimate,
+      onProgress: (deleted, remaining, total) => {
+        options?.onProgress?.({ deleted, remaining, total, via: 'client' });
+      },
+    }
   );
   knownDocs.verifications.clear();
   knownDocs.verificationSnapshots.clear();
@@ -3361,7 +3736,7 @@ export async function clearWorkspaceVerifications(
     handleFirestoreError(error, OperationType.LIST, `users/${workspaceOwnerId}/verifications`);
   }
 
-  return { deletedCount, verifiedServerCount, resetAt };
+  return { deletedCount, verifiedServerCount, resetAt, via: 'client' };
 }
 
 // ---- Live Shared Workspace Invites & Team Member Management ----

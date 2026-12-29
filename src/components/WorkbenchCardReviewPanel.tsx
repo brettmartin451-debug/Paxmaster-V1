@@ -24,6 +24,7 @@ import {
   type CustomCardPhotoMap,
   type ServerPairUrlResult,
   type ServerVerifyResult,
+  type VerificationOrigin,
   type VerifiedCandidate,
   applyConditionMultiplier,
   compressCardPhotoFile,
@@ -33,6 +34,7 @@ import {
   pairCardUrlViaServer,
   verifyCardViaServer,
 } from '../utils/cardVerification';
+import { formatUserFriendlyError } from '../utils/userErrors';
 
 export interface ApproveReviewedCardPayload {
   cardId: string;
@@ -55,7 +57,11 @@ interface WorkbenchCardReviewPanelProps {
   customPhotos: CustomCardPhotoMap;
   setMappings: SetMappingMap;
   onApproveCard: (payload: ApproveReviewedCardPayload) => void;
-  onSingleCardVerified: (card: CardRecord, result: ServerVerifyResult) => void;
+  onSingleCardVerified: (
+    card: CardRecord,
+    result: ServerVerifyResult,
+    origin?: VerificationOrigin
+  ) => void;
   onVerifyActivityChange?: (delta: 1 | -1) => void;
   onSelectCardDetail: (cardId: string) => void;
 }
@@ -67,7 +73,11 @@ interface ReviewCardEditorProps {
   setMappings: SetMappingMap;
   isQuarantined: boolean;
   onApprove: (payload: ApproveReviewedCardPayload) => void;
-  onSingleCardVerified: (card: CardRecord, result: ServerVerifyResult) => void;
+  onSingleCardVerified: (
+    card: CardRecord,
+    result: ServerVerifyResult,
+    origin?: VerificationOrigin
+  ) => void;
   onVerifyActivityChange?: (delta: 1 | -1) => void;
   onDismissExtra?: () => void;
   onSelectCardDetail: (cardId: string) => void;
@@ -186,7 +196,7 @@ function ReviewCardEditor({
         }
       }
     } catch (err) {
-      setPairError(err instanceof Error ? err.message : 'Unable to check that link.');
+      setPairError(formatUserFriendlyError(err, { action: 'Link check' }));
     } finally {
       setPairing(false);
     }
@@ -199,9 +209,10 @@ function ReviewCardEditor({
     try {
       const res = await verifyCardViaServer(card, {
         pairedUrl: urlInput.trim() || undefined,
+        manualOverride: record?.manualOverride,
         setMappings,
       });
-      onSingleCardVerified(card, res);
+      onSingleCardVerified(card, res, 'manual_review');
       if (res.pairedUrl) setUrlInput(res.pairedUrl);
       if (res.imageUrl) {
         setPairedImageUrl(res.imageUrl);
@@ -219,7 +230,7 @@ function ReviewCardEditor({
         setEditMarket(String(adjPrice));
       }
     } catch (err) {
-      setPairError(err instanceof Error ? err.message : 'Auto-check failed.');
+      setPairError(formatUserFriendlyError(err, { action: 'Card auto-check' }));
     } finally {
       onVerifyActivityChange?.(-1);
       setChecking(false);
@@ -281,7 +292,7 @@ function ReviewCardEditor({
       setCustomPhotoDraft(compressed);
       setManualOverride(true);
     } catch (err) {
-      setPhotoError(err instanceof Error ? err.message : 'Could not process image.');
+      setPhotoError(formatUserFriendlyError(err, { action: 'Photo upload' }));
     } finally {
       setUploadingPhoto(false);
     }

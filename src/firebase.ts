@@ -1,5 +1,12 @@
 import { initializeApp } from 'firebase/app';
 import {
+  getToken as getAppCheckToken,
+  initializeAppCheck,
+  ReCaptchaEnterpriseProvider,
+  ReCaptchaV3Provider,
+  type AppCheck,
+} from 'firebase/app-check';
+import {
   GoogleAuthProvider,
   getAuth,
   signInWithPopup,
@@ -20,9 +27,11 @@ import firebaseConfig from '../firebase-applet-config.json';
 export const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 
+let persistentLocalCacheActive = false;
+
 function initFirestoreDb(): Firestore {
   try {
-    return initializeFirestore(
+    const instance = initializeFirestore(
       app,
       {
         localCache: persistentLocalCache({
@@ -31,13 +40,94 @@ function initFirestoreDb(): Firestore {
       },
       firebaseConfig.firestoreDatabaseId
     );
+    persistentLocalCacheActive = true;
+    return instance;
   } catch (error) {
     console.warn('Firestore persistent local cache fallback to default instance:', error);
+    persistentLocalCacheActive = false;
     return getFirestore(app, firebaseConfig.firestoreDatabaseId);
   }
 }
 
 export const db = initFirestoreDb();
+
+export function isPersistentLocalCacheActive(): boolean {
+  return persistentLocalCacheActive;
+}
+
+// ---- Firebase App Check (Task 10) ----
+// Activates automatically when a reCAPTCHA Enterprise (or v3) site key is configured
+// via VITE_FIREBASE_APP_CHECK_SITE_KEY or firebase-applet-config.json's recaptchaSiteKey.
+// Supports local/preview debug tokens via VITE_FIREBASE_APP_CHECK_DEBUG_TOKEN.
+let appCheckInstance: AppCheck | null = null;
+let appCheckProviderLabel: 'reCAPTCHA Enterprise' | 'reCAPTCHA v3' | 'Not configured' =
+  'Not configured';
+
+function initFirebaseAppCheck(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const envMeta = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+    const debugToken = envMeta?.VITE_FIREBASE_APP_CHECK_DEBUG_TOKEN?.trim();
+    if (debugToken) {
+      const globalSelf = globalThis as unknown as Record<string, unknown>;
+      globalSelf.FIREBASE_APPCHECK_DEBUG_TOKEN = debugToken === 'true' ? true : debugToken;
+    }
+
+    const siteKey =
+      envMeta?.VITE_FIREBASE_APP_CHECK_SITE_KEY?.trim() ||
+      (typeof firebaseConfig.recaptchaSiteKey === 'string'
+        ? firebaseConfig.recaptchaSiteKey.trim()
+        : '');
+
+    if (!siteKey) {
+      return;
+    }
+
+    const providerMode = (envMeta?.VITE_FIREBASE_APP_CHECK_PROVIDER || 'enterprise')
+      .trim()
+      .toLowerCase();
+    const provider =
+      providerMode === 'v3'
+        ? new ReCaptchaV3Provider(siteKey)
+        : new ReCaptchaEnterpriseProvider(siteKey);
+
+    appCheckInstance = initializeAppCheck(app, {
+      provider,
+      isTokenAutoRefreshEnabled: true,
+    });
+    appCheckProviderLabel =
+      providerMode === 'v3' ? 'reCAPTCHA v3' : 'reCAPTCHA Enterprise';
+  } catch (error) {
+    console.warn('Firebase App Check initialization skipped:', error);
+    appCheckInstance = null;
+    appCheckProviderLabel = 'Not configured';
+  }
+}
+
+initFirebaseAppCheck();
+
+export interface AppCheckClientStatus {
+  enabled: boolean;
+  provider: 'reCAPTCHA Enterprise' | 'reCAPTCHA v3' | 'Not configured';
+}
+
+export function getAppCheckClientStatus(): AppCheckClientStatus {
+  return {
+    enabled: Boolean(appCheckInstance),
+    provider: appCheckProviderLabel,
+  };
+}
+
+export async function getAppCheckTokenHeader(): Promise<string | null> {
+  if (!appCheckInstance) return null;
+  try {
+    const result = await getAppCheckToken(appCheckInstance, false);
+    return result?.token || null;
+  } catch (error) {
+    console.warn('Could not retrieve Firebase App Check token:', error);
+    return null;
+  }
+}
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });

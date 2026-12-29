@@ -1,6 +1,13 @@
 import type { CardRecord } from '../types/catalog';
 import { hasMarketPriceChanged, isLocatedCard } from './catalogUtils';
 import type { SetMappingMap } from './tcgcsv';
+import { authedApiFetch } from './apiClient';
+
+export type VerificationOrigin =
+  | 'daily_check'
+  | 'price_refresh'
+  | 'card_preview'
+  | 'manual_review';
 
 export type VerificationSource =
   | 'TCGplayer'
@@ -93,6 +100,8 @@ export interface CardVerificationRecord {
   waterfallLog: string[];
   lastCheckedAt: string;
   manualOverride?: boolean;
+  origin?: VerificationOrigin | null;
+  inputFingerprint?: string | null;
 }
 
 export type CardVerificationMap = Record<string, CardVerificationRecord>;
@@ -102,8 +111,208 @@ const VERIFICATION_STORAGE_KEY = 'cardpax_card_verification_v1';
 const CUSTOM_PHOTOS_STORAGE_KEY = 'cardpax_custom_card_photos_v1';
 const LAST_DAILY_AUDIT_KEY = 'cardpax_last_daily_audit_v1';
 const AUTO_DAILY_AUDIT_KEY = 'cardpax_daily_audit_auto_run_v1';
+const CHECK_STALENESS_HOURS_KEY = 'cardpax_check_staleness_hours_v1';
 
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_CHECK_STALENESS_HOURS = 24;
+
+export function loadCheckStalenessHours(): number {
+  try {
+    const raw = localStorage.getItem(CHECK_STALENESS_HOURS_KEY);
+    if (raw === null) return DEFAULT_CHECK_STALENESS_HOURS;
+    const num = Number(raw);
+    if (Number.isFinite(num) && num >= 0 && num <= 168) {
+      return Math.floor(num);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_CHECK_STALENESS_HOURS;
+}
+
+export function saveCheckStalenessHours(hours: number): void {
+  try {
+    const clamped = Math.max(0, Math.min(168, Math.floor(hours)));
+    localStorage.setItem(CHECK_STALENESS_HOURS_KEY, String(clamped));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/**
+ * Deterministic fingerprint of all card & mapping inputs that affect price/link verification.
+ * If a card's input fingerprint matches its last verification record and the check falls within
+ * the staleness window, re-verifying it is guaranteed to be redundant and can be skipped safely.
+ */
+export function computeCardVerificationInputFingerprint(
+  card: CardRecord,
+  options?: {
+    pairedUrl?: string | null;
+    manualOverride?: boolean;
+    setMappings?: SetMappingMap;
+  }
+): string {
+  const mapped = options?.setMappings?.[card.set || ''];
+  const mappedGroupKey =
+    mapped && mapped.status === 'mapped' && typeof mapped.groupId === 'number'
+      ? `${mapped.categoryId ?? 3}:${mapped.groupId}`
+      : '';
+  const marketKey =
+    typeof card.market === 'number' && Number.isFinite(card.market)
+      ? card.market.toFixed(2)
+      : 'null';
+  const raw = [
+    (card.name || '').trim().toLowerCase(),
+    (card.name_jp || '').trim().toLowerCase(),
+    (card.set || '').trim().toLowerCase(),
+    (card.set_code || '').trim().toLowerCase(),
+    (card.number || '').trim().toLowerCase(),
+    (card.variant || '').trim().toLowerCase(),
+    (card.condition || '').trim().toUpperCase(),
+    (card.language || '').trim().toLowerCase(),
+    (card.grader || '').trim().toUpperCase(),
+    (card.grade || '').trim().toUpperCase(),
+    marketKey,
+    mappedGroupKey,
+    options?.manualOverride ? `manual:${(options.pairedUrl || '').trim()}` : '',
+  ].join('|');
+
+  // Compact FNV-1a 64-bit-like dual-hash hex string (always <= 24 chars, well under Firestore 128-char cap)
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `v2:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+/**
+ * Returns true if an existing verification record is still fresh for the card under
+ * the configured staleness window AND the card's source inputs have not changed.
+ */
+export function isVerificationFreshForCard(
+  card: CardRecord,
+  existing: CardVerificationRecord | undefined,
+  stalenessHours: number,
+  options?: { setMappings?: SetMappingMap; nowMs?: number }
+): boolean {
+  if (!existing || stalenessHours <= 0) return false;
+  if (!existing.lastCheckedAt) return false;
+  const checkedMs = Date.parse(existing.lastCheckedAt);
+  if (Number.isNaN(checkedMs)) return false;
+  const nowMs = options?.nowMs ?? Date.now();
+  const ageMs = nowMs - checkedMs;
+  if (ageMs < 0 || ageMs >= stalenessHours * 60 * 60 * 1000) {
+    return false;
+  }
+  const currentFp = computeCardVerificationInputFingerprint(card, {
+    pairedUrl: existing.pairedUrl,
+    manualOverride: existing.manualOverride,
+    setMappings: options?.setMappings,
+  });
+  if (!existing.inputFingerprint || existing.inputFingerprint !== currentFp) {
+    return false;
+  }
+  return true;
+}
+
+export interface VerificationStateSummary {
+  totalRecords: number;
+  verifiedCount: number;
+  unverifiedCount: number;
+  reviewQueueCount: number;
+  pendingProposalCount: number;
+  safeProposalCount: number;
+  flaggedProposalCount: number;
+  supersededCount: number;
+  byOrigin: {
+    daily_check: number;
+    price_refresh: number;
+    card_preview: number;
+    manual_review: number;
+    unattributed: number;
+  };
+}
+
+/**
+ * Single source of truth for verification & proposal counts across Workbench, header badges,
+ * and Daily Check completion summaries (Task 1, Task 2, Task 5).
+ */
+export function summarizeVerificationState(
+  cards: CardRecord[],
+  verifications: CardVerificationMap
+): VerificationStateSummary {
+  let totalRecords = 0;
+  let verifiedCount = 0;
+  let unverifiedCount = 0;
+  let reviewQueueCount = 0;
+  let pendingProposalCount = 0;
+  let safeProposalCount = 0;
+  let flaggedProposalCount = 0;
+  let supersededCount = 0;
+  const byOrigin = {
+    daily_check: 0,
+    price_refresh: 0,
+    card_preview: 0,
+    manual_review: 0,
+    unattributed: 0,
+  };
+
+  for (const card of cards) {
+    const rec = verifications[card.id];
+    if (!rec) continue;
+    totalRecords += 1;
+
+    if (rec.origin === 'daily_check') byOrigin.daily_check += 1;
+    else if (rec.origin === 'price_refresh') byOrigin.price_refresh += 1;
+    else if (rec.origin === 'card_preview') byOrigin.card_preview += 1;
+    else if (rec.origin === 'manual_review') byOrigin.manual_review += 1;
+    else byOrigin.unattributed += 1;
+
+    const located = isLocatedCard(card);
+    if (located) {
+      if (rec.status === 'needs_review') {
+        reviewQueueCount += 1;
+      } else if (rec.status === 'verified' || rec.status === 'manual_approved') {
+        verifiedCount += 1;
+      } else {
+        unverifiedCount += 1;
+      }
+    }
+
+    if (isCardEligibleForPriceProposal(card)) {
+      if (rec.proposalStatus === 'pending') {
+        const effective = resolveEffectiveProposalEvaluation(card, rec);
+        if (effective) {
+          pendingProposalCount += 1;
+          if (effective.proposalFlag) {
+            flaggedProposalCount += 1;
+          } else {
+            safeProposalCount += 1;
+          }
+        }
+      } else if (rec.proposalStatus === 'superseded') {
+        supersededCount += 1;
+      }
+    }
+  }
+
+  return {
+    totalRecords,
+    verifiedCount,
+    unverifiedCount,
+    reviewQueueCount,
+    pendingProposalCount,
+    safeProposalCount,
+    flaggedProposalCount,
+    supersededCount,
+    byOrigin,
+  };
+}
 
 export const CONDITION_MULTIPLIERS = {
   NM: 1.0,
@@ -466,8 +675,18 @@ export function buildVerificationRecordFromServerResult(
   card: CardRecord,
   res: ServerVerifyResult,
   prev?: CardVerificationRecord | null,
-  checkedAtIso: string = new Date().toISOString()
+  checkedAtIso: string = new Date().toISOString(),
+  options?: {
+    origin?: VerificationOrigin | null;
+    inputFingerprint?: string | null;
+  }
 ): CardVerificationRecord {
+  const resolvedOrigin: VerificationOrigin | null =
+    options?.origin !== undefined ? options.origin : prev?.origin ?? null;
+  const resolvedFingerprint: string | null =
+    options?.inputFingerprint !== undefined
+      ? options.inputFingerprint
+      : prev?.inputFingerprint ?? null;
   const hasExistingPending =
     prev?.proposalStatus === 'pending' &&
     (typeof prev.proposedMarket === 'number' || typeof prev.rawNmMarket === 'number') &&
@@ -496,11 +715,25 @@ export function buildVerificationRecordFromServerResult(
       rawNmMarket = evalInfo.rawNmPrice;
       proposalStatus = 'pending';
       proposalFlag = evalInfo.proposalFlag;
+
+      // Task 1: Always record a clear reason why a card entered or updated the pending queue
+      const prevWasPending = prev?.proposalStatus === 'pending';
+      const prevStatus = prev?.status;
+      const entryWhy = !prev
+        ? `Market price moved ($${evalInfo.currentMarket.toFixed(2)} → $${evalInfo.adjustedPrice.toFixed(2)})`
+        : prevStatus === 'unverified' || prevStatus === 'needs_review'
+        ? `Previously unverifiable — now verified ($${evalInfo.currentMarket.toFixed(2)} → $${evalInfo.adjustedPrice.toFixed(2)})`
+        : !prevWasPending
+        ? `Source value changed ($${evalInfo.currentMarket.toFixed(2)} → $${evalInfo.adjustedPrice.toFixed(2)})`
+        : prev?.proposedMarket !== evalInfo.adjustedPrice
+        ? `Updated source quote ($${evalInfo.currentMarket.toFixed(2)} → $${evalInfo.adjustedPrice.toFixed(2)})`
+        : `Price moved ($${evalInfo.currentMarket.toFixed(2)} → $${evalInfo.adjustedPrice.toFixed(2)})`;
+
       reason = evalInfo.isVariantProtected
-        ? `Protected variant (${evalInfo.variantReasons.join(', ')}) — verify exact print before approving.`
+        ? `Protected variant (${evalInfo.variantReasons.join(', ')}) — ${entryWhy}. Verify exact print before approving.`
         : evalInfo.isSuspect
-        ? `Proposed $${evalInfo.adjustedPrice.toFixed(2)} is outside 0.5x–2.0x of current $${evalInfo.currentMarket.toFixed(2)} — verify print before approving.`
-        : res.reason;
+        ? `Proposed $${evalInfo.adjustedPrice.toFixed(2)} is outside 0.5x–2.0x of current $${evalInfo.currentMarket.toFixed(2)} (${entryWhy}) — verify print before approving.`
+        : res.reason || entryWhy;
     } else if (rawNm === null && hasExistingPending && prev) {
       // Re-check returned no price — preserve the existing pending proposal untouched
       proposedMarket = prev.proposedMarket ?? null;
@@ -549,6 +782,8 @@ export function buildVerificationRecordFromServerResult(
       waterfallLog: res.waterfallLog,
       lastCheckedAt: checkedAtIso,
       manualOverride: prev?.manualOverride ?? false,
+      origin: resolvedOrigin,
+      inputFingerprint: resolvedFingerprint,
     };
   }
 
@@ -593,6 +828,8 @@ export function buildVerificationRecordFromServerResult(
     waterfallLog: res.waterfallLog || [],
     lastCheckedAt: checkedAtIso,
     manualOverride: prev?.manualOverride ?? false,
+    origin: resolvedOrigin,
+    inputFingerprint: resolvedFingerprint,
   };
 }
 
@@ -808,6 +1045,7 @@ export async function verifyCardViaServer(
   card: CardRecord,
   options?: {
     pairedUrl?: string | null;
+    manualOverride?: boolean;
     setMappings?: SetMappingMap;
   }
 ): Promise<ServerVerifyResult> {
@@ -820,40 +1058,86 @@ export async function verifyCardViaServer(
       ? { categoryId: mapped.categoryId ?? 3, groupId: mapped.groupId }
       : undefined;
 
-  const res = await fetch('/api/cards/verify', {
+  const res = await authedApiFetch('/api/cards/verify', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    actionLabel: 'Card verification',
+    trackVerifyCalls: 1,
     body: JSON.stringify({
       card: buildVerifyPayloadCard(card),
       pairedUrl: options?.pairedUrl || undefined,
+      manualOverride: options?.manualOverride === true,
       mappedGroup,
     }),
   });
 
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    throw new Error(errBody?.error || `Verification server returned HTTP ${res.status}`);
-  }
   return (await res.json()) as ServerVerifyResult;
+}
+
+export interface BatchVerifyCardInput {
+  card: CardRecord;
+  pairedUrl?: string | null;
+  manualOverride?: boolean;
+}
+
+export interface BatchVerifyCardOutput {
+  cardId: string;
+  result?: ServerVerifyResult;
+  error?: string;
+}
+
+/**
+ * Verifies up to 25 cards in a single authenticated server request (Task 7).
+ */
+export async function verifyCardsBatchViaServer(
+  items: BatchVerifyCardInput[],
+  options?: { setMappings?: SetMappingMap }
+): Promise<BatchVerifyCardOutput[]> {
+  if (items.length === 0) return [];
+  const payloadItems = items.map((entry) => {
+    const mapped = options?.setMappings?.[entry.card.set || ''];
+    const mappedGroup =
+      mapped &&
+      mapped.status === 'mapped' &&
+      typeof mapped.groupId === 'number' &&
+      mapped.groupId > 0
+        ? { categoryId: mapped.categoryId ?? 3, groupId: mapped.groupId }
+        : undefined;
+    return {
+      card: buildVerifyPayloadCard(entry.card),
+      pairedUrl: entry.pairedUrl || undefined,
+      manualOverride: entry.manualOverride === true,
+      mappedGroup,
+    };
+  });
+
+  const res = await authedApiFetch('/api/cards/verify-batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    actionLabel: 'Batch card verification',
+    trackVerifyCalls: items.length,
+    body: JSON.stringify({ items: payloadItems }),
+  });
+
+  const data = (await res.json()) as { results?: BatchVerifyCardOutput[] };
+  return Array.isArray(data?.results) ? data.results : [];
 }
 
 export async function pairCardUrlViaServer(
   url: string,
   card: CardRecord
 ): Promise<ServerPairUrlResult> {
-  const res = await fetch('/api/cards/pair-url', {
+  const res = await authedApiFetch('/api/cards/pair-url', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    actionLabel: 'Link pairing',
+    trackVerifyCalls: 1,
     body: JSON.stringify({
       url: url.trim(),
       card: buildVerifyPayloadCard(card),
     }),
   });
 
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    throw new Error(errBody?.error || `Link pairing server returned HTTP ${res.status}`);
-  }
   return (await res.json()) as ServerPairUrlResult;
 }
 

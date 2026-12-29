@@ -7,7 +7,17 @@ import {
   fetchTcgcsvJson,
   pairCardFromDirectUrl,
   verifyCardWaterfall,
+  verifyCardsBatchWaterfall,
+  type BatchVerifyRequestItem,
 } from './server/cardVerifier.ts';
+import {
+  createRateLimitMiddleware,
+  handleServerResetVerifications,
+  isAppCheckEnforcedOnServer,
+  requireFirebaseAuth,
+  verifyAppCheckMiddleware,
+  type AuthedRequest,
+} from './server/security.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -116,10 +126,74 @@ async function callWithQuotaFallback<T>(runner: (model: string) => Promise<T>): 
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
 
+  // Per-endpoint sliding-window rate limiters (per-user AND global — Task 11)
+  const verifySingleLimiter = createRateLimitMiddleware({
+    name: 'card verification',
+    windowMs: 60_000,
+    maxPerUser: 120,
+    maxGlobal: 450,
+  });
+  const verifyBatchLimiter = createRateLimitMiddleware({
+    name: 'batch card verification',
+    windowMs: 60_000,
+    // Weighted by cards in batch: allows up to 900 cards/min per user (2,287 cards in ~2.5 min)
+    maxPerUser: 900,
+    maxGlobal: 2500,
+    weightFn: (req) => {
+      const items = (req.body as { items?: unknown })?.items;
+      return Array.isArray(items) ? Math.max(1, Math.min(25, items.length)) : 1;
+    },
+  });
+  const pairUrlLimiter = createRateLimitMiddleware({
+    name: 'direct link pairing',
+    windowMs: 60_000,
+    maxPerUser: 30,
+    maxGlobal: 120,
+  });
+  const tcgcsvLimiter = createRateLimitMiddleware({
+    name: 'catalog pricing feed',
+    windowMs: 60_000,
+    maxPerUser: 150,
+    maxGlobal: 500,
+  });
+  const intakeLimiter = createRateLimitMiddleware({
+    name: 'card scan',
+    windowMs: 60_000,
+    maxPerUser: 30,
+    maxGlobal: 120,
+  });
+  const resetLimiter = createRateLimitMiddleware({
+    name: 'verification reset',
+    windowMs: 60_000,
+    maxPerUser: 6,
+    maxGlobal: 20,
+  });
+
+  // Security status endpoint for Owner Settings / Usage & Safety panel (Task 10)
+  app.get('/api/security/status', requireFirebaseAuth, verifyAppCheckMiddleware, (req: AuthedRequest, res) => {
+    res.json({
+      authenticated: true,
+      appCheckEnforced: isAppCheckEnforcedOnServer(),
+      appCheckTokenVerified: Boolean(req.appCheckVerified),
+    });
+  });
+
+  // POST /api/workspace/reset-verifications — Server-side streaming bulk verification delete (Task 8)
+  app.post(
+    '/api/workspace/reset-verifications',
+    requireFirebaseAuth,
+    verifyAppCheckMiddleware,
+    resetLimiter,
+    (req, res) => {
+      void handleServerResetVerifications(req as AuthedRequest, res);
+    }
+  );
+
   // POST /api/intake/identify — Pure camera vision card identification (NO web search grounding)
-  app.post('/api/intake/identify', async (req, res) => {
+  app.post('/api/intake/identify', requireFirebaseAuth, verifyAppCheckMiddleware, intakeLimiter, async (req, res) => {
     try {
       const { frontImage, backImage, mimeType = 'image/jpeg' } = req.body ?? {};
       if (!frontImage || typeof frontImage !== 'string') {
@@ -222,7 +296,7 @@ Inspect the provided card photo${backImage ? 's (front and back)' : ' (front)'} 
   });
 
   // POST /api/intake/bulk-scan — Multi-card vision identification for 3x3/2x2/3x4 binder grids & video keyframes
-  app.post('/api/intake/bulk-scan', async (req, res) => {
+  app.post('/api/intake/bulk-scan', requireFirebaseAuth, verifyAppCheckMiddleware, intakeLimiter, async (req, res) => {
     try {
       const { mode, layout = '3x3', frames } = req.body ?? {};
       if (mode !== 'grid' && mode !== 'video_frames') {
@@ -383,137 +457,244 @@ The images above are chronological keyframes extracted from a collector's video 
   });
 
   // POST /api/cards/verify — Live waterfall verification: TCGplayer -> PriceCharting -> Bulbapedia -> Limitless -> Pokémon TCG API -> TCGdex
-  app.post('/api/cards/verify', async (req, res) => {
-    try {
-      const { card, pairedUrl, mappedGroup } = req.body ?? {};
-      if (
-        !card ||
-        typeof card !== 'object' ||
-        typeof card.name !== 'string' ||
-        !card.name.trim() ||
-        card.name.length > 250
-      ) {
-        res.status(400).json({ error: 'A valid card object with name is required.' });
-        return;
-      }
+  app.post(
+    '/api/cards/verify',
+    requireFirebaseAuth,
+    verifyAppCheckMiddleware,
+    verifySingleLimiter,
+    async (req, res) => {
+      try {
+        const { card, pairedUrl, manualOverride, mappedGroup } = req.body ?? {};
+        if (
+          !card ||
+          typeof card !== 'object' ||
+          typeof card.name !== 'string' ||
+          !card.name.trim() ||
+          card.name.length > 250
+        ) {
+          res.status(400).json({ error: 'A valid card object with name is required.' });
+          return;
+        }
 
-      const result = await verifyCardWaterfall(card, {
-        pairedUrl:
-          typeof pairedUrl === 'string' && pairedUrl.trim() && pairedUrl.length <= 2048
-            ? pairedUrl.trim()
-            : undefined,
-        mappedGroup:
-          mappedGroup &&
-          typeof mappedGroup.categoryId === 'number' &&
-          typeof mappedGroup.groupId === 'number'
-            ? { categoryId: mappedGroup.categoryId, groupId: mappedGroup.groupId }
-            : undefined,
-      });
-      res.json(result);
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Card verification failed.',
-      });
+        const result = await verifyCardWaterfall(card, {
+          pairedUrl:
+            typeof pairedUrl === 'string' && pairedUrl.trim() && pairedUrl.length <= 2048
+              ? pairedUrl.trim()
+              : undefined,
+          manualOverride: manualOverride === true,
+          mappedGroup:
+            mappedGroup &&
+            typeof mappedGroup.categoryId === 'number' &&
+            typeof mappedGroup.groupId === 'number'
+              ? { categoryId: mappedGroup.categoryId, groupId: mappedGroup.groupId }
+              : undefined,
+        });
+        res.json(result);
+      } catch (err) {
+        console.error('[Verify] Single card verification error:', err);
+        res.status(500).json({
+          error: 'Card verification encountered a temporary server error. Please try again.',
+        });
+      }
     }
-  });
+  );
+
+  // POST /api/cards/verify-batch — High-throughput batched waterfall verification (up to 25 cards/request — Task 7)
+  app.post(
+    '/api/cards/verify-batch',
+    requireFirebaseAuth,
+    verifyAppCheckMiddleware,
+    verifyBatchLimiter,
+    async (req, res) => {
+      try {
+        const { items } = req.body ?? {};
+        if (!Array.isArray(items) || items.length === 0 || items.length > 25) {
+          res.status(400).json({
+            error: 'Provide between 1 and 25 cards per verification batch.',
+          });
+          return;
+        }
+
+        const sanitized: BatchVerifyRequestItem[] = [];
+        for (let i = 0; i < items.length; i += 1) {
+          const raw = items[i];
+          const card = raw?.card;
+          if (
+            !card ||
+            typeof card !== 'object' ||
+            typeof card.name !== 'string' ||
+            !card.name.trim() ||
+            card.name.length > 250
+          ) {
+            res.status(400).json({
+              error: `Batch item ${i + 1} is missing a valid card name.`,
+            });
+            return;
+          }
+          sanitized.push({
+            card,
+            pairedUrl:
+              typeof raw.pairedUrl === 'string' &&
+              raw.pairedUrl.trim() &&
+              raw.pairedUrl.length <= 2048
+                ? raw.pairedUrl.trim()
+                : undefined,
+            manualOverride: raw.manualOverride === true,
+            mappedGroup:
+              raw.mappedGroup &&
+              typeof raw.mappedGroup.categoryId === 'number' &&
+              typeof raw.mappedGroup.groupId === 'number'
+                ? {
+                    categoryId: raw.mappedGroup.categoryId,
+                    groupId: raw.mappedGroup.groupId,
+                  }
+                : undefined,
+          });
+        }
+
+        const results = await verifyCardsBatchWaterfall(sanitized, 6);
+        res.json({ results });
+      } catch (err) {
+        console.error('[VerifyBatch] Batch verification error:', err);
+        res.status(500).json({
+          error: 'Batch card verification encountered a temporary server error. Please try again.',
+        });
+      }
+    }
+  );
 
   // POST /api/cards/pair-url — Auto-check & pair a user-provided public card URL
-  app.post('/api/cards/pair-url', async (req, res) => {
-    try {
-      const { url, card } = req.body ?? {};
-      if (typeof url !== 'string' || !url.trim() || url.length > 2048) {
-        res.status(400).json({ error: 'A valid direct card URL is required.' });
-        return;
-      }
-      if (!card || typeof card !== 'object') {
-        res.status(400).json({ error: 'Card metadata is required for pairing.' });
-        return;
-      }
+  app.post(
+    '/api/cards/pair-url',
+    requireFirebaseAuth,
+    verifyAppCheckMiddleware,
+    pairUrlLimiter,
+    async (req, res) => {
+      try {
+        const { url, card } = req.body ?? {};
+        if (typeof url !== 'string' || !url.trim() || url.length > 2048) {
+          res.status(400).json({ error: 'A valid direct card URL is required.' });
+          return;
+        }
+        if (!card || typeof card !== 'object') {
+          res.status(400).json({ error: 'Card metadata is required for pairing.' });
+          return;
+        }
 
-      const result = await pairCardFromDirectUrl(url, card);
-      res.json(result);
-    } catch (err) {
-      res.status(500).json({
-        paired: false,
-        statusMessage: err instanceof Error ? err.message : 'Unable to pair URL.',
-      });
+        const result = await pairCardFromDirectUrl(url, card);
+        res.json(result);
+      } catch (err) {
+        console.error('[PairUrl] Error pairing URL:', err);
+        res.status(500).json({
+          paired: false,
+          statusMessage: 'Unable to check that link right now. Please try again in a moment.',
+        });
+      }
     }
-  });
+  );
 
   // GET /api/tcgcsv/tcgplayer/... — Strictly validated server-side tcgcsv.com proxy
   const isPositiveIntParam = (v: string) => /^\d{1,7}$/.test(v);
 
-  app.get('/api/tcgcsv/tcgplayer/categories', async (_req, res) => {
-    try {
-      const results = await fetchTcgcsvJson('tcgplayer/categories');
-      res.set('Cache-Control', 'public, max-age=3600');
-      res.json({ results });
-    } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to load tcgcsv categories.',
-      });
+  app.get(
+    '/api/tcgcsv/tcgplayer/categories',
+    requireFirebaseAuth,
+    verifyAppCheckMiddleware,
+    tcgcsvLimiter,
+    async (_req, res) => {
+      try {
+        const results = await fetchTcgcsvJson('tcgplayer/categories');
+        res.set('Cache-Control', 'public, max-age=3600');
+        res.json({ results });
+      } catch (err) {
+        console.error('[tcgcsv] categories error:', err);
+        res.status(502).json({
+          error: 'Could not reach the TCGplayer catalog feed right now. Please try again shortly.',
+        });
+      }
     }
-  });
+  );
 
-  app.get('/api/tcgcsv/tcgplayer/:categoryId/groups', async (req, res) => {
-    const { categoryId } = req.params;
-    if (!isPositiveIntParam(categoryId)) {
-      res.status(400).json({ error: 'Invalid categoryId parameter.' });
-      return;
+  app.get(
+    '/api/tcgcsv/tcgplayer/:categoryId/groups',
+    requireFirebaseAuth,
+    verifyAppCheckMiddleware,
+    tcgcsvLimiter,
+    async (req, res) => {
+      const { categoryId } = req.params;
+      if (!isPositiveIntParam(categoryId)) {
+        res.status(400).json({ error: 'Invalid categoryId parameter.' });
+        return;
+      }
+      try {
+        const results = await fetchTcgcsvJson(`tcgplayer/${categoryId}/groups`);
+        res.set('Cache-Control', 'public, max-age=3600');
+        res.json({ results });
+      } catch (err) {
+        console.error('[tcgcsv] groups error:', err);
+        res.status(502).json({
+          error: 'Could not load set groups from the pricing feed right now. Please try again shortly.',
+        });
+      }
     }
-    try {
-      const results = await fetchTcgcsvJson(`tcgplayer/${categoryId}/groups`);
-      res.set('Cache-Control', 'public, max-age=3600');
-      res.json({ results });
-    } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to load tcgcsv groups.',
-      });
-    }
-  });
+  );
 
   // Combined products + prices bundle endpoint for fast TCG Set Mapping previews (1 request per group)
-  app.get('/api/tcgcsv/tcgplayer/:categoryId/:groupId/bundle', async (req, res) => {
-    const { categoryId, groupId } = req.params;
-    if (!isPositiveIntParam(categoryId) || !isPositiveIntParam(groupId)) {
-      res.status(400).json({ error: 'Invalid tcgcsv bundle parameters.' });
-      return;
+  app.get(
+    '/api/tcgcsv/tcgplayer/:categoryId/:groupId/bundle',
+    requireFirebaseAuth,
+    verifyAppCheckMiddleware,
+    tcgcsvLimiter,
+    async (req, res) => {
+      const { categoryId, groupId } = req.params;
+      if (!isPositiveIntParam(categoryId) || !isPositiveIntParam(groupId)) {
+        res.status(400).json({ error: 'Invalid tcgcsv bundle parameters.' });
+        return;
+      }
+      const forceRefresh = req.query.refresh === '1';
+      try {
+        const [products, prices] = await Promise.all([
+          fetchTcgcsvJson(`tcgplayer/${categoryId}/${groupId}/products`, { forceRefresh }),
+          fetchTcgcsvJson(`tcgplayer/${categoryId}/${groupId}/prices`, { forceRefresh }),
+        ]);
+        res.set('Cache-Control', forceRefresh ? 'no-store' : 'public, max-age=3600');
+        res.json({ products, prices });
+      } catch (err) {
+        console.error('[tcgcsv] bundle error:', err);
+        res.status(502).json({
+          error: 'Could not load set products and prices right now. Please try again shortly.',
+        });
+      }
     }
-    const forceRefresh = req.query.refresh === '1';
-    try {
-      const [products, prices] = await Promise.all([
-        fetchTcgcsvJson(`tcgplayer/${categoryId}/${groupId}/products`, { forceRefresh }),
-        fetchTcgcsvJson(`tcgplayer/${categoryId}/${groupId}/prices`, { forceRefresh }),
-      ]);
-      res.set('Cache-Control', forceRefresh ? 'no-store' : 'public, max-age=3600');
-      res.json({ products, prices });
-    } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to load group products and prices.',
-      });
-    }
-  });
+  );
 
-  app.get('/api/tcgcsv/tcgplayer/:categoryId/:groupId/:resource', async (req, res) => {
-    const { categoryId, groupId, resource } = req.params;
-    if (
-      !isPositiveIntParam(categoryId) ||
-      !isPositiveIntParam(groupId) ||
-      (resource !== 'products' && resource !== 'prices')
-    ) {
-      res.status(400).json({ error: 'Invalid tcgcsv request parameters.' });
-      return;
+  app.get(
+    '/api/tcgcsv/tcgplayer/:categoryId/:groupId/:resource',
+    requireFirebaseAuth,
+    verifyAppCheckMiddleware,
+    tcgcsvLimiter,
+    async (req, res) => {
+      const { categoryId, groupId, resource } = req.params;
+      if (
+        !isPositiveIntParam(categoryId) ||
+        !isPositiveIntParam(groupId) ||
+        (resource !== 'products' && resource !== 'prices')
+      ) {
+        res.status(400).json({ error: 'Invalid tcgcsv request parameters.' });
+        return;
+      }
+      try {
+        const results = await fetchTcgcsvJson(`tcgplayer/${categoryId}/${groupId}/${resource}`);
+        res.set('Cache-Control', 'public, max-age=3600');
+        res.json({ results });
+      } catch (err) {
+        console.error('[tcgcsv] resource error:', err);
+        res.status(502).json({
+          error: `Could not load ${resource} from the pricing feed right now. Please try again shortly.`,
+        });
+      }
     }
-    try {
-      const results = await fetchTcgcsvJson(`tcgplayer/${categoryId}/${groupId}/${resource}`);
-      res.set('Cache-Control', 'public, max-age=3600');
-      res.json({ results });
-    } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : `Failed to load tcgcsv ${resource}.`,
-      });
-    }
-  });
+  );
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

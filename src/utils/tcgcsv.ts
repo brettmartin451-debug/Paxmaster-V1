@@ -1,5 +1,7 @@
 import type { CardRecord } from '../types/catalog';
 import { appendPriceHistory, hasMarketPriceChanged, todayISO } from './catalogUtils';
+import { getAuthAndAppCheckHeaders } from './apiClient';
+import { formatUserFriendlyError } from './userErrors';
 
 export const SET_MAPPINGS_STORAGE_KEY = 'cardpax_tcgcsv_set_mappings_v1';
 
@@ -242,12 +244,13 @@ async function fetchDirectTcgcsv<T>(
     clientCache.delete(cacheKey);
   }
 
-  // Always use our same-origin server proxy (/api/tcgcsv/...) for clean caching and zero third-party proxy risk
+  // Always use our same-origin server proxy (/api/tcgcsv/...) with Firebase Auth + App Check headers
+  const securityHeaders = await getAuthAndAppCheckHeaders();
   const serverRes = await fetchJsonWithTimeout<{ results?: T; error?: string } & T>(
     `/api/tcgcsv/${tcgcsvPath}`,
     {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json', ...securityHeaders },
       cache: options?.forceRefresh ? 'no-store' : 'default',
     },
     timeoutMs
@@ -260,7 +263,13 @@ async function fetchDirectTcgcsv<T>(
   }
 
   throw new Error(
-    serverRes.json?.error || `TCG feed proxy returned HTTP ${serverRes.status} for ${tcgcsvPath}`
+    formatUserFriendlyError(
+      {
+        httpStatus: serverRes.status,
+        message: serverRes.json?.error || `HTTP ${serverRes.status}`,
+      },
+      { action: 'Pricing feed lookup' }
+    )
   );
 }
 

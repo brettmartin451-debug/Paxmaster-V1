@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  Activity,
+  AlertTriangle,
   ArrowUpRight,
   BookOpen,
   Check,
@@ -16,8 +18,10 @@ import {
   LogOut,
   Megaphone,
   Plus,
+  RotateCcw,
   Search,
   Shield,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Users,
@@ -52,8 +56,18 @@ import {
   type SharedWorkspaceConnection,
   type UserAccessRole,
 } from '../utils/workspaceAccess';
+import {
+  getTodayUsageSummary,
+  resetTodayUsageCounters,
+  setDailyOpThreshold,
+  subscribeToUsageSummary,
+  type UsageSummary,
+} from '../utils/usageTracker';
+import { getAppCheckClientStatus, isPersistentLocalCacheActive } from '../firebase';
+import { authedApiFetch } from '../utils/apiClient';
+import { formatUserFriendlyError } from '../utils/userErrors';
 
-export type HelpCenterTab = 'manual' | 'faq' | 'team' | 'releases';
+export type HelpCenterTab = 'manual' | 'faq' | 'team' | 'usage' | 'releases';
 
 interface HelpCenterModalProps {
   open: boolean;
@@ -127,8 +141,29 @@ export default function HelpCenterModal({
   const [joinError, setJoinError] = useState<string | null>(null);
   const [joinSuccess, setJoinSuccess] = useState<string | null>(null);
 
+  // Usage & Safety state (Tasks 10 & 12)
+  const [usageSummary, setUsageSummary] = useState<UsageSummary>(() => getTodayUsageSummary());
+  const [thresholdInput, setThresholdInput] = useState<string>(() =>
+    getTodayUsageSummary().dailyThreshold !== null
+      ? String(getTodayUsageSummary().dailyThreshold)
+      : ''
+  );
+  const [thresholdSavedNotice, setThresholdSavedNotice] = useState<string | null>(null);
+  const [serverSecurityStatus, setServerSecurityStatus] = useState<{
+    appCheckEnforced: boolean;
+    authRequired: boolean;
+    adminBulkDeleteReady: boolean;
+    rateLimits?: {
+      verifyPerMinPerUser: number;
+      verifyPerMinGlobal: number;
+      batchPerMinPerUser: number;
+      batchPerMinGlobal: number;
+    };
+  } | null>(null);
+
   const permissions = getPermissionsForRole(activeRole);
   const isOwnWorkspaceOwner = Boolean(user && !sharedConnection && activeRole === 'owner');
+  const canViewUsageSafety = permissions.canImportReplaceDatabase;
 
   useEffect(() => {
     if (open) {
@@ -150,7 +185,7 @@ export default function HelpCenterModal({
       })
       .catch((err) => {
         if (cancelled) return;
-        setTeamError(err instanceof Error ? err.message : 'Could not load team sync data.');
+        setTeamError(formatUserFriendlyError(err, { action: 'Loading team sync data' }));
       })
       .finally(() => {
         if (!cancelled) setLoadingTeam(false);
@@ -159,6 +194,37 @@ export default function HelpCenterModal({
       cancelled = true;
     };
   }, [open, tab, user, sharedConnection]);
+
+  useEffect(() => {
+    if (!open || tab !== 'usage') return;
+    const unsub = subscribeToUsageSummary((summary) => {
+      setUsageSummary(summary);
+    });
+    const current = getTodayUsageSummary();
+    setUsageSummary(current);
+    setThresholdInput(current.dailyThreshold !== null ? String(current.dailyThreshold) : '');
+
+    let cancelled = false;
+    if (user) {
+      authedApiFetch('/api/security/status', {
+        method: 'GET',
+        signal: AbortSignal.timeout(6000),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!cancelled && data && typeof data === 'object') {
+            setServerSecurityStatus(data);
+          }
+        })
+        .catch(() => {
+          // Ignore optional security status fetch failure
+        });
+    }
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [open, tab, user]);
 
   useEffect(() => {
     if (!open || tab !== 'releases' || !user) return;
@@ -171,9 +237,7 @@ export default function HelpCenterModal({
       })
       .catch((err) => {
         if (!cancelled) {
-          setReleasesError(
-            err instanceof Error ? err.message : 'Unable to load release history.'
-          );
+          setReleasesError(formatUserFriendlyError(err, { action: 'Loading release history' }));
         }
       })
       .finally(() => {
@@ -224,7 +288,7 @@ export default function HelpCenterModal({
       const created = await createWorkspaceInvite(user.uid, cleanName, newInviteRole);
       setInvites((prev) => [created, ...prev]);
     } catch (err) {
-      setTeamError(err instanceof Error ? err.message : 'Failed to create invite code.');
+      setTeamError(formatUserFriendlyError(err, { action: 'Creating invite code' }));
     } finally {
       setCreatingInvite(false);
     }
@@ -238,7 +302,7 @@ export default function HelpCenterModal({
         prev.map((inv) => (inv.inviteCode === code ? { ...inv, active: false } : inv))
       );
     } catch (err) {
-      setTeamError(err instanceof Error ? err.message : 'Failed to revoke invite.');
+      setTeamError(formatUserFriendlyError(err, { action: 'Revoking invite code' }));
     }
   };
 
@@ -248,7 +312,7 @@ export default function HelpCenterModal({
       await deleteWorkspaceInvite(code);
       setInvites((prev) => prev.filter((inv) => inv.inviteCode !== code));
     } catch (err) {
-      setTeamError(err instanceof Error ? err.message : 'Failed to delete invite.');
+      setTeamError(formatUserFriendlyError(err, { action: 'Deleting invite code' }));
     }
   };
 
@@ -259,7 +323,7 @@ export default function HelpCenterModal({
       await revokeWorkspaceMember(user.uid, memberUid);
       setMembers((prev) => prev.filter((m) => m.memberUid !== memberUid));
     } catch (err) {
-      setTeamError(err instanceof Error ? err.message : 'Failed to remove member.');
+      setTeamError(formatUserFriendlyError(err, { action: 'Removing team member' }));
     }
   };
 
@@ -275,7 +339,7 @@ export default function HelpCenterModal({
         prev.map((m) => (m.memberUid === memberUid ? { ...m, role: nextRole } : m))
       );
     } catch (err) {
-      setTeamError(err instanceof Error ? err.message : 'Failed to update member role.');
+      setTeamError(formatUserFriendlyError(err, { action: 'Updating member role' }));
     }
   };
 
@@ -305,7 +369,7 @@ export default function HelpCenterModal({
         }.`
       );
     } catch (err) {
-      setJoinError(err instanceof Error ? err.message : 'Could not join workspace.');
+      setJoinError(formatUserFriendlyError(err, { action: 'Joining shared database' }));
     } finally {
       setJoining(false);
     }
@@ -394,6 +458,23 @@ export default function HelpCenterModal({
             <Users className="w-3.5 h-3.5" />
             Live Sync &amp; Team Access
           </button>
+          {canViewUsageSafety && (
+            <button
+              type="button"
+              onClick={() => setTab('usage')}
+              className={`min-h-[36px] px-3.5 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                tab === 'usage'
+                  ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)]'
+                  : 'bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[var(--pm-ink)] hover:bg-[var(--pm-surface-muted)]'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5" />
+              Usage &amp; Safety
+              {usageSummary.thresholdExceeded && (
+                <span className="w-2 h-2 rounded-full bg-amber-500" aria-hidden="true" />
+              )}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setTab('releases')}
@@ -881,6 +962,219 @@ export default function HelpCenterModal({
                   )}
                 </div>
               )}
+            </div>
+          )}
+
+          {/* TAB 3B: Owner Usage & Safety Panel (Tasks 10 & 12) */}
+          {tab === 'usage' && canViewUsageSafety && (
+            <div className="space-y-4">
+              <div className="p-4 rounded-xl bg-[var(--pm-surface-muted)]/60 border border-[var(--pm-border)] flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--pm-accent)]">
+                    Local Device Activity · {usageSummary.dateKey} (PT)
+                  </div>
+                  <h3 className="text-base font-bold text-[var(--pm-ink)] mt-0.5">
+                    Firestore Usage &amp; Daily Safety Threshold
+                  </h3>
+                  <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
+                    Tracks Firestore operations performed by this browser session locally (zero extra
+                    database writes). Useful for monitoring pay-as-you-go activity after imports,
+                    checks, and resets.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetTodayUsageCounters();
+                    setThresholdSavedNotice('Today’s local usage counter was reset.');
+                    setTimeout(() => setThresholdSavedNotice(null), 2500);
+                  }}
+                  className="min-h-[34px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reset Today&apos;s Counter
+                </button>
+              </div>
+
+              {usageSummary.thresholdExceeded && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/90 dark:bg-amber-950/35 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-950 dark:text-amber-200"
+                >
+                  <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">Daily Firestore operation threshold reached</p>
+                    <p className="mt-0.5">
+                      This device has recorded{' '}
+                      <strong>{usageSummary.totalFirestoreOps.toLocaleString()}</strong> Firestore
+                      operations today (threshold:{' '}
+                      <strong>{usageSummary.dailyThreshold?.toLocaleString()}</strong>). Adjust
+                      the threshold below or avoid repeated full sweeps today.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Metrics Grid */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                {[
+                  { label: 'Reads Today', value: usageSummary.reads.toLocaleString() },
+                  { label: 'Writes Today', value: usageSummary.writes.toLocaleString() },
+                  { label: 'Deletes Today', value: usageSummary.deletes.toLocaleString() },
+                  { label: 'Verify Calls', value: usageSummary.verifyCalls.toLocaleString() },
+                  {
+                    label: 'Est. Cost (Blaze)',
+                    value: `$${usageSummary.estimatedCostUsd.toFixed(4)}`,
+                  },
+                ].map((stat) => (
+                  <div
+                    key={stat.label}
+                    className="p-3.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)]"
+                  >
+                    <div className="text-[11px] font-semibold text-[var(--pm-ink-muted)]">
+                      {stat.label}
+                    </div>
+                    <div className="mt-1 font-mono tabular-nums text-lg font-bold text-[var(--pm-ink)]">
+                      {stat.value}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Daily Threshold Control */}
+              <div className="p-4 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] space-y-3">
+                <div>
+                  <h4 className="text-sm font-bold text-[var(--pm-ink)]">
+                    Daily Operation Alert Threshold
+                  </h4>
+                  <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
+                    Show an in-app warning banner when combined reads + writes + deletes on this
+                    device exceed your daily limit. Leave blank to disable alerts.
+                  </p>
+                </div>
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    type="number"
+                    min={0}
+                    step={500}
+                    value={thresholdInput}
+                    onChange={(e) => setThresholdInput(e.target.value)}
+                    placeholder="e.g. 25000 (blank = off)"
+                    className="flex-1 min-h-[38px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] font-mono text-sm text-[var(--pm-ink)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const trimmed = thresholdInput.trim();
+                      if (!trimmed) {
+                        setDailyOpThreshold(null);
+                        setThresholdSavedNotice('Daily operation threshold disabled.');
+                      } else {
+                        const parsed = Math.floor(Number(trimmed));
+                        if (!Number.isFinite(parsed) || parsed < 100) {
+                          setThresholdSavedNotice('Enter at least 100 operations (or leave blank to disable).');
+                          return;
+                        }
+                        setDailyOpThreshold(parsed);
+                        setThresholdSavedNotice(
+                          `Daily alert threshold saved at ${parsed.toLocaleString()} operations/day.`
+                        );
+                      }
+                      setTimeout(() => setThresholdSavedNotice(null), 3000);
+                    }}
+                    className="min-h-[38px] px-4 rounded-xl bg-[var(--pm-primary)] text-[var(--pm-primary-fg)] text-xs font-semibold whitespace-nowrap"
+                  >
+                    Save Threshold
+                  </button>
+                  {usageSummary.dailyThreshold !== null && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setThresholdInput('');
+                        setDailyOpThreshold(null);
+                        setThresholdSavedNotice('Daily operation threshold cleared.');
+                        setTimeout(() => setThresholdSavedNotice(null), 2500);
+                      }}
+                      className="min-h-[38px] px-3 rounded-xl border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] text-xs font-semibold text-[var(--pm-ink)] whitespace-nowrap"
+                    >
+                      Disable
+                    </button>
+                  )}
+                </div>
+                {thresholdSavedNotice && (
+                  <p className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                    {thresholdSavedNotice}
+                  </p>
+                )}
+              </div>
+
+              {/* Client & Server Security / Caching Safeguards Overview */}
+              {(() => {
+                const appCheckClient = getAppCheckClientStatus();
+                const localCacheActive = isPersistentLocalCacheActive();
+                return (
+                  <div className="p-4 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] space-y-2.5 text-xs">
+                    <h4 className="text-sm font-bold text-[var(--pm-ink)] flex items-center gap-1.5">
+                      <ShieldCheck className="w-4 h-4 text-[var(--pm-accent)]" />
+                      Active Safeguards &amp; Runtime Status
+                    </h4>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                      <div className="p-3 rounded-xl bg-[var(--pm-surface-muted)]/50 border border-[var(--pm-border-subtle)]">
+                        <div className="font-semibold text-[var(--pm-ink)]">
+                          Persistent Local Cache
+                        </div>
+                        <p className="text-[var(--pm-ink-muted)] mt-0.5">
+                          {localCacheActive
+                            ? 'Active (multi-tab IndexedDB cache reduces repeat page-load reads).'
+                            : 'Memory-only fallback (browser restricted IndexedDB persistence).'}
+                        </p>
+                      </div>
+                      <div className="p-3 rounded-xl bg-[var(--pm-surface-muted)]/50 border border-[var(--pm-border-subtle)]">
+                        <div className="font-semibold text-[var(--pm-ink)]">
+                          Firebase App Check
+                        </div>
+                        <p className="text-[var(--pm-ink-muted)] mt-0.5">
+                          Client:{' '}
+                          <strong className="text-[var(--pm-ink)]">
+                            {appCheckClient.enabled
+                              ? `Active (${appCheckClient.provider})`
+                              : 'Ready (awaiting site key)'}
+                          </strong>
+                          {serverSecurityStatus && (
+                            <>
+                              {' '}
+                              · Server:{' '}
+                              <strong className="text-[var(--pm-ink)]">
+                                {serverSecurityStatus.appCheckEnforced ? 'Enforced' : 'Monitoring'}
+                              </strong>
+                            </>
+                          )}
+                        </p>
+                      </div>
+                      <div className="p-3 rounded-xl bg-[var(--pm-surface-muted)]/50 border border-[var(--pm-border-subtle)]">
+                        <div className="font-semibold text-[var(--pm-ink)]">
+                          API Authentication &amp; Rate Limits
+                        </div>
+                        <p className="text-[var(--pm-ink-muted)] mt-0.5">
+                          {serverSecurityStatus?.rateLimits
+                            ? `Firebase ID token required · Batch ${serverSecurityStatus.rateLimits.batchPerMinPerUser}/min per user (${serverSecurityStatus.rateLimits.batchPerMinGlobal}/min global).`
+                            : 'Firebase ID token required with per-user & global rate limits on verification endpoints.'}
+                        </p>
+                      </div>
+                      <div className="p-3 rounded-xl bg-[var(--pm-surface-muted)]/50 border border-[var(--pm-border-subtle)]">
+                        <div className="font-semibold text-[var(--pm-ink)]">
+                          Fast Bulk Reset Engine
+                        </div>
+                        <p className="text-[var(--pm-ink-muted)] mt-0.5">
+                          {serverSecurityStatus?.adminBulkDeleteReady
+                            ? 'Server-side bulk delete active (500-op batched cleanup).'
+                            : 'Client 500-op batched cleanup active (automatic server upgrade once IAM is granted).'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
 

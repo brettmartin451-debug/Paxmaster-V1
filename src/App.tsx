@@ -50,7 +50,21 @@ import {
   type CloudBatchSyncErrorDetails,
   type CloudSyncProgress,
   type ReplaceCloudCatalogResult,
+  type ResetVerificationProgress,
 } from './utils/cloudSync';
+import {
+  clearCachedWorkspaceCatalog,
+  loadCachedWorkspaceCatalog,
+  saveCachedWorkspaceCatalog,
+} from './utils/localCatalogCache';
+import { formatUserFriendlyError } from './utils/userErrors';
+import {
+  dismissThresholdNoticeForToday,
+  getTodayUsageSummary,
+  setActiveUsageWorkspace,
+  subscribeToUsageSummary,
+  type UsageSummary,
+} from './utils/usageTracker';
 import CloudAccountMenu from './components/CloudAccountMenu';
 import type { HelpCenterTab } from './components/HelpCenterModal';
 import { ForceLogoutModal, WhatsNewModal } from './components/ReleaseUpdateModals';
@@ -141,20 +155,26 @@ import {
   type CardVerificationRecord,
   type CustomCardPhotoMap,
   type ServerVerifyResult,
+  type VerificationOrigin,
   buildVerificationRecordFromServerResult,
+  computeCardVerificationInputFingerprint,
   isCardEligibleForPriceProposal,
   isDailyAuditDue,
+  isVerificationFreshForCard,
   loadAutoDailyAuditEnabled,
   loadCardVerifications,
+  loadCheckStalenessHours,
   loadCustomCardPhotos,
   loadLastDailyAuditAt,
   resolveEffectiveProposalEvaluation,
   saveAutoDailyAuditEnabled,
   saveCardVerifications,
+  saveCheckStalenessHours,
   saveCustomCardPhotos,
   saveLastDailyAuditAt,
+  summarizeVerificationState,
   verificationSourceToSrcTag,
-  verifyCardViaServer,
+  verifyCardsBatchViaServer,
   wasVerificationResetDuringOperation,
 } from './utils/cardVerification';
 import {
@@ -227,14 +247,23 @@ export default function App() {
   const [notifications, setNotifications] = useState<AppNotification[]>(() => loadNotifications());
   const [dailyAudit, setDailyAudit] = useState<DailyAuditUiState>(() => ({
     running: false,
+    phase: undefined,
     current: 0,
     total: 0,
+    skippedFresh: 0,
     lastRunAt: loadLastDailyAuditAt(),
   }));
   const [autoDailyAuditEnabled, setAutoDailyAuditEnabled] = useState<boolean>(() =>
     loadAutoDailyAuditEnabled()
   );
+  const [checkStalenessHours, setCheckStalenessHours] = useState<number>(() =>
+    loadCheckStalenessHours()
+  );
   const [resettingVerifications, setResettingVerifications] = useState<boolean>(false);
+  const [resetProgress, setResetProgress] = useState<ResetVerificationProgress | null>(null);
+  const [resetCompletionNotice, setResetCompletionNotice] = useState<string | null>(null);
+  const [usageSummary, setUsageSummary] = useState<UsageSummary>(() => getTodayUsageSummary());
+  const [cardsServerConfirmed, setCardsServerConfirmed] = useState<boolean>(false);
   const [workbenchTabRequest, setWorkbenchTabRequest] = useState<WorkbenchTab | undefined>(
     undefined
   );
@@ -328,6 +357,15 @@ export default function App() {
     workspaceNameRef.current = workspaceName;
     resolvedOwnerLabelRef.current = resolvedOwnerLabel;
   }, [activeRole, isSelfOwner, workspaceName, resolvedOwnerLabel]);
+
+  // Task 12: Keep local Firestore usage tracker scoped to the active workspace & subscribe for alerts
+  useEffect(() => {
+    setActiveUsageWorkspace(activeWorkspaceOwnerId || 'offline_user');
+    setUsageSummary(getTodayUsageSummary());
+    return subscribeToUsageSummary((summary) => {
+      setUsageSummary(summary);
+    });
+  }, [activeWorkspaceOwnerId]);
 
   useEffect(() => {
     if (!permissions.canViewReports && activeView === 'reports') {
@@ -548,7 +586,7 @@ export default function App() {
     }, durationMs);
   }, []);
 
-  // Debounce localStorage serialization so burst Firestore snapshots / rapid edits write once cleanly
+  // Debounce localStorage + IndexedDB serialization so burst Firestore snapshots / rapid edits write once cleanly (Task 3)
   const persistCatalog = useCallback((next: CardPaxCatalog) => {
     const ownerTag = cloudUidRef.current || 'offline_user';
     localDataOwnerRef.current = ownerTag;
@@ -561,11 +599,12 @@ export default function App() {
       pendingPersistRef.current = null;
       persistTimerRef.current = null;
       if (!payload) return;
+      void saveCachedWorkspaceCatalog(ownerTag, payload);
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(payload));
         localStorage.setItem(LOCAL_OWNER_UID_KEY, ownerTag);
       } catch {
-        // Large catalogs may exceed localStorage quota; keep seamlessly in memory
+        // Large catalogs may exceed localStorage quota; IndexedDB holds the full snapshot safely
       }
     }, 250);
   }, []);
@@ -576,8 +615,12 @@ export default function App() {
       window.clearTimeout(persistTimerRef.current);
       persistTimerRef.current = null;
     }
+    const priorOwnerTag = localDataOwnerRef.current;
     pendingPersistRef.current = null;
     localDataOwnerRef.current = 'blank';
+    if (priorOwnerTag && priorOwnerTag !== 'blank') {
+      void clearCachedWorkspaceCatalog(priorOwnerTag);
+    }
     const blank = createBlankCatalog();
     setCatalog(blank);
     setLoadError(null);
@@ -591,8 +634,9 @@ export default function App() {
     setPriceLabelNotices({});
     setNotifications([]);
     setApprovalFailureReport(null);
+    setResetCompletionNotice(null);
     verificationResetAtRef.current = null;
-    setDailyAudit({ running: false, current: 0, total: 0, lastRunAt: null });
+    setDailyAudit({ running: false, current: 0, total: 0, skippedFresh: 0, lastRunAt: null });
     try {
       localStorage.removeItem(LOCAL_STORAGE_KEY);
       localStorage.removeItem(LOCAL_OWNER_UID_KEY);
@@ -649,8 +693,9 @@ export default function App() {
         })
         .catch((err) => {
           console.error('Cloud sync write error:', err);
-          const detail = extractFirestoreErrorDetails(err);
-          setCloudSyncError(`Cloud write failed [${detail.code}]: ${detail.message}`);
+          setCloudSyncError(
+            formatUserFriendlyError(err, { action: 'Saving changes to cloud' })
+          );
         });
     },
     []
@@ -687,6 +732,7 @@ export default function App() {
         stickyCheckedUidRef.current = null;
         resetKnownCloudDocs(null);
         setCloudSyncing(false);
+        setCardsServerConfirmed(true);
         setCloudSyncProgress(null);
         setCloudSyncError(null);
         setWorkspaceOwnerLabel(null);
@@ -699,6 +745,7 @@ export default function App() {
           clearLocalSessionCache();
         }
       } else {
+        setCardsServerConfirmed(false);
         wasSignedInRef.current = true;
         if (lastBetaNoticeUidRef.current !== user.uid) {
           lastBetaNoticeUidRef.current = user.uid;
@@ -775,11 +822,23 @@ export default function App() {
 
     async function connectCloudWorkspace() {
       setCloudSyncing(true);
+      setCardsServerConfirmed(false);
       setCloudSyncError(null);
       cloudReadyRef.current = false;
       resetKnownCloudDocs(targetWorkspaceUid);
 
       try {
+        // Task 3: Hydrate the cached catalog from IndexedDB for this workspace immediately
+        // so page reloads NEVER flash an empty catalog while Firestore sync is settling.
+        const cachedEntry = await loadCachedWorkspaceCatalog(targetWorkspaceUid);
+        const cachedForWorkspace = cachedEntry?.catalog ?? null;
+        if (cancelled) return;
+        if (cachedForWorkspace && cachedForWorkspace.cards.length > 0) {
+          localDataOwnerRef.current = targetWorkspaceUid;
+          catalogRef.current = cachedForWorkspace;
+          setCatalog(cachedForWorkspace);
+        }
+
         // Restore sticky invite-code connection from Firestore on fresh browsers/devices
         // before defaulting into the user's personal workspace.
         if (!sharedConnection && stickyCheckedUidRef.current !== cloudUser!.uid) {
@@ -877,7 +936,8 @@ export default function App() {
 
           if (
             localDataOwnerRef.current !== targetWorkspaceUid &&
-            !hasOfflineUserCards
+            !hasOfflineUserCards &&
+            !cachedForWorkspace
           ) {
             setCatalog(createBlankCatalog());
             setCardVerifications({});
@@ -988,7 +1048,13 @@ export default function App() {
                 });
               }
             },
-            onCards: (remoteCards) => {
+            onCards: (remoteCards, meta) => {
+              // Task 3: Never wipe a hydrated cached catalog with an empty initial cache snapshot while
+              // waiting for Firestore server confirmation.
+              const hasCachedCards = (catalogRef.current?.cards.length ?? 0) > 0;
+              if (meta.fromCache && remoteCards.length === 0 && hasCachedCards) {
+                return;
+              }
               setCatalog((prev) => {
                 const base: CardPaxCatalog = prev ?? {
                   schema: 'cardpax-inventory-v1',
@@ -1003,7 +1069,10 @@ export default function App() {
                 persistCatalog(next);
                 return next;
               });
-              setCloudSyncing(false);
+              if (!meta.fromCache) {
+                setCardsServerConfirmed(true);
+                setCloudSyncing(false);
+              }
             },
             onBulkBoxes: (remoteBoxes) => {
               setCatalog((prev) => {
@@ -1037,7 +1106,10 @@ export default function App() {
           (err) => {
             console.error('Cloud listener error:', err);
             setCloudSyncing(false);
-            setCloudSyncError('Cloud listener disconnected. Sign in again to reconnect.');
+            setCardsServerConfirmed(true);
+            setCloudSyncError(
+              formatUserFriendlyError(err, { action: 'Live cloud connection' })
+            );
           },
           { isSelfOwner: connectingAsSelfOwner }
         );
@@ -1045,8 +1117,12 @@ export default function App() {
         if (!cancelled) {
           console.error('Cloud workspace init failed:', err);
           setCloudSyncing(false);
-          setCloudSyncError('Could not connect to cloud database.');
-          showToast('Cloud sync could not connect. Working locally for now.', 'error');
+          setCardsServerConfirmed(true);
+          const friendly = formatUserFriendlyError(err, {
+            action: 'Connecting to your cloud workspace',
+          });
+          setCloudSyncError(friendly);
+          showToast(friendly, 'error');
         }
       }
     }
@@ -1243,10 +1319,11 @@ export default function App() {
     } catch (err) {
       console.error('Manual cloud push error:', err);
       const errDetail = formatCloudSyncError(err, `users/${uid}/cards`, uid);
-      const summary = `[${errDetail.code}] ${errDetail.phase}${
-        errDetail.failedDocId ? ` (${errDetail.failedDocId})` : ''
-      }: ${errDetail.firestoreMessage}`;
-      setCloudSyncError(summary);
+      const friendly = formatUserFriendlyError(err, {
+        action: 'Cloud catalog sync',
+        dataSafeHint: 'Your existing cloud inventory was left untouched.',
+      });
+      setCloudSyncError(friendly);
       setPendingRetryCatalog({ catalog, filename: 'Cloud Re-Sync (Current Catalog)' });
       setImportReport({
         filename: 'Cloud Re-Sync (Current Catalog)',
@@ -1256,7 +1333,7 @@ export default function App() {
         cloudMode: 'failed',
         cloudError: errDetail,
       });
-      showToast(`Cloud sync failed: ${summary}`, 'error');
+      showToast(friendly, 'error');
     } finally {
       setCloudSyncProgress(null);
       setCloudSyncing(false);
@@ -1402,12 +1479,11 @@ export default function App() {
         } catch (err) {
           console.error('Import cloud sync error:', err);
           const errDetail = formatCloudSyncError(err, `users/${targetUid}/cards`, targetUid);
-          const summary = `[${errDetail.code}] ${errDetail.phase}${
-            errDetail.chunkIndex !== undefined && errDetail.totalChunks !== undefined
-              ? ` item ${errDetail.chunkIndex + 1}/${errDetail.totalChunks}`
-              : ''
-          }${errDetail.failedDocId ? ` (${errDetail.failedDocId})` : ''}: ${errDetail.firestoreMessage}`;
-          setCloudSyncError(summary);
+          const friendly = formatUserFriendlyError(err, {
+            action: 'Catalog cloud import',
+            dataSafeHint: 'Existing cloud inventory was NOT deleted.',
+          });
+          setCloudSyncError(friendly);
           setPendingRetryCatalog({ catalog: validated.catalog, filename: file.name });
           setImportReport({
             filename: file.name,
@@ -1417,15 +1493,14 @@ export default function App() {
             cloudMode: 'failed',
             cloudError: errDetail,
           });
-          const failMsg = `Cloud sync failed (${summary}). Existing cloud inventory was NOT deleted.`;
-          showToast(failMsg, 'error');
+          showToast(friendly, 'error');
           pushNotification({
             type: 'warning',
             title: 'Cloud Import Failed',
-            message: failMsg,
+            message: friendly,
             actionView: 'catalog',
           });
-          return { ok: false, message: failMsg, count };
+          return { ok: false, message: friendly, count };
         } finally {
           setCloudSyncProgress(null);
           setCloudSyncing(false);
@@ -1505,10 +1580,11 @@ export default function App() {
     } catch (err) {
       console.error('Retry cloud import error:', err);
       const errDetail = formatCloudSyncError(err, `users/${uid}/cards`, uid);
-      const summary = `[${errDetail.code}] ${errDetail.phase}${
-        errDetail.failedDocId ? ` (${errDetail.failedDocId})` : ''
-      }: ${errDetail.firestoreMessage}`;
-      setCloudSyncError(summary);
+      const friendly = formatUserFriendlyError(err, {
+        action: 'Cloud import retry',
+        dataSafeHint: 'Existing cloud inventory was NOT deleted.',
+      });
+      setCloudSyncError(friendly);
       setImportReport({
         filename,
         importedAt: new Date().toISOString(),
@@ -1517,7 +1593,7 @@ export default function App() {
         cloudMode: 'failed',
         cloudError: errDetail,
       });
-      showToast(`Cloud sync retry failed: ${summary}`, 'error');
+      showToast(friendly, 'error');
     } finally {
       setCloudSyncProgress(null);
       setCloudSyncing(false);
@@ -1930,13 +2006,22 @@ export default function App() {
     (
       card: CardRecord,
       result: ServerVerifyResult,
-      existing?: CardVerificationRecord
+      existing?: CardVerificationRecord,
+      origin: VerificationOrigin = 'daily_check'
     ): CardVerificationRecord => {
       const candidate = buildVerificationRecordFromServerResult(
         card,
         result,
         existing,
-        new Date().toISOString()
+        new Date().toISOString(),
+        {
+          origin,
+          inputFingerprint: computeCardVerificationInputFingerprint(card, {
+            pairedUrl: existing?.pairedUrl ?? null,
+            manualOverride: existing?.manualOverride,
+            setMappings: setMappingsRef.current,
+          }),
+        }
       );
       if (
         existing &&
@@ -1953,7 +2038,11 @@ export default function App() {
   // NEVER auto-writes card.market — any price difference lands in Price Proposals for review.
   // Respects same-device and cross-device verification resets so stale results cannot resurrect cleared state.
   const handleSingleCardVerified = useCallback(
-    async (card: CardRecord, result: ServerVerifyResult) => {
+    async (
+      card: CardRecord,
+      result: ServerVerifyResult,
+      origin: VerificationOrigin = 'manual_review'
+    ) => {
       const startSnap = lastSingleVerifyStartRef.current;
       if (startSnap) {
         const wasReset = await checkWasVerificationResetSince(
@@ -1978,6 +2067,7 @@ export default function App() {
           ...existing,
           lastCheckedAt: new Date().toISOString(),
           waterfallLog: result.waterfallLog,
+          origin: existing.origin ?? origin,
         };
         if (!areVerificationsContentEqual(existing, candidate, { includeLastCheckedAt: false })) {
           updateVerifications((prev) => ({
@@ -1988,7 +2078,7 @@ export default function App() {
         return;
       }
 
-      const nextRecord = toVerificationRecord(card, result, existing);
+      const nextRecord = toVerificationRecord(card, result, existing, origin);
       updateVerifications((prev) => ({
         ...prev,
         [card.id]: nextRecord,
@@ -2058,6 +2148,7 @@ export default function App() {
           waterfallLog: existing?.waterfallLog ?? [],
           lastCheckedAt: new Date().toISOString(),
           manualOverride: false,
+          origin: 'manual_review',
         },
       }));
       setWorkbenchTabRequest('review');
@@ -2110,6 +2201,7 @@ export default function App() {
           ...payload.verification,
           proposalStatus: payload.verification.proposalStatus ?? null,
           proposalFlag: payload.verification.proposalFlag ?? null,
+          origin: 'manual_review',
         },
       }));
 
@@ -2477,13 +2569,23 @@ export default function App() {
     }
 
     setResettingVerifications(true);
+    setResetCompletionNotice(null);
+    const localKnownCount = Object.keys(verificationsRef.current).length;
+    setResetProgress({
+      deleted: 0,
+      remaining: localKnownCount,
+      total: localKnownCount,
+      via: 'client',
+    });
     try {
-      let deletedCount = Object.keys(verificationsRef.current).length;
+      let deletedCount = localKnownCount;
       let serverConfirmed = false;
       let resetAtIso = new Date().toISOString();
 
       if (cloudReadyRef.current && cloudUidRef.current) {
-        const res = await clearWorkspaceVerifications(cloudUidRef.current);
+        const res = await clearWorkspaceVerifications(cloudUidRef.current, {
+          onProgress: (p) => setResetProgress(p),
+        });
         deletedCount = res.deletedCount;
         serverConfirmed = res.verifiedServerCount === 0;
         resetAtIso = res.resetAt;
@@ -2502,24 +2604,28 @@ export default function App() {
       saveCardVerifications({});
 
       const summaryMsg = serverConfirmed
-        ? `Cleared ${deletedCount.toLocaleString()} verification records (server verified: 0 remaining, 0 cards modified).`
-        : `Cleared ${deletedCount.toLocaleString()} local verification records (0 cards modified).`;
+        ? `Reset complete — cleared ${deletedCount.toLocaleString()} verification records (0 remaining on server, 0 cards modified).`
+        : `Reset complete — cleared ${deletedCount.toLocaleString()} local verification records (0 cards modified).`;
 
+      setResetCompletionNotice(summaryMsg);
       showToast(summaryMsg);
       pushNotification({
         type: 'success',
-        title: 'Verification State Reset',
+        title: 'Verification State Reset Complete',
         message: summaryMsg,
-        actionView: 'catalog',
-        actionLabel: 'View Catalog',
+        actionView: 'workbench',
+        actionLabel: 'Open Workbench',
       });
       return null;
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Failed to reset verification state.';
+      const msg = formatUserFriendlyError(err, {
+        action: 'Resetting verification state',
+        dataSafeHint: 'Your catalog cards and prices were not modified.',
+      });
       showToast(msg, 'error');
       return msg;
     } finally {
+      setResetProgress(null);
       setResettingVerifications(false);
     }
   }, [
@@ -2543,13 +2649,26 @@ export default function App() {
     [showToast]
   );
 
+  const handleChangeCheckStalenessHours = useCallback(
+    (hours: number) => {
+      saveCheckStalenessHours(hours);
+      setCheckStalenessHours(hours);
+      showToast(
+        hours === 0
+          ? 'Re-check window disabled — every Daily Check will re-verify all eligible cards'
+          : `Re-check window set to ${hours}h — unchanged cards checked within ${hours}h will be skipped`
+      );
+    },
+    [showToast]
+  );
+
   // Daily Link, Image & Market Price Proposal Sweep (6-source Pokémon waterfall).
-  // NEVER writes card.market, price_history, or market_source automatically — all price changes
-  // land in the Workbench Price Proposals review list with condition adjustments & safety flags.
-  // NEVER quarantines unverifiable cards out of the Catalog.
-  // Checks for verification resets mid-run and before writing (Task 4).
+  // - Task 1: Awaits ALL Firestore persistence BEFORE reporting completion; deterministic across back-to-back runs.
+  // - Task 2: Computes completion toast & notification strictly from canonical `summarizeVerificationState` on settled data.
+  // - Task 5: Tags every created/updated record with `origin: 'daily_check'` + `inputFingerprint`.
+  // - Task 7: Batches up to 20 cards per `/api/cards/verify-batch` request with 3 concurrent batches and skips fresh unchanged cards.
   const runDailyVerificationSweep = useCallback(
-    async (isManual = false) => {
+    async (isManual = false, options?: { forceRecheck?: boolean }) => {
       const currentCatalog = catalogRef.current;
       if (!currentCatalog || auditRunningRef.current) return;
       const candidates = currentCatalog.cards.filter(
@@ -2557,110 +2676,160 @@ export default function App() {
       );
       if (candidates.length === 0) return;
 
+      const forceRecheck = Boolean(options?.forceRecheck);
+      const effectiveStalenessHours = forceRecheck ? 0 : checkStalenessHours;
+
       const sweepStartedAt = new Date().toISOString();
+      const sweepNowMs = Date.now();
       const initialResetAt = verificationResetAtRef.current;
       const initialLocalEpoch = localResetCounterRef.current;
-
-      auditRunningRef.current = true;
-      setDailyAudit((prev) => ({
-        ...prev,
-        running: true,
-        current: 0,
-        total: candidates.length,
-      }));
-
-      if (isManual) {
-        showToast(
-          `Running Link & Price Proposal Check on ${candidates.length} cards (read-only — no prices will be changed automatically)...`
-        );
-      }
-
-      const verificationUpdates: CardVerificationMap = {};
-      let verifiedCount = 0;
-      let proposalCount = 0;
-      let flaggedProposalCount = 0;
-      let unverifiedCount = 0;
-      let brokenLinkReviewCount = 0;
-      let skippedManualCount = 0;
-      let completed = 0;
-      let abortedByReset = false;
 
       const currentVerifications = verificationsRef.current;
       const currentPhotos = customPhotosRef.current;
       const currentMappings = setMappingsRef.current;
 
-      const CONCURRENCY = 2;
-      for (let i = 0; i < candidates.length; i += CONCURRENCY) {
-        // Check mid-run so a reset triggered from another device halts the sweep promptly
-        if (i > 0 && i % 10 === 0) {
-          const resetMidRun = await checkWasVerificationResetSince(
-            sweepStartedAt,
-            initialResetAt,
-            initialLocalEpoch
-          );
-          if (resetMidRun) {
-            abortedByReset = true;
-            break;
-          }
+      // Partition candidates into: manual-photo skips, fresh staleness-window skips, and cards to verify
+      const toVerify: CardRecord[] = [];
+      let skippedManualCount = 0;
+      let skippedFreshCount = 0;
+
+      for (const card of candidates) {
+        const existing = currentVerifications[card.id];
+        const hasCustomPhoto = Boolean(currentPhotos[card.id]);
+        if (existing?.manualOverride && hasCustomPhoto && !existing.pairedUrl) {
+          skippedManualCount += 1;
+          continue;
         }
+        if (
+          effectiveStalenessHours > 0 &&
+          isVerificationFreshForCard(card, existing, effectiveStalenessHours, {
+            nowMs: sweepNowMs,
+            setMappings: currentMappings,
+          })
+        ) {
+          skippedFreshCount += 1;
+          continue;
+        }
+        toVerify.push(card);
+      }
 
-        const batch = candidates.slice(i, i + CONCURRENCY);
-        await Promise.all(
-          batch.map(async (card) => {
-            const existing = currentVerifications[card.id];
-            const hasCustomPhoto = Boolean(currentPhotos[card.id]);
+      auditRunningRef.current = true;
+      setDailyAudit((prev) => ({
+        ...prev,
+        running: true,
+        phase: 'checking',
+        current: skippedManualCount + skippedFreshCount,
+        total: candidates.length,
+        skippedFresh: skippedFreshCount,
+      }));
 
-            // Respect manually approved cards with uploaded photos and no external link
-            if (existing?.manualOverride && hasCustomPhoto && !existing.pairedUrl) {
-              skippedManualCount += 1;
-              completed += 1;
-              return;
+      if (isManual) {
+        showToast(
+          toVerify.length === 0
+            ? `All ${candidates.length.toLocaleString()} cards were already verified within the last ${effectiveStalenessHours}h (0 network calls needed).`
+            : skippedFreshCount > 0
+              ? `Checking ${toVerify.length.toLocaleString()} cards (${skippedFreshCount.toLocaleString()} fresh skipped within ${effectiveStalenessHours}h — read-only, no prices changed automatically)...`
+              : `Running Link & Price Proposal Check on ${toVerify.length.toLocaleString()} cards (read-only — no prices will be changed automatically)...`
+        );
+      }
+
+      const verificationUpdates: CardVerificationMap = {};
+      let completed = skippedManualCount + skippedFreshCount;
+      let abortedByReset = false;
+      let networkErrorCount = 0;
+
+      // Split `toVerify` into 20-card server batches and run up to 3 batch calls in parallel
+      const BATCH_SIZE = 20;
+      const BATCH_CONCURRENCY = 3;
+      const batches: CardRecord[][] = [];
+      for (let i = 0; i < toVerify.length; i += BATCH_SIZE) {
+        batches.push(toVerify.slice(i, i + BATCH_SIZE));
+      }
+
+      let nextBatchIdx = 0;
+      const runWorker = async () => {
+        while (!abortedByReset) {
+          const batchIdx = nextBatchIdx++;
+          if (batchIdx >= batches.length) break;
+
+          // Periodically check for cross-device / local verification resets
+          if (batchIdx > 0 && batchIdx % 2 === 0) {
+            const resetMidRun = await checkWasVerificationResetSince(
+              sweepStartedAt,
+              initialResetAt,
+              initialLocalEpoch
+            );
+            if (resetMidRun) {
+              abortedByReset = true;
+              break;
+            }
+          }
+
+          const batchCards = batches[batchIdx];
+          try {
+            const batchOutputs = await verifyCardsBatchViaServer(
+              batchCards.map((card) => {
+                const existing = currentVerifications[card.id];
+                return {
+                  card,
+                  pairedUrl: existing?.pairedUrl ?? null,
+                  manualOverride: existing?.manualOverride,
+                };
+              }),
+              { setMappings: currentMappings }
+            );
+            const batchResults = new Map<string, ServerVerifyResult>();
+            for (const out of batchOutputs) {
+              if (out.result) {
+                batchResults.set(out.cardId, out.result);
+              }
             }
 
-            try {
-              const res = await verifyCardViaServer(card, {
-                pairedUrl: existing?.pairedUrl,
-                setMappings: currentMappings,
-              });
+            for (const card of batchCards) {
+              const res = batchResults.get(card.id);
+              if (!res) {
+                networkErrorCount += 1;
+                continue;
+              }
+              const existing = currentVerifications[card.id];
+              const hasCustomPhoto = Boolean(currentPhotos[card.id]);
 
               if (existing?.manualOverride && hasCustomPhoto && res.status !== 'verified') {
                 const candidate: CardVerificationRecord = {
                   ...existing,
                   lastCheckedAt: new Date().toISOString(),
                   waterfallLog: res.waterfallLog,
+                  origin: existing.origin ?? 'daily_check',
                 };
-                if (!areVerificationsContentEqual(existing, candidate, { includeLastCheckedAt: false })) {
+                if (
+                  !areVerificationsContentEqual(existing, candidate, { includeLastCheckedAt: false })
+                ) {
                   verificationUpdates[card.id] = candidate;
                 }
                 skippedManualCount += 1;
               } else {
-                const nextRec = toVerificationRecord(card, res, existing);
+                const nextRec = toVerificationRecord(card, res, existing, 'daily_check');
                 if (nextRec !== existing) {
                   verificationUpdates[card.id] = nextRec;
                 }
-
-                if (nextRec.status === 'verified') {
-                  verifiedCount += 1;
-                  if (nextRec.proposalStatus === 'pending' && nextRec.proposedMarket !== null) {
-                    proposalCount += 1;
-                    if (nextRec.proposalFlag !== null) {
-                      flaggedProposalCount += 1;
-                    }
-                  }
-                } else if (nextRec.status === 'needs_review') {
-                  brokenLinkReviewCount += 1;
-                } else {
-                  unverifiedCount += 1;
-                }
               }
-            } catch {
-              // Network hiccup on a single card — do not falsely overwrite existing verification
-            } finally {
-              completed += 1;
-              setDailyAudit((prev) => ({ ...prev, current: completed }));
             }
-          })
-        );
+          } catch (err) {
+            console.warn('Batch verification chunk failed:', err);
+            networkErrorCount += batchCards.length;
+          } finally {
+            completed += batchCards.length;
+            setDailyAudit((prev) => ({
+              ...prev,
+              current: Math.min(candidates.length, completed),
+            }));
+          }
+        }
+      };
+
+      const workerCount = Math.min(BATCH_CONCURRENCY, Math.max(1, batches.length));
+      if (batches.length > 0) {
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
       }
 
       // Final server check right before committing ANY verification records (Task 4)
@@ -2677,8 +2846,10 @@ export default function App() {
         setDailyAudit((prev) => ({
           ...prev,
           running: false,
+          phase: undefined,
           current: 0,
           total: 0,
+          skippedFresh: 0,
         }));
         const abortMsg =
           'Daily Check stopped and discarded its results because verification state was reset during the run (0 records written).';
@@ -2692,68 +2863,145 @@ export default function App() {
         return;
       }
 
-      if (Object.keys(verificationUpdates).length > 0) {
-        updateVerifications((prev) => ({
-          ...prev,
-          ...verificationUpdates,
-        }));
+      // Task 1: Compute exact diff and AWAIT Firestore persistence BEFORE declaring completion!
+      const prevSnapshot = verificationsRef.current;
+      const mergedNext: CardVerificationMap = { ...prevSnapshot };
+      const changedToPersist: CardVerificationRecord[] = [];
+      for (const [cardId, rec] of Object.entries(verificationUpdates)) {
+        const prevRec = prevSnapshot[cardId];
+        if (prevRec && areVerificationsContentEqual(prevRec, rec, { includeLastCheckedAt: true })) {
+          mergedNext[cardId] = prevRec;
+        } else {
+          mergedNext[cardId] = rec;
+          changedToPersist.push(rec);
+        }
       }
 
-      // IMPORTANT: Zero automatic card.market / price_history / market_source writes!
-
       const finishedAt = new Date().toISOString();
-      saveLastDailyAuditAt(finishedAt);
-      runCloudWrite((uid, role, selfOwner) =>
-        syncWorkspaceMeta(uid, { lastDailyAuditAt: finishedAt }, { isSelfOwner: selfOwner, role })
-      );
+      let persistError: string | null = null;
+
+      if (cloudReadyRef.current && cloudUidRef.current) {
+        setDailyAudit((prev) => ({
+          ...prev,
+          phase: 'persisting',
+          current: candidates.length,
+        }));
+        try {
+          if (changedToPersist.length > 0) {
+            await syncUpsertVerifications(cloudUidRef.current, changedToPersist);
+          }
+          await syncWorkspaceMeta(
+            cloudUidRef.current,
+            { lastDailyAuditAt: finishedAt },
+            { isSelfOwner: isSelfOwnerRef.current, role: activeRoleRef.current }
+          );
+          setCloudSyncError(null);
+        } catch (err) {
+          console.error('Daily check cloud persist failed:', err);
+          persistError = formatUserFriendlyError(err, {
+            action: 'Saving Daily Check results',
+            dataSafeHint: 'Your card prices were not modified.',
+          });
+          setCloudSyncError(persistError);
+        }
+      }
+
+      // Apply settled state locally ONLY after cloud persistence has finished (or offline)
+      if (!persistError) {
+        verificationsRef.current = mergedNext;
+        setCardVerifications(mergedNext);
+        saveCardVerifications(mergedNext);
+        saveLastDailyAuditAt(finishedAt);
+      }
+
       auditRunningRef.current = false;
       setDailyAudit({
         running: false,
+        phase: undefined,
         current: candidates.length,
         total: candidates.length,
-        lastRunAt: finishedAt,
+        skippedFresh: skippedFreshCount,
+        lastRunAt: persistError ? lastAuditAtRef.current : finishedAt,
       });
 
+      if (persistError) {
+        showToast(persistError, 'error');
+        pushNotification({
+          type: 'warning',
+          title: 'Daily Check Could Not Save to Cloud',
+          message: persistError,
+          actionView: 'workbench',
+        });
+        return;
+      }
+
+      // Task 2: Compute completion toast & notification strictly from the exact same canonical
+      // settled summary that Workbench renders (1:1 parity guaranteed).
+      const settledCatalogCards = catalogRef.current?.cards ?? currentCatalog.cards;
+      const settledSummary = summarizeVerificationState(settledCatalogCards, mergedNext);
+
       const summaryParts = [
-        `${verifiedCount} verified`,
-        `${proposalCount} price ${proposalCount === 1 ? 'proposal' : 'proposals'} ready${
-          flaggedProposalCount > 0 ? ` (${flaggedProposalCount} flagged)` : ''
+        `${settledSummary.verifiedCount.toLocaleString()} verified`,
+        `${settledSummary.pendingProposalCount.toLocaleString()} pending ${
+          settledSummary.pendingProposalCount === 1 ? 'proposal' : 'proposals'
+        }${
+          settledSummary.flaggedProposalCount > 0
+            ? ` (${settledSummary.flaggedProposalCount.toLocaleString()} flagged, ${settledSummary.safeProposalCount.toLocaleString()} safe)`
+            : ''
         }`,
       ];
-      if (unverifiedCount > 0) {
-        summaryParts.push(`${unverifiedCount} unverified (kept in Catalog)`);
+      if (settledSummary.unverifiedCount > 0) {
+        summaryParts.push(
+          `${settledSummary.unverifiedCount.toLocaleString()} unverified (kept in Catalog)`
+        );
       }
-      if (brokenLinkReviewCount > 0) {
-        summaryParts.push(`${brokenLinkReviewCount} broken paired ${brokenLinkReviewCount === 1 ? 'link' : 'links'}`);
+      if (settledSummary.reviewQueueCount > 0) {
+        summaryParts.push(
+          `${settledSummary.reviewQueueCount.toLocaleString()} link ${
+            settledSummary.reviewQueueCount === 1 ? 'review' : 'reviews'
+          }`
+        );
       }
-      if (skippedManualCount > 0) {
-        summaryParts.push(`${skippedManualCount} manual photo cards kept`);
+      if (skippedFreshCount > 0) {
+        summaryParts.push(`${skippedFreshCount.toLocaleString()} fresh skipped`);
+      }
+      if (networkErrorCount > 0) {
+        summaryParts.push(`${networkErrorCount.toLocaleString()} lookup timeouts retained`);
       }
 
       pushNotification({
-        type: brokenLinkReviewCount > 0 ? 'warning' : proposalCount > 0 ? 'price' : 'success',
-        title: isManual ? 'Link & Price Proposal Check Complete' : 'Scheduled Price Proposal Check Complete',
-        message: `${summaryParts.join(' · ')}. Zero prices were changed automatically.`,
-        actionView: proposalCount > 0 || brokenLinkReviewCount > 0 ? 'workbench' : 'catalog',
+        type:
+          settledSummary.reviewQueueCount > 0
+            ? 'warning'
+            : settledSummary.pendingProposalCount > 0
+              ? 'price'
+              : 'success',
+        title: isManual
+          ? 'Link & Price Proposal Check Complete'
+          : 'Scheduled Price Proposal Check Complete',
+        message: `${summaryParts.join(' · ')}. All results saved; zero prices were changed automatically.`,
+        actionView:
+          settledSummary.pendingProposalCount > 0 || settledSummary.reviewQueueCount > 0
+            ? 'workbench'
+            : 'catalog',
         actionLabel:
-          proposalCount > 0
-            ? `Review ${proposalCount} Price Proposals`
-            : brokenLinkReviewCount > 0
-            ? `Review ${brokenLinkReviewCount} Broken Links`
-            : undefined,
+          settledSummary.pendingProposalCount > 0
+            ? `Review ${settledSummary.pendingProposalCount} Price Proposals`
+            : settledSummary.reviewQueueCount > 0
+              ? `Review ${settledSummary.reviewQueueCount} Broken Links`
+              : undefined,
       });
 
       if (isManual) {
-        showToast(`Check complete: ${summaryParts.join(', ')}`);
+        showToast(`Check complete (saved): ${summaryParts.join(', ')}`);
       }
     },
     [
+      checkStalenessHours,
       checkWasVerificationResetSince,
       toVerificationRecord,
-      updateVerifications,
       pushNotification,
       showToast,
-      runCloudWrite,
     ]
   );
 
@@ -3327,6 +3575,7 @@ export default function App() {
               onSignOut={handleCloudSignOut}
               onPushLocalToCloud={handlePushLocalToCloud}
               onOpenTeamSync={() => setHelpCenterState({ open: true, tab: 'team' })}
+              onOpenUsageSafety={() => setHelpCenterState({ open: true, tab: 'usage' })}
               onOpenReleasePublisher={() => setReleasePublisherOpen(true)}
               onOpenWipeDatabase={() => setWipeModalOpen(true)}
               onLeaveSharedWorkspace={handleLeaveSharedWorkspace}
@@ -3467,6 +3716,14 @@ export default function App() {
                   </span>
                 </>
               )}
+              {cloudUser && !cardsServerConfirmed && !cloudSyncProgress && (
+                <>
+                  <span className="text-[var(--pm-ink-muted)]">·</span>
+                  <span className="font-mono text-[11px] font-semibold text-[var(--pm-accent)]">
+                    Syncing live catalog...
+                  </span>
+                </>
+              )}
               {cloudSyncProgress && (
                 <>
                   <span className="text-[var(--pm-ink-muted)]">·</span>
@@ -3493,6 +3750,49 @@ export default function App() {
             </button>
           </div>
         )}
+
+        {/* Owner / Co-Owner Daily Firestore Usage Threshold Warning Banner (Task 12) */}
+        {!loading &&
+          permissions.canImportReplaceDatabase &&
+          usageSummary.thresholdExceeded &&
+          !usageSummary.thresholdDismissedToday && (
+            <div
+              role="alert"
+              className="mb-4 rounded-2xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/90 dark:bg-amber-950/35 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950 dark:text-amber-200 print:hidden"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertCircle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <p className="font-bold">
+                    Daily Firestore operation threshold reached (
+                    {usageSummary.totalFirestoreOps.toLocaleString()} /{' '}
+                    {usageSummary.dailyThreshold?.toLocaleString()} ops · est. $
+                    {usageSummary.estimatedCostUsd.toFixed(4)})
+                  </p>
+                  <p className="mt-0.5 opacity-90">
+                    Review today&apos;s reads, writes, and deletes or adjust your daily alert limit
+                    in Usage &amp; Safety.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setHelpCenterState({ open: true, tab: 'usage' })}
+                  className="min-h-[34px] px-3 rounded-xl bg-[var(--pm-primary)] text-[var(--pm-primary-fg)] font-semibold whitespace-nowrap"
+                >
+                  Open Usage &amp; Safety
+                </button>
+                <button
+                  type="button"
+                  onClick={() => dismissThresholdNoticeForToday()}
+                  className="min-h-[34px] px-3 rounded-xl border border-amber-300/80 dark:border-amber-700/60 hover:bg-amber-100/80 dark:hover:bg-amber-900/50 font-semibold whitespace-nowrap"
+                >
+                  Dismiss for today
+                </button>
+              </div>
+            </div>
+          )}
         {loading ? (
           <div className="pm-card border rounded-2xl p-8 space-y-4">
             <div className="h-6 w-48 bg-[var(--pm-surface-muted)] rounded-lg animate-pulse" />
@@ -3544,6 +3844,8 @@ export default function App() {
                 unverifiedCardIds={unverifiedCardIds}
                 pendingProposalCount={pendingProposalCount}
                 dailyAuditRunning={dailyAudit.running}
+                serverCatalogConfirmed={!cloudUser || cardsServerConfirmed}
+                cloudSyncing={cloudSyncing}
                 pricingRules={pricingRules}
                 canViewCostBasis={permissions.canViewCostBasis}
                 onSelectCard={setSelectedCardId}
@@ -3569,8 +3871,16 @@ export default function App() {
                 dailyAudit={dailyAudit}
                 autoDailyAuditEnabled={autoDailyAuditEnabled}
                 onToggleAutoDailyAudit={handleToggleAutoDailyAudit}
+                checkStalenessHours={checkStalenessHours}
+                onChangeCheckStalenessHours={handleChangeCheckStalenessHours}
+                onForceFullDailyCheck={() =>
+                  runDailyVerificationSweep(true, { forceRecheck: true })
+                }
                 canResetVerificationState={permissions.canImportReplaceDatabase}
                 resettingVerifications={resettingVerifications}
+                resetProgress={resetProgress}
+                resetCompletionNotice={resetCompletionNotice}
+                onDismissResetCompletionNotice={() => setResetCompletionNotice(null)}
                 resetBlockedReason={resetBlockedReason}
                 onResetVerificationState={handleResetVerificationState}
                 initialTab={workbenchTabRequest}
@@ -3784,12 +4094,28 @@ export default function App() {
             mappings={setMappings}
             cardVerifications={cardVerifications}
             onSaveMappings={handleSaveSetMappings}
-            onSyncVerifications={(updates) =>
+            onSyncVerifications={(updates) => {
+              const cardMap = new Map((catalogRef.current?.cards ?? []).map((c) => [c.id, c]));
+              const stamped: CardVerificationMap = {};
+              for (const [cardId, rec] of Object.entries(updates)) {
+                const card = cardMap.get(cardId);
+                stamped[cardId] = {
+                  ...rec,
+                  origin: rec.origin ?? 'price_refresh',
+                  inputFingerprint: card
+                    ? computeCardVerificationInputFingerprint(card, {
+                        pairedUrl: rec.pairedUrl,
+                        manualOverride: rec.manualOverride,
+                        setMappings: setMappingsRef.current,
+                      })
+                    : rec.inputFingerprint,
+                };
+              }
               updateVerifications((prev) => ({
                 ...prev,
-                ...updates,
-              }))
-            }
+                ...stamped,
+              }));
+            }}
             onOpenProposals={openWorkbenchProposals}
             onRunningChange={handleRefreshRunningChange}
             onGetResetToken={getCurrentResetToken}

@@ -19,6 +19,7 @@ import type {
   ReplaceCloudCatalogResult,
 } from '../utils/cloudSync';
 import { formatShortWorkspaceId } from '../utils/workspaceAccess';
+import { formatUserFriendlyError } from '../utils/userErrors';
 
 export interface WorkspaceIdentitySummary {
   workspaceName: string;
@@ -295,47 +296,41 @@ export default function ImportVerificationModal({
                 </button>
               </div>
 
-              <div className="rounded-lg bg-[var(--pm-surface)] border border-[var(--pm-border)] p-2.5 font-mono text-[11px] text-[var(--pm-ink)] space-y-1 break-all">
-                {cloudError.targetWorkspaceOwnerId && (
-                  <p>
-                    <span className="text-[var(--pm-ink-muted)]">Target Workspace:</span>{' '}
-                    {formatShortWorkspaceId(cloudError.targetWorkspaceOwnerId)} (
-                    {cloudError.targetWorkspaceOwnerId})
-                  </p>
-                )}
-                {cloudError.chunkIndex !== undefined && cloudError.totalChunks !== undefined && (
-                  <p>
-                    <span className="text-[var(--pm-ink-muted)]">Write Step:</span>{' '}
-                    {cloudError.chunkIndex + 1} / {cloudError.totalChunks}
-                  </p>
-                )}
-                {cloudError.failedDocId && (
-                  <p>
-                    <span className="text-[var(--pm-ink-muted)]">Failing Doc:</span>{' '}
-                    {cloudError.failedDocId}
-                  </p>
-                )}
-                <p>
-                  <span className="text-[var(--pm-ink-muted)]">Actually Committed:</span>{' '}
-                  {(cloudError.actuallyWrittenCards ?? 0).toLocaleString()} cards,{' '}
-                  {(cloudError.actuallyWrittenBoxes ?? 0).toLocaleString()} boxes
-                  {typeof cloudError.serverCardCountAtFailure === 'number'
-                    ? ` (Firestore server count now: ${cloudError.serverCardCountAtFailure.toLocaleString()})`
-                    : ''}
+              <div className="rounded-lg bg-[var(--pm-surface)] border border-[var(--pm-border)] p-3 text-xs text-[var(--pm-ink)] space-y-1.5">
+                <p className="leading-relaxed">
+                  {formatUserFriendlyError(
+                    {
+                      code: cloudError.code,
+                      message: cloudError.firestoreMessage,
+                    },
+                    {
+                      action: 'Catalog cloud import',
+                      dataSafeHint: cloudError.abortedBeforeDeletes
+                        ? 'Your existing cloud inventory was NOT deleted.'
+                        : 'You can safely retry the import.',
+                    }
+                  )}
                 </p>
-                <p>
-                  <span className="text-[var(--pm-ink-muted)]">Path:</span> {cloudError.path}
-                </p>
-                <p>
-                  <span className="text-[var(--pm-ink-muted)]">Message:</span>{' '}
-                  {cloudError.firestoreMessage}
-                </p>
-                {cloudError.failedDocDetails && (
+                <div className="pt-1 border-t border-[var(--pm-border-subtle)] font-mono text-[11px] text-[var(--pm-ink-muted)] space-y-0.5 break-all">
+                  {cloudError.targetWorkspaceOwnerId && (
+                    <p>
+                      Workspace: {formatShortWorkspaceId(cloudError.targetWorkspaceOwnerId)}
+                    </p>
+                  )}
+                  {cloudError.chunkIndex !== undefined && cloudError.totalChunks !== undefined && (
+                    <p>
+                      Batch step: {cloudError.chunkIndex + 1} / {cloudError.totalChunks}
+                      {cloudError.failedDocId ? ` · Card ${cloudError.failedDocId}` : ''}
+                    </p>
+                  )}
                   <p>
-                    <span className="text-[var(--pm-ink-muted)]">Diagnostic:</span>{' '}
-                    {cloudError.failedDocDetails}
+                    Committed before stop: {(cloudError.actuallyWrittenCards ?? 0).toLocaleString()} cards,{' '}
+                    {(cloudError.actuallyWrittenBoxes ?? 0).toLocaleString()} boxes
+                    {typeof cloudError.serverCardCountAtFailure === 'number'
+                      ? ` · Server count: ${cloudError.serverCardCountAtFailure.toLocaleString()}`
+                      : ''}
                   </p>
-                )}
+                </div>
               </div>
             </div>
           )}
