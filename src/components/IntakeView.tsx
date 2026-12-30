@@ -51,7 +51,7 @@ interface IntakeViewProps {
     newCard: CardRecord,
     counterKey: 'card_seq' | 'bin_seq' | 'slab_seq'
   ) => void;
-  onCreateCardsBatch: (items: BatchCardCreationItem[]) => void;
+  onCreateCardsBatch: (items: BatchCardCreationItem[]) => CardRecord[];
   onSelectCard: (cardId: string) => void;
   onOpenLabels: () => void;
 }
@@ -588,11 +588,12 @@ export default function IntakeView({
         },
         counterKey: seriesInfo.counterKey,
       }));
-      onCreateCardsBatch(batchItems);
-      setLastCreated(batchItems[0].card);
+      const assigned = onCreateCardsBatch(batchItems);
+      const committedCards = assigned.length > 0 ? assigned : batchItems.map((b) => b.card);
+      setLastCreated(committedCards[0]);
       setLastCreatedSummary({
-        count: copyCount,
-        endId: batchItems[batchItems.length - 1].card.id,
+        count: committedCards.length,
+        endId: committedCards[committedCards.length - 1].id,
       });
     }
 

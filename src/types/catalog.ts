@@ -69,6 +69,8 @@ export interface CatalogCounters {
   card_seq: number;
   bin_seq: number;
   slab_seq: number;
+  txn_date?: string;
+  txn_seq?: number;
   [key: string]: unknown;
 }
 

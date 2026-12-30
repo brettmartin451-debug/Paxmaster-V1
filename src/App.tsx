@@ -34,6 +34,7 @@ import {
   fetchWorkspaceVerificationResetAt,
   leaveSharedWorkspace,
   loadUserActiveSharedWorkspace,
+  mintNextTransactionIdInCloud,
   replaceCloudCatalog,
   resetKnownCloudDocs,
   saveUserActiveSharedWorkspace,
@@ -116,10 +117,15 @@ import type {
 import {
   ASSUMED_ZERO_COST_BASIS_NOTE,
   LOCAL_STORAGE_KEY,
+  assignLiveBatchCardIds,
   computeCatalogVerificationMetrics,
+  computeHighestTxnSeqForDate,
+  computeNextTxnCounterState,
   formatCurrency,
   hasMarketPriceChanged,
   isLocatedCard,
+  mergeMonotonicTxnCounters,
+  todayCompactDate,
   todayISO,
   triggerCatalogDownload,
   validateCatalogJson,
@@ -1246,10 +1252,10 @@ export default function App() {
                   bulk_boxes: [],
                 };
                 const restoredMeta = profile.extraMeta ?? {};
-                const restoredCounters = {
+                const restoredCounters = mergeMonotonicTxnCounters(prev?.counters, {
                   ...(profile.extraCounters ?? {}),
                   ...profile.counters,
-                };
+                });
                 const next: CardPaxCatalog = {
                   ...restoredMeta,
                   ...base,
@@ -2227,42 +2233,61 @@ export default function App() {
   );
 
   const handleCreateCardsBatch = useCallback(
-    (items: BatchCardCreationItem[]) => {
-      if (items.length === 0) return;
+    (items: BatchCardCreationItem[]): CardRecord[] => {
+      if (items.length === 0) return [];
       const current = catalogRef.current;
-      const nextCounters = current ? { ...current.counters } : null;
-      if (nextCounters) {
-        for (const item of items) {
-          nextCounters[item.counterKey] += 1;
-        }
-      }
-      const createdCards = items.map((i) =>
+      if (!current) return [];
+
+      const { cards: idAssignedCards, counters: nextCounters } = assignLiveBatchCardIds(
+        items,
+        current.counters,
+        current.cards
+      );
+
+      const createdCards = idAssignedCards.map((card) =>
         activeRole === 'assistant'
           ? {
-              ...i.card,
+              ...card,
               cost_basis: 0,
-              basis_note: i.card.basis_note?.trim() || ASSUMED_ZERO_COST_BASIS_NOTE,
+              basis_note: card.basis_note?.trim() || ASSUMED_ZERO_COST_BASIS_NOTE,
             }
-          : i.card
+          : card
       );
+
+      // Advance catalogRef synchronously so back-to-back calls before React commits cannot collide
+      catalogRef.current = {
+        ...current,
+        counters: nextCounters,
+        cards: [...createdCards.slice().reverse(), ...current.cards],
+      };
+
       updateCatalog((prev) => {
-        const updatedCounters = { ...prev.counters };
-        for (const item of items) {
-          updatedCounters[item.counterKey] += 1;
-        }
+        const existingSet = new Set(prev.cards.map((c) => c.id));
+        const freshCards = createdCards.filter((c) => !existingSet.has(c.id));
         return {
           ...prev,
-          counters: updatedCounters,
-          cards: [...createdCards.slice().reverse(), ...prev.cards],
+          counters: {
+            ...prev.counters,
+            card_seq: Math.max(prev.counters.card_seq, nextCounters.card_seq),
+            bin_seq: Math.max(prev.counters.bin_seq, nextCounters.bin_seq),
+            slab_seq: Math.max(prev.counters.slab_seq, nextCounters.slab_seq),
+          },
+          cards: [...freshCards.slice().reverse(), ...prev.cards],
         };
       });
       runCloudWrite(async (uid, role, selfOwner) => {
         await syncUpsertCardsBatch(uid, createdCards, role);
-        if (nextCounters) {
-          await syncWorkspaceMeta(uid, { counters: nextCounters }, { isSelfOwner: selfOwner, role });
-        }
+        const latestCounters = catalogRef.current?.counters ?? nextCounters;
+        await syncWorkspaceMeta(
+          uid,
+          { counters: latestCounters },
+          { isSelfOwner: selfOwner, role }
+        );
       });
-      showToast(`Added ${items.length} ${items.length === 1 ? 'card' : 'cards'} to inventory`);
+      showToast(
+        `Added ${createdCards.length} ${createdCards.length === 1 ? 'card' : 'cards'} to inventory`
+      );
+      return createdCards;
     },
     [activeRole, updateCatalog, showToast, runCloudWrite]
   );
@@ -3543,23 +3568,80 @@ export default function App() {
     }
   }, [autoDailyAuditEnabled, catalog, loading, dailyAudit.lastRunAt, runDailyVerificationSweep]);
 
-  const generateNextTxnId = useCallback((): string => {
-    const todayCompact = todayISO().replace(/-/g, '');
-    const prefix = `TXN-${todayCompact}-`;
-    let maxSeq = 0;
-    const inspect = (txn: string | null | undefined) => {
-      if (!txn || !txn.startsWith(prefix)) return;
-      const num = parseInt(txn.slice(prefix.length), 10);
-      if (Number.isFinite(num) && num > maxSeq) maxSeq = num;
+  const mintNextTxnId = useCallback(async (): Promise<{
+    txnId: string;
+    txnDate: string;
+    txnSeq: number;
+    persistedInCloud: boolean;
+  }> => {
+    const todayCompact = todayCompactDate();
+    const current = catalogRef.current;
+    const currentCounters = current?.counters ?? { card_seq: 1, bin_seq: 1, slab_seq: 1 };
+    const currentCards = current?.cards ?? [];
+
+    const existingCardMax = computeHighestTxnSeqForDate(currentCards, todayCompact);
+    const localSameDaySeq =
+      currentCounters.txn_date === todayCompact &&
+      typeof currentCounters.txn_seq === 'number' &&
+      Number.isFinite(currentCounters.txn_seq) &&
+      currentCounters.txn_seq >= 0
+        ? Math.floor(currentCounters.txn_seq)
+        : 0;
+    const localFloor = Math.max(existingCardMax, localSameDaySeq);
+
+    if (cloudUidRef.current && cloudReadyRef.current) {
+      try {
+        const cloudResult = await mintNextTransactionIdInCloud(
+          cloudUidRef.current,
+          todayCompact,
+          localFloor,
+          { isSelfOwner: isSelfOwnerRef.current }
+        );
+        if (catalogRef.current) {
+          catalogRef.current = {
+            ...catalogRef.current,
+            counters: mergeMonotonicTxnCounters(catalogRef.current.counters, {
+              ...catalogRef.current.counters,
+              txn_date: todayCompact,
+              txn_seq: cloudResult.seq,
+            }),
+          };
+        }
+        return {
+          txnId: cloudResult.txnId,
+          txnDate: todayCompact,
+          txnSeq: cloudResult.seq,
+          persistedInCloud: true,
+        };
+      } catch (error) {
+        console.warn('[PaxMaster] Cloud TXN transaction failed; falling back to local counter:', error);
+      }
+    }
+
+    const localResult = computeNextTxnCounterState(currentCounters, currentCards, todayCompact);
+    if (catalogRef.current) {
+      catalogRef.current = {
+        ...catalogRef.current,
+        counters: localResult.counters,
+      };
+    }
+    return {
+      txnId: localResult.txnId,
+      txnDate: todayCompact,
+      txnSeq: localResult.seq,
+      persistedInCloud: false,
     };
-    for (const c of catalogRef.current?.cards ?? []) inspect(c.sold_txn);
-    return `${prefix}${String(maxSeq + 1).padStart(3, '0')}`;
   }, []);
 
   const handleQuickSell = useCallback(
-    (card: CardRecord, price: number, note?: string, paymentMethod?: PaymentMethod) => {
+    async (
+      card: CardRecord,
+      price: number,
+      note?: string,
+      paymentMethod?: PaymentMethod
+    ): Promise<SessionSale | null> => {
       const snapshot: CardRecord = { ...card };
-      const txnId = generateNextTxnId();
+      const { txnId, txnDate, txnSeq, persistedInCloud } = await mintNextTxnId();
       const noteParts = [paymentMethod ? `[${paymentMethod}]` : null, note?.trim() || null].filter(
         Boolean
       );
@@ -3578,23 +3660,35 @@ export default function App() {
 
       updateCatalog((prev) => ({
         ...prev,
+        counters: mergeMonotonicTxnCounters(prev.counters, {
+          ...prev.counters,
+          txn_date: txnDate,
+          txn_seq: txnSeq,
+        }),
         cards: prev.cards.map((c) => (c.id === card.id ? updated : c)),
       }));
-      runCloudWrite((uid, role) => syncUpsertCard(uid, updated, role));
+      runCloudWrite(async (uid, role, selfOwner) => {
+        await syncUpsertCard(uid, updated, role);
+        if (!persistedInCloud && catalogRef.current) {
+          await syncWorkspaceMeta(
+            uid,
+            { counters: catalogRef.current.counters },
+            { isSelfOwner: selfOwner, role }
+          );
+        }
+      });
       retireProposalsForIneligibleCards([updated]);
 
-      setSessionSales((prev) => [
-        {
-          cardId: card.id,
-          cardName: card.name,
-          soldPrice: price,
-          timestamp: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
-          previousCardSnapshot: snapshot,
-          txnId,
-          paymentMethod,
-        },
-        ...prev,
-      ]);
+      const saleRecord: SessionSale = {
+        cardId: card.id,
+        cardName: card.name,
+        soldPrice: price,
+        timestamp: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+        previousCardSnapshot: snapshot,
+        txnId,
+        paymentMethod,
+      };
+      setSessionSales((prev) => [saleRecord, ...prev]);
 
       showToast(
         `Sold ${card.id} for ${formatCurrency(price)}${paymentMethod ? ` (${paymentMethod})` : ''}`
@@ -3606,19 +3700,20 @@ export default function App() {
         actionView: 'sell',
         cardId: card.id,
       });
+      return saleRecord;
     },
-    [generateNextTxnId, updateCatalog, retireProposalsForIneligibleCards, showToast, pushNotification, runCloudWrite]
+    [mintNextTxnId, updateCatalog, retireProposalsForIneligibleCards, showToast, pushNotification, runCloudWrite]
   );
 
   const handleSellBundle = useCallback(
-    (
+    async (
       items: BundleSellItemInput[],
       paymentMethod: PaymentMethod,
       note?: string
-    ): SessionSale | null => {
+    ): Promise<SessionSale | null> => {
       if (items.length === 0) return null;
       const today = todayISO();
-      const txnId = generateNextTxnId();
+      const { txnId, txnDate, txnSeq, persistedInCloud } = await mintNextTxnId();
       const noteParts = [
         `[${paymentMethod}]`,
         items.length > 1 ? `Bundle (${items.length} cards)` : null,
@@ -3658,9 +3753,23 @@ export default function App() {
 
       updateCatalog((prev) => ({
         ...prev,
+        counters: mergeMonotonicTxnCounters(prev.counters, {
+          ...prev.counters,
+          txn_date: txnDate,
+          txn_seq: txnSeq,
+        }),
         cards: prev.cards.map((c) => updatedById.get(c.id) ?? c),
       }));
-      runCloudWrite((uid, role) => syncUpsertCardsBatch(uid, updatedList, role));
+      runCloudWrite(async (uid, role, selfOwner) => {
+        await syncUpsertCardsBatch(uid, updatedList, role);
+        if (!persistedInCloud && catalogRef.current) {
+          await syncWorkspaceMeta(
+            uid,
+            { counters: catalogRef.current.counters },
+            { isSelfOwner: selfOwner, role }
+          );
+        }
+      });
       retireProposalsForIneligibleCards(updatedList);
 
       const first = bundleItems[0];
@@ -3692,7 +3801,7 @@ export default function App() {
       });
       return saleRecord;
     },
-    [generateNextTxnId, updateCatalog, retireProposalsForIneligibleCards, showToast, pushNotification, runCloudWrite]
+    [mintNextTxnId, updateCatalog, retireProposalsForIneligibleCards, showToast, pushNotification, runCloudWrite]
   );
 
   const handleUndoSale = useCallback(
@@ -4468,8 +4577,8 @@ export default function App() {
 
             {activeView === 'sell' && (
               <SellModeView
+                workspaceKey={activeWorkspaceOwnerId || 'offline_user'}
                 cards={catalog.cards}
-                counters={catalog.counters}
                 setMappings={setMappings}
                 pricingRules={pricingRules}
                 sessionSales={sessionSales}

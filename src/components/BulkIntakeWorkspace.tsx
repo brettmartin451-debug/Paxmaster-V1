@@ -108,7 +108,7 @@ interface BulkIntakeWorkspaceProps {
   setMappings: SetMappingMap;
   pricingRules: PricingRules;
   onSaveSetMappings: (next: SetMappingMap) => void;
-  onCreateCardsBatch: (items: BatchCardCreationItem[]) => void;
+  onCreateCardsBatch: (items: BatchCardCreationItem[]) => CardRecord[];
   onSelectCard: (cardId: string) => void;
   onOpenLabels?: () => void;
 }
@@ -890,8 +890,8 @@ export default function BulkIntakeWorkspace({
       };
     });
 
-    onCreateCardsBatch(items);
-    setLastCommitted(items.map((i) => i.card));
+    const assigned = onCreateCardsBatch(items);
+    setLastCommitted(assigned.length > 0 ? assigned : items.map((i) => i.card));
 
     const committedIds = new Set(valid.map((v) => v.tabId));
     setTabs((prev) => {

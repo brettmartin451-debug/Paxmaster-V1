@@ -100,10 +100,12 @@ service cloud.firestore {
     function isValidCounters(counters) {
       return counters is map
         && counters.keys().hasAll(['card_seq', 'bin_seq', 'slab_seq'])
-        && counters.keys().hasOnly(['card_seq', 'bin_seq', 'slab_seq'])
+        && counters.keys().hasOnly(['card_seq', 'bin_seq', 'slab_seq', 'txn_date', 'txn_seq'])
         && counters.card_seq is number && counters.card_seq >= 0 && counters.card_seq <= 10000000
         && counters.bin_seq is number && counters.bin_seq >= 0 && counters.bin_seq <= 10000000
-        && counters.slab_seq is number && counters.slab_seq >= 0 && counters.slab_seq <= 10000000;
+        && counters.slab_seq is number && counters.slab_seq >= 0 && counters.slab_seq <= 10000000
+        && (!('txn_date' in counters) || (counters.txn_date is string && counters.txn_date.matches('^[0-9]{8}$')))
+        && (!('txn_seq' in counters) || (counters.txn_seq is number && counters.txn_seq >= 0 && counters.txn_seq <= 10000000));
     }
 
     function isValidUserProfile(data, userId) {

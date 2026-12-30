@@ -74,7 +74,7 @@ interface BulkMediaImportViewProps {
   counters: CatalogCounters;
   setMappings: SetMappingMap;
   pricingRules: PricingRules;
-  onCreateCardsBatch: (items: BatchCardCreationItem[]) => void;
+  onCreateCardsBatch: (items: BatchCardCreationItem[]) => CardRecord[];
   onSelectCard: (cardId: string) => void;
   onOpenLabels: () => void;
 }
@@ -1398,15 +1398,16 @@ export default function BulkMediaImportView({
       return { card, counterKey };
     });
 
-    onCreateCardsBatch(batchItems);
+    const assigned = onCreateCardsBatch(batchItems);
+    const committedCards = assigned.length > 0 ? assigned : batchItems.map((b) => b.card);
 
     const importedUids = new Set(selectedCards.map((c) => c.uid));
     setStagedCards((prev) => prev.filter((c) => !importedUids.has(c.uid)));
     setImportBanner({
-      count: batchItems.length,
-      firstId: batchItems[0].card.id,
-      lastId: batchItems[batchItems.length - 1].card.id,
-      firstName: batchItems[0].card.name,
+      count: committedCards.length,
+      firstId: committedCards[0].id,
+      lastId: committedCards[committedCards.length - 1].id,
+      firstName: committedCards[0].name,
     });
   }, [counters, onCreateCardsBatch, pricingRules, selectedCards]);
 

@@ -2,6 +2,7 @@ import type {
   BulkBoxRecord,
   CardPaxCatalog,
   CardRecord,
+  CatalogCounters,
   PriceHistoryEntry,
 } from '../types/catalog';
 
@@ -219,6 +220,176 @@ export function formatSeriesId(
   seq: number
 ): string {
   return `${prefix}-${String(seq).padStart(4, '0')}`;
+}
+
+export interface LiveBatchCardInput {
+  card: CardRecord;
+  counterKey: 'card_seq' | 'bin_seq' | 'slab_seq';
+}
+
+export function counterKeyToPrefix(
+  counterKey: 'card_seq' | 'bin_seq' | 'slab_seq'
+): 'CPX' | 'BIN' | 'SLB' {
+  if (counterKey === 'slab_seq') return 'SLB';
+  if (counterKey === 'bin_seq') return 'BIN';
+  return 'CPX';
+}
+
+/**
+ * Mints unique, collision-free card IDs for a batch of cards from live catalog
+ * counters and live cards. Any ID already present in `existingCards` (or earlier
+ * in the same batch) is skipped while advancing the counter so counters stay
+ * consistent with the highest assigned sequence.
+ */
+export function assignLiveBatchCardIds(
+  items: LiveBatchCardInput[],
+  liveCounters: CatalogCounters,
+  existingCards: CardRecord[]
+): { cards: CardRecord[]; counters: CatalogCounters } {
+  const nextCounters: CatalogCounters = { ...liveCounters };
+  const usedIds = new Set<string>();
+  for (const card of existingCards) {
+    if (typeof card.id === 'string' && card.id) {
+      usedIds.add(card.id.toUpperCase());
+    }
+  }
+
+  const assignedCards: CardRecord[] = items.map((item) => {
+    const prefix = counterKeyToPrefix(item.counterKey);
+    const currentSeq =
+      typeof nextCounters[item.counterKey] === 'number' &&
+      Number.isFinite(nextCounters[item.counterKey])
+        ? Math.max(0, Math.floor(nextCounters[item.counterKey]))
+        : 0;
+    let seq = currentSeq + 1;
+    let id = formatSeriesId(prefix, seq);
+    while (usedIds.has(id.toUpperCase())) {
+      seq += 1;
+      id = formatSeriesId(prefix, seq);
+    }
+    nextCounters[item.counterKey] = seq;
+    usedIds.add(id.toUpperCase());
+    return {
+      ...item.card,
+      id,
+    };
+  });
+
+  return { cards: assignedCards, counters: nextCounters };
+}
+
+const COMPACT_DATE_RE = /^\d{8}$/;
+
+export function todayCompactDate(): string {
+  return todayISO().replace(/-/g, '');
+}
+
+export function formatTxnId(dateCompact: string, seq: number): string {
+  const safeSeq = Math.max(1, Math.floor(seq));
+  return `TXN-${dateCompact}-${String(safeSeq).padStart(3, '0')}`;
+}
+
+export function computeHighestTxnSeqForDate(
+  cards: CardRecord[],
+  dateCompact: string
+): number {
+  const prefix = `TXN-${dateCompact}-`;
+  let maxSeq = 0;
+  for (const card of cards) {
+    const txn = card.sold_txn;
+    if (typeof txn !== 'string' || !txn.startsWith(prefix)) continue;
+    const rawSuffix = txn.slice(prefix.length);
+    if (!/^\d+$/.test(rawSuffix)) continue;
+    const parsed = parseInt(rawSuffix, 10);
+    if (Number.isFinite(parsed) && parsed > maxSeq) {
+      maxSeq = parsed;
+    }
+  }
+  return maxSeq;
+}
+
+/**
+ * Advances the per-workspace daily TXN counter monotonically.
+ * On first use for `dateCompact` (or if the persisted counter is behind existing
+ * cards), initializes above the highest `TXN-YYYYMMDD-NNN` already present on
+ * `cards`, then increments by 1. Never decreases or reuses an issued number.
+ */
+export function computeNextTxnCounterState(
+  counters: CatalogCounters,
+  cards: CardRecord[],
+  dateCompact: string = todayCompactDate()
+): { txnId: string; seq: number; counters: CatalogCounters } {
+  const existingCardMax = computeHighestTxnSeqForDate(cards, dateCompact);
+  const persistedSameDay =
+    counters.txn_date === dateCompact &&
+    typeof counters.txn_seq === 'number' &&
+    Number.isFinite(counters.txn_seq) &&
+    counters.txn_seq >= 0
+      ? Math.floor(counters.txn_seq)
+      : 0;
+  const nextSeq = Math.max(persistedSameDay, existingCardMax) + 1;
+  return {
+    txnId: formatTxnId(dateCompact, nextSeq),
+    seq: nextSeq,
+    counters: {
+      ...counters,
+      txn_date: dateCompact,
+      txn_seq: nextSeq,
+    },
+  };
+}
+
+/**
+ * Merges incoming counters without allowing the daily TXN counter to move backward
+ * (protects against slightly stale snapshots when both profile and shared meta
+ * listeners deliver updates).
+ */
+export function mergeMonotonicTxnCounters(
+  current: CatalogCounters | null | undefined,
+  incoming: CatalogCounters
+): CatalogCounters {
+  const curDate =
+    typeof current?.txn_date === 'string' && COMPACT_DATE_RE.test(current.txn_date)
+      ? current.txn_date
+      : null;
+  const curSeq =
+    typeof current?.txn_seq === 'number' && Number.isFinite(current.txn_seq) && current.txn_seq >= 0
+      ? Math.floor(current.txn_seq)
+      : null;
+  const incDate =
+    typeof incoming.txn_date === 'string' && COMPACT_DATE_RE.test(incoming.txn_date)
+      ? incoming.txn_date
+      : null;
+  const incSeq =
+    typeof incoming.txn_seq === 'number' && Number.isFinite(incoming.txn_seq) && incoming.txn_seq >= 0
+      ? Math.floor(incoming.txn_seq)
+      : null;
+
+  if (!curDate || curSeq === null) {
+    return incoming;
+  }
+  if (!incDate || incSeq === null) {
+    return {
+      ...incoming,
+      txn_date: curDate,
+      txn_seq: curSeq,
+    };
+  }
+  if (incDate > curDate) {
+    return incoming;
+  }
+  if (incDate < curDate) {
+    return {
+      ...incoming,
+      txn_date: curDate,
+      txn_seq: curSeq,
+    };
+  }
+  return {
+    ...incoming,
+    txn_date: incDate,
+    txn_seq: Math.max(curSeq, incSeq),
+  };
 }
 
 /**

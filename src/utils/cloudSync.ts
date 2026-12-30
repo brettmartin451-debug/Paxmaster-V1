@@ -10,6 +10,7 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   startAfter,
@@ -49,9 +50,10 @@ import { getAuthAndAppCheckHeaders } from './apiClient';
 import { markFirestoreCacheObserved } from './localCatalogCache';
 import { recordFirestoreUsage } from './usageTracker';
 import { formatUserFriendlyError } from './userErrors';
-import { ASSUMED_ZERO_COST_BASIS_NOTE } from './catalogUtils';
+import { ASSUMED_ZERO_COST_BASIS_NOTE, formatTxnId } from './catalogUtils';
 
 const SAFE_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const COMPACT_TXN_DATE_RE = /^\d{8}$/;
 const SAFE_DATA_URL_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
 const VALID_SCHEMES = new Set<ColorSchemeId>([
   'parchment',
@@ -395,7 +397,13 @@ const KNOWN_BOX_CLOUD_KEYS = new Set<string>([
   'updatedAt',
 ]);
 
-const KNOWN_COUNTER_KEYS = new Set<string>(['card_seq', 'bin_seq', 'slab_seq']);
+const KNOWN_COUNTER_KEYS = new Set<string>([
+  'card_seq',
+  'bin_seq',
+  'slab_seq',
+  'txn_date',
+  'txn_seq',
+]);
 const KNOWN_CATALOG_ROOT_KEYS = new Set<string>(['schema', 'counters', 'cards', 'bulk_boxes']);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -458,12 +466,26 @@ function extractExtraFields(
   return count > 0 ? extra : null;
 }
 
-function sanitizeCounters(counters?: Partial<CatalogCounters> | null): CatalogCounters {
-  return {
+export function sanitizeCounters(counters?: Partial<CatalogCounters> | null): CatalogCounters {
+  const clean: CatalogCounters = {
     card_seq: Math.round(clampNum(counters?.card_seq, 0, 10000000, 1)),
     bin_seq: Math.round(clampNum(counters?.bin_seq, 0, 10000000, 1)),
     slab_seq: Math.round(clampNum(counters?.slab_seq, 0, 10000000, 1)),
   };
+  if (
+    typeof counters?.txn_date === 'string' &&
+    COMPACT_TXN_DATE_RE.test(counters.txn_date)
+  ) {
+    clean.txn_date = counters.txn_date;
+  }
+  if (
+    typeof counters?.txn_seq === 'number' &&
+    Number.isFinite(counters.txn_seq) &&
+    counters.txn_seq >= 0
+  ) {
+    clean.txn_seq = Math.round(clampNum(counters.txn_seq, 0, 10000000, 0));
+  }
+  return clean;
 }
 
 function extractExtraCounters(counters?: Partial<CatalogCounters> | null): Record<string, unknown> | null {
@@ -2934,6 +2956,94 @@ export async function syncWorkspaceMeta(
         handleFirestoreError(error, OperationType.UPDATE, path);
       }
     }
+  }
+}
+
+/**
+ * Atomically mints the next monotonic daily transaction ID (`TXN-YYYYMMDD-NNN`)
+ * inside Firestore using `runTransaction` on the workspace metadata document, so
+ * simultaneous sessions / devices / tabs never collide and undone sales never
+ * recycle previously issued numbers.
+ */
+export async function mintNextTransactionIdInCloud(
+  workspaceOwnerId: string,
+  dateCompact: string,
+  floorSeq: number,
+  options?: { isSelfOwner?: boolean }
+): Promise<{ txnId: string; seq: number; counters: CatalogCounters }> {
+  ensureKnownUid(workspaceOwnerId);
+  if (!COMPACT_TXN_DATE_RE.test(dateCompact)) {
+    throw new Error('Invalid transaction date format.');
+  }
+  const safeFloor = Number.isFinite(floorSeq) && floorSeq > 0 ? Math.floor(floorSeq) : 0;
+  const isSelfOwner = options?.isSelfOwner !== false;
+  const sharedMetaRef = doc(db, 'users', workspaceOwnerId, 'meta', 'workspace');
+  const profileRef = doc(db, 'users', workspaceOwnerId);
+  const sharedPath = `users/${workspaceOwnerId}/meta/workspace`;
+
+  try {
+    const result = await runTransaction(db, async (tx) => {
+      const sharedSnap = await tx.get(sharedMetaRef);
+      const profileSnap = isSelfOwner ? await tx.get(profileRef) : null;
+
+      const sharedCounters = sharedSnap.exists()
+        ? sanitizeCounters(sharedSnap.data()?.counters as Partial<CatalogCounters>)
+        : null;
+      const profileCounters =
+        profileSnap && profileSnap.exists()
+          ? sanitizeCounters(profileSnap.data()?.counters as Partial<CatalogCounters>)
+          : null;
+
+      const baseCounters = sharedCounters ?? profileCounters ?? {
+        card_seq: 1,
+        bin_seq: 1,
+        slab_seq: 1,
+      };
+
+      const sharedSameDaySeq =
+        sharedCounters &&
+        sharedCounters.txn_date === dateCompact &&
+        typeof sharedCounters.txn_seq === 'number'
+          ? sharedCounters.txn_seq
+          : 0;
+      const profileSameDaySeq =
+        profileCounters &&
+        profileCounters.txn_date === dateCompact &&
+        typeof profileCounters.txn_seq === 'number'
+          ? profileCounters.txn_seq
+          : 0;
+
+      const nextSeq = Math.max(safeFloor, sharedSameDaySeq, profileSameDaySeq) + 1;
+      const nextCounters: CatalogCounters = sanitizeCounters({
+        ...baseCounters,
+        txn_date: dateCompact,
+        txn_seq: nextSeq,
+      });
+
+      if (sharedSnap.exists()) {
+        tx.update(sharedMetaRef, {
+          counters: nextCounters,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (isSelfOwner && profileSnap && profileSnap.exists()) {
+        tx.update(profileRef, {
+          counters: nextCounters,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      return {
+        txnId: formatTxnId(dateCompact, nextSeq),
+        seq: nextSeq,
+        counters: nextCounters,
+      };
+    });
+
+    recordFirestoreUsage({ reads: isSelfOwner ? 2 : 1, writes: isSelfOwner ? 2 : 1 });
+    return result;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, sharedPath);
   }
 }
 

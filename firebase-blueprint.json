@@ -25,7 +25,7 @@
         },
         "counters": {
           "type": "object",
-          "description": "Auto-incrementing card_seq, bin_seq, and slab_seq counters."
+          "description": "Auto-incrementing card_seq, bin_seq, slab_seq, and optional monotonic daily txn_date/txn_seq counters."
         },
         "themeScheme": {
           "type": "string",
@@ -496,7 +496,7 @@
         },
         "counters": {
           "type": "object",
-          "description": "Auto-incrementing card_seq, bin_seq, and slab_seq counters."
+          "description": "Auto-incrementing card_seq, bin_seq, slab_seq, and optional monotonic daily txn_date/txn_seq counters."
         },
         "lastDailyAuditAt": {
           "type": "string",

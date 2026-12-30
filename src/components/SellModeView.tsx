@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagon,
+  AlertTriangle,
   ArrowLeftRight,
   Camera,
   CheckCircle2,
@@ -16,7 +17,6 @@ import {
 } from 'lucide-react';
 import type {
   CardRecord,
-  CatalogCounters,
   PaymentMethod,
   SessionSale,
 } from '../types/catalog';
@@ -25,12 +25,18 @@ import {
   extractCardIdFromScan,
   formatCurrency,
   formatPlacement,
-  formatSeriesId,
   formatStatus,
   isLocatedCard,
   todayISO,
 } from '../utils/catalogUtils';
 import { type PricingRules, computeRuleAskingPrice } from '../utils/pricingRules';
+import {
+  type TradeInPayoutMode,
+  type TradeInSettings,
+  clampTradePct,
+  loadTradeInSettings,
+  saveTradeInSettings,
+} from '../utils/tradeInSettings';
 import type { BatchCardCreationItem } from './BulkIntakeWorkspace';
 import type { SetMappingMap } from '../utils/tcgcsv';
 import { verifyCardViaServer } from '../utils/cardVerification';
@@ -44,9 +50,16 @@ export interface BundleSellItemInput {
   soldPrice: number;
 }
 
+interface ZeroValueConfirmation {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  onConfirm: () => void | Promise<void>;
+}
+
 interface SellModeViewProps {
+  workspaceKey: string;
   cards: CardRecord[];
-  counters: CatalogCounters;
   setMappings: SetMappingMap;
   pricingRules: PricingRules;
   sessionSales: SessionSale[];
@@ -55,15 +68,15 @@ interface SellModeViewProps {
     price: number,
     note?: string,
     paymentMethod?: PaymentMethod
-  ) => void;
+  ) => Promise<SessionSale | null>;
   onSellBundle: (
     items: BundleSellItemInput[],
     paymentMethod: PaymentMethod,
     note?: string
-  ) => SessionSale | null;
+  ) => Promise<SessionSale | null>;
   onUndoSale: (sale: SessionSale) => void;
   onInspectCard: (cardId: string) => void;
-  onCreateCardsBatch: (items: BatchCardCreationItem[]) => void;
+  onCreateCardsBatch: (items: BatchCardCreationItem[]) => CardRecord[];
 }
 
 interface TradeInDraftItem {
@@ -105,8 +118,8 @@ function allocateBundlePrices(cards: CardRecord[], targetTotalDollars: number): 
 }
 
 export default function SellModeView({
+  workspaceKey,
   cards,
-  counters,
   setMappings,
   pricingRules,
   sessionSales,
@@ -127,6 +140,8 @@ export default function SellModeView({
   const [lastSoldBanner, setLastSoldBanner] = useState<SessionSale | null>(null);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
+  const [saleSubmitting, setSaleSubmitting] = useState(false);
+  const [zeroValueConfirm, setZeroValueConfirm] = useState<ZeroValueConfirmation | null>(null);
 
   // Multi-card cart state
   const [cartCardIds, setCartCardIds] = useState<string[]>([]);
@@ -134,10 +149,15 @@ export default function SellModeView({
   const [bundleTotalEdited, setBundleTotalEdited] = useState(false);
   const [bundleNote, setBundleNote] = useState('');
 
-  // Trade-in calculator state
-  const [tradeMode, setTradeMode] = useState<'cash' | 'credit'>('cash');
-  const [cashPct, setCashPct] = useState<number>(70);
-  const [creditPct, setCreditPct] = useState<number>(80);
+  // Trade-in calculator state (mode + percentages persisted per workspace)
+  const [tradeSettings, setTradeSettings] = useState<TradeInSettings>(() =>
+    loadTradeInSettings(workspaceKey)
+  );
+  const { tradeMode, cashPct, creditPct } = tradeSettings;
+  const activeOfferPct = tradeMode === 'cash' ? cashPct : creditPct;
+  const [pctDraftStr, setPctDraftStr] = useState<string>(() =>
+    String(tradeSettings.tradeMode === 'cash' ? tradeSettings.cashPct : tradeSettings.creditPct)
+  );
   const [tradeItems, setTradeItems] = useState<TradeInDraftItem[]>([]);
   const [tradeName, setTradeName] = useState('');
   const [tradeSet, setTradeSet] = useState('');
@@ -150,6 +170,70 @@ export default function SellModeView({
   const [tradeIntakeBanner, setTradeIntakeBanner] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const tradeSettingsRef = useRef<TradeInSettings>(tradeSettings);
+  tradeSettingsRef.current = tradeSettings;
+
+  // Re-hydrate Trade-In settings whenever the active workspace changes
+  useEffect(() => {
+    const loaded = loadTradeInSettings(workspaceKey);
+    tradeSettingsRef.current = loaded;
+    setTradeSettings(loaded);
+    setPctDraftStr(String(loaded.tradeMode === 'cash' ? loaded.cashPct : loaded.creditPct));
+  }, [workspaceKey]);
+
+  const updateTradeSettings = useCallback(
+    (updater: (prev: TradeInSettings) => TradeInSettings) => {
+      const next = saveTradeInSettings(workspaceKey, updater(tradeSettingsRef.current));
+      tradeSettingsRef.current = next;
+      setTradeSettings(next);
+    },
+    [workspaceKey]
+  );
+
+  const switchTradeMode = useCallback(
+    (nextMode: TradeInPayoutMode) => {
+      const next = saveTradeInSettings(workspaceKey, {
+        ...tradeSettingsRef.current,
+        tradeMode: nextMode,
+      });
+      tradeSettingsRef.current = next;
+      setTradeSettings(next);
+      setPctDraftStr(String(nextMode === 'cash' ? next.cashPct : next.creditPct));
+    },
+    [workspaceKey]
+  );
+
+  const handlePctInputChange = (raw: string) => {
+    setPctDraftStr(raw);
+    const trimmed = raw.trim();
+    if (trimmed === '') return;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) return;
+    const clamped = clampTradePct(parsed, activeOfferPct);
+    updateTradeSettings((prev) =>
+      prev.tradeMode === 'cash' ? { ...prev, cashPct: clamped } : { ...prev, creditPct: clamped }
+    );
+  };
+
+  const commitPctDraft = () => {
+    const trimmed = pctDraftStr.trim();
+    if (trimmed === '') {
+      setPctDraftStr(String(tradeSettingsRef.current.tradeMode === 'cash' ? tradeSettingsRef.current.cashPct : tradeSettingsRef.current.creditPct));
+      return;
+    }
+    const parsed = Number(trimmed);
+    const currentFallback =
+      tradeSettingsRef.current.tradeMode === 'cash'
+        ? tradeSettingsRef.current.cashPct
+        : tradeSettingsRef.current.creditPct;
+    const committed = clampTradePct(parsed, currentFallback);
+    updateTradeSettings((prev) =>
+      prev.tradeMode === 'cash'
+        ? { ...prev, cashPct: committed }
+        : { ...prev, creditPct: committed }
+    );
+    setPctDraftStr(String(committed));
+  };
 
   useEffect(() => {
     if (subTab === 'checkout') {
@@ -157,10 +241,23 @@ export default function SellModeView({
     }
   }, [subTab]);
 
+  // Escape dismisses zero-value confirmation modal cleanly
+  useEffect(() => {
+    if (!zeroValueConfirm) return;
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setZeroValueConfirm(null);
+      }
+    };
+    window.addEventListener('keydown', onEscape);
+    return () => window.removeEventListener('keydown', onEscape);
+  }, [zeroValueConfirm]);
+
   // Global `/` shortcut to focus Sell Mode scan box and `Escape` to clear it
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (subTab !== 'checkout' || scannerOpen) return;
+      if (subTab !== 'checkout' || scannerOpen || zeroValueConfirm) return;
       const target = e.target as HTMLElement | null;
       const isEditable =
         target &&
@@ -180,7 +277,7 @@ export default function SellModeView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [subTab, scannerOpen, rawInput]);
+  }, [subTab, scannerOpen, zeroValueConfirm, rawInput]);
 
   const normalizedId = useMemo(() => extractCardIdFromScan(rawInput), [rawInput]);
 
@@ -296,8 +393,32 @@ export default function SellModeView({
     [locatedById, addCardToCart]
   );
 
+  const executeQuickSell = async (card: CardRecord, finalPrice: number) => {
+    if (saleSubmitting) return;
+    setSaleSubmitting(true);
+    try {
+      const createdSale = await onQuickSell(
+        card,
+        finalPrice,
+        saleNote.trim() || undefined,
+        paymentMethod
+      );
+      if (createdSale) {
+        setLastSoldBanner(createdSale);
+      }
+
+      setCartCardIds((prev) => prev.filter((id) => id !== card.id));
+      setRawInput('');
+      setShowCustomPrice(false);
+      setSaleNote('');
+      inputRef.current?.focus();
+    } finally {
+      setSaleSubmitting(false);
+    }
+  };
+
   const handleMarkSold = () => {
-    if (!matchedCard || matchedCard.status !== 'in_stock') return;
+    if (!matchedCard || matchedCard.status !== 'in_stock' || saleSubmitting) return;
 
     const asking = matchedCard.asking_price ?? matchedCard.market ?? 0;
     const parsedCustom = parseFloat(customPrice);
@@ -306,23 +427,18 @@ export default function SellModeView({
         ? parsedCustom
         : asking;
 
-    const snapshot: CardRecord = { ...matchedCard };
-    onQuickSell(matchedCard, finalPrice, saleNote.trim() || undefined, paymentMethod);
+    const targetCard = matchedCard;
+    if (Math.round(finalPrice * 100) === 0) {
+      setZeroValueConfirm({
+        title: `Sell ${targetCard.id} for $0.00?`,
+        description: `${targetCard.name} will be marked sold for $0.00 (${paymentMethod}). Cancel leaves this card in stock untouched.`,
+        confirmLabel: 'Sell for $0.00',
+        onConfirm: () => executeQuickSell(targetCard, finalPrice),
+      });
+      return;
+    }
 
-    setLastSoldBanner({
-      cardId: matchedCard.id,
-      cardName: matchedCard.name,
-      soldPrice: finalPrice,
-      timestamp: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
-      previousCardSnapshot: snapshot,
-      paymentMethod,
-    });
-
-    setCartCardIds((prev) => prev.filter((id) => id !== matchedCard.id));
-    setRawInput('');
-    setShowCustomPrice(false);
-    setSaleNote('');
-    inputRef.current?.focus();
+    void executeQuickSell(targetCard, finalPrice);
   };
 
   const applyBundleDiscount = (mode: 'ask' | '90' | '85' | '80' | 'round') => {
@@ -339,27 +455,50 @@ export default function SellModeView({
     setBundleTotalStr(nextVal.toFixed(2));
   };
 
-  const handleCheckoutBundle = () => {
-    if (cartCards.length === 0) return;
-    const items: BundleSellItemInput[] = cartCards.map((card, i) => ({
-      card,
-      soldPrice: allocatedBundlePrices[i] ?? card.asking_price ?? card.market ?? 0,
-    }));
-    const createdSale = onSellBundle(items, paymentMethod, bundleNote.trim() || undefined);
-    if (createdSale) {
-      setLastSoldBanner(createdSale);
+  const executeCheckoutBundle = async () => {
+    if (cartCards.length === 0 || saleSubmitting) return;
+    setSaleSubmitting(true);
+    try {
+      const items: BundleSellItemInput[] = cartCards.map((card, i) => ({
+        card,
+        soldPrice: allocatedBundlePrices[i] ?? card.asking_price ?? card.market ?? 0,
+      }));
+      const createdSale = await onSellBundle(
+        items,
+        paymentMethod,
+        bundleNote.trim() || undefined
+      );
+      if (createdSale) {
+        setLastSoldBanner(createdSale);
+      }
+      setCartCardIds([]);
+      setBundleTotalEdited(false);
+      setBundleTotalStr('');
+      setBundleNote('');
+      setRawInput('');
+      setScanNotice(null);
+      inputRef.current?.focus();
+    } finally {
+      setSaleSubmitting(false);
     }
-    setCartCardIds([]);
-    setBundleTotalEdited(false);
-    setBundleTotalStr('');
-    setBundleNote('');
-    setRawInput('');
-    setScanNotice(null);
-    inputRef.current?.focus();
+  };
+
+  const handleCheckoutBundle = () => {
+    if (cartCards.length === 0 || saleSubmitting) return;
+    if (Math.round(effectiveBundleTotal * 100) === 0) {
+      const count = cartCards.length;
+      setZeroValueConfirm({
+        title: `Sell ${count} ${count === 1 ? 'card' : 'cards'} for $0.00?`,
+        description: `${count === 1 ? 'This card' : `All ${count} cards in the bundle cart`} will be marked sold with $0.00 allocated (${paymentMethod}). Cancel leaves your cart untouched.`,
+        confirmLabel: 'Sell for $0.00',
+        onConfirm: () => executeCheckoutBundle(),
+      });
+      return;
+    }
+    void executeCheckoutBundle();
   };
 
   // Trade-In handlers
-  const activeOfferPct = tradeMode === 'cash' ? cashPct : creditPct;
 
   const handleLookupTradeMarket = async () => {
     if (!tradeName.trim()) {
@@ -443,18 +582,14 @@ export default function SellModeView({
     return { totalMarket, totalPayout };
   }, [tradeItems, activeOfferPct]);
 
-  const handleIntakeTradeCards = () => {
+  const executeIntakeTradeCards = () => {
     if (tradeItems.length === 0) return;
     const today = todayISO();
-    let nextCpx = counters.card_seq;
-    let nextBin = counters.bin_seq;
     const createdItems: BatchCardCreationItem[] = [];
 
     for (const item of tradeItems) {
       const isBin = item.market < 1.0;
       const counterKey = isBin ? 'bin_seq' : 'card_seq';
-      const seq = isBin ? (nextBin += 1) : (nextCpx += 1);
-      const id = formatSeriesId(isBin ? 'BIN' : 'CPX', seq);
       const payout = Math.round(item.market * (activeOfferPct / 100) * 100) / 100;
       const asking = computeRuleAskingPrice(item.market, isBin, payout, pricingRules);
       const placement = isBin ? 'bulk_bin' : item.market >= 10 ? 'display_case' : 'binder';
@@ -463,7 +598,7 @@ export default function SellModeView({
       }`;
 
       const card: CardRecord = {
-        id,
+        id: '',
         name: item.name,
         set: item.set,
         number: item.number || null,
@@ -483,16 +618,46 @@ export default function SellModeView({
       createdItems.push({ card, counterKey });
     }
 
-    onCreateCardsBatch(createdItems);
+    const assignedCards = onCreateCardsBatch(createdItems);
     const idSummary =
-      createdItems.length === 1
-        ? createdItems[0].card.id
-        : `${createdItems[0].card.id} → ${createdItems[createdItems.length - 1].card.id}`;
+      assignedCards.length === 0
+        ? ''
+        : assignedCards.length <= 3
+        ? assignedCards.map((c) => c.id).join(', ')
+        : `${assignedCards[0].id} → ${assignedCards[assignedCards.length - 1].id}`;
     setTradeIntakeBanner(
-      `Added ${createdItems.length} ${createdItems.length === 1 ? 'card' : 'cards'} (${idSummary}) with ${formatCurrency(tradeTotals.totalPayout)} total cost basis & queued labels.`
+      `Added ${assignedCards.length} ${assignedCards.length === 1 ? 'card' : 'cards'}${
+        idSummary ? ` (${idSummary})` : ''
+      } with ${formatCurrency(tradeTotals.totalPayout)} total cost basis & queued labels.`
     );
     setTradeItems([]);
     setTradeNote('');
+  };
+
+  const handleIntakeTradeCards = () => {
+    if (tradeItems.length === 0) return;
+    const zeroMarketItems = tradeItems.filter((item) => Math.round(item.market * 100) === 0);
+    if (zeroMarketItems.length > 0) {
+      const isSingleCard = tradeItems.length === 1 && zeroMarketItems.length === 1;
+      const sampleNames = zeroMarketItems
+        .slice(0, 3)
+        .map((i) => i.name)
+        .join(', ');
+      const extraSuffix =
+        zeroMarketItems.length > 3 ? ` + ${zeroMarketItems.length - 3} more` : '';
+      setZeroValueConfirm({
+        title: isSingleCard
+          ? 'Intake this card at $0.00 market?'
+          : `Intake ${zeroMarketItems.length} ${zeroMarketItems.length === 1 ? 'card' : 'cards'} at $0.00 market?`,
+        description: `${sampleNames}${extraSuffix} ${
+          zeroMarketItems.length === 1 ? 'has' : 'have'
+        } a $0.00 market value ($0.00 cost basis). Cancel leaves your trade-in list untouched.`,
+        confirmLabel: 'Intake at $0.00',
+        onConfirm: () => executeIntakeTradeCards(),
+      });
+      return;
+    }
+    executeIntakeTradeCards();
   };
 
   const sessionTotal = useMemo(
@@ -885,8 +1050,9 @@ export default function SellModeView({
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <button
                       type="button"
+                      disabled={saleSubmitting}
                       onClick={handleMarkSold}
-                      className="sm:col-span-2 min-h-[60px] px-5 rounded-2xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] active:scale-[0.98] text-white font-display text-lg sm:text-xl font-extrabold flex items-center justify-center gap-2.5 shadow-lg transition-all"
+                      className="sm:col-span-2 min-h-[60px] px-5 rounded-2xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-60 active:scale-[0.98] text-white font-display text-lg sm:text-xl font-extrabold flex items-center justify-center gap-2.5 shadow-lg transition-all"
                     >
                       <Tag className="w-5 h-5" />
                       <span>
@@ -1098,8 +1264,9 @@ export default function SellModeView({
 
                 <button
                   type="button"
+                  disabled={saleSubmitting}
                   onClick={handleCheckoutBundle}
-                  className="w-full min-h-[58px] px-6 rounded-2xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] active:scale-[0.98] text-white font-display text-lg font-extrabold flex items-center justify-center gap-2.5 shadow-lg transition-all"
+                  className="w-full min-h-[58px] px-6 rounded-2xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-60 active:scale-[0.98] text-white font-display text-lg font-extrabold flex items-center justify-center gap-2.5 shadow-lg transition-all"
                 >
                   <CheckCircle2 className="w-5 h-5" />
                   Complete {cartCards.length}-Card Sale ({paymentMethod}) —{' '}
@@ -1183,7 +1350,7 @@ export default function SellModeView({
               <div className="inline-flex rounded-xl p-1 bg-[var(--pm-surface-muted)] border border-[var(--pm-border)]">
                 <button
                   type="button"
-                  onClick={() => setTradeMode('cash')}
+                  onClick={() => switchTradeMode('cash')}
                   className={`min-h-[34px] px-3 rounded-lg text-xs font-bold transition-colors ${
                     tradeMode === 'cash'
                       ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)]'
@@ -1194,7 +1361,7 @@ export default function SellModeView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setTradeMode('credit')}
+                  onClick={() => switchTradeMode('credit')}
                   className={`min-h-[34px] px-3 rounded-lg text-xs font-bold transition-colors ${
                     tradeMode === 'credit'
                       ? 'bg-[var(--pm-accent)] text-white'
@@ -1207,15 +1374,18 @@ export default function SellModeView({
               <div className="relative w-20">
                 <input
                   type="number"
-                  min={20}
+                  min={0}
                   max={100}
-                  step={5}
+                  step={1}
                   aria-label="Offer percentage"
-                  value={activeOfferPct}
-                  onChange={(e) => {
-                    const next = Math.min(100, Math.max(10, Number(e.target.value) || 70));
-                    if (tradeMode === 'cash') setCashPct(next);
-                    else setCreditPct(next);
+                  value={pctDraftStr}
+                  onChange={(e) => handlePctInputChange(e.target.value)}
+                  onBlur={commitPctDraft}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitPctDraft();
+                    }
                   }}
                   className="w-full h-10 pl-2.5 pr-6 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-xs font-bold text-[var(--pm-ink)]"
                 />
@@ -1442,6 +1612,60 @@ export default function SellModeView({
             </div>
           )}
         </section>
+      )}
+
+      {/* Zero-Value Sale / Trade-In Confirmation Modal */}
+      {zeroValueConfirm && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setZeroValueConfirm(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="zero-value-confirm-title"
+            onClick={(e) => e.stopPropagation()}
+            className="pm-card border-2 border-amber-500/60 rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400" />
+              </div>
+              <div className="min-w-0">
+                <h2
+                  id="zero-value-confirm-title"
+                  className="font-display text-lg font-bold text-[var(--pm-ink)]"
+                >
+                  {zeroValueConfirm.title}
+                </h2>
+                <p className="mt-1.5 text-sm text-[var(--pm-ink-muted)] leading-relaxed">
+                  {zeroValueConfirm.description}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setZeroValueConfirm(null)}
+                className="min-h-[44px] px-4 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-hover)] text-sm font-semibold text-[var(--pm-ink)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saleSubmitting}
+                onClick={() => {
+                  const action = zeroValueConfirm.onConfirm;
+                  setZeroValueConfirm(null);
+                  void action();
+                }}
+                className="min-h-[44px] px-5 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-sm font-bold shadow-sm"
+              >
+                {zeroValueConfirm.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Lazy-Loaded Live Camera QR Scanner Modal */}
