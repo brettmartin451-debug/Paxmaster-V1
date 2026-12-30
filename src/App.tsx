@@ -117,6 +117,7 @@ import type {
 import {
   ASSUMED_ZERO_COST_BASIS_NOTE,
   LOCAL_STORAGE_KEY,
+  applyRoleCostBasisPolicy,
   assignLiveBatchCardIds,
   computeCatalogVerificationMetrics,
   computeHighestTxnSeqForDate,
@@ -2244,15 +2245,14 @@ export default function App() {
         current.cards
       );
 
-      const createdCards = idAssignedCards.map((card) =>
-        activeRole === 'assistant'
-          ? {
-              ...card,
-              cost_basis: 0,
-              basis_note: card.basis_note?.trim() || ASSUMED_ZERO_COST_BASIS_NOTE,
-            }
-          : card
-      );
+      const tradeInBasisExemptIds = new Set<string>();
+      const createdCards = idAssignedCards.map((card, idx) => {
+        const isComputedTradeIn = items[idx]?.computedTradeInBasis === true;
+        if (isComputedTradeIn) {
+          tradeInBasisExemptIds.add(card.id);
+        }
+        return applyRoleCostBasisPolicy(card, activeRole, isComputedTradeIn);
+      });
 
       // Advance catalogRef synchronously so back-to-back calls before React commits cannot collide
       catalogRef.current = {
@@ -2276,7 +2276,9 @@ export default function App() {
         };
       });
       runCloudWrite(async (uid, role, selfOwner) => {
-        await syncUpsertCardsBatch(uid, createdCards, role);
+        await syncUpsertCardsBatch(uid, createdCards, role, {
+          preserveComputedBasisIds: tradeInBasisExemptIds,
+        });
         const latestCounters = catalogRef.current?.counters ?? nextCounters;
         await syncWorkspaceMeta(
           uid,

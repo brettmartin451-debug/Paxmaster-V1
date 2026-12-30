@@ -615,7 +615,7 @@ export default function SellModeView({
         label_status: 'pending',
       };
 
-      createdItems.push({ card, counterKey });
+      createdItems.push({ card, counterKey, computedTradeInBasis: true });
     }
 
     const assignedCards = onCreateCardsBatch(createdItems);

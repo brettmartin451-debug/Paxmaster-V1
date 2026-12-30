@@ -48,6 +48,11 @@ import type { VisionIdentifiedCard } from './CardVisionScanner';
 export interface BatchCardCreationItem {
   card: CardRecord;
   counterKey: 'card_seq' | 'bin_seq' | 'slab_seq';
+  /**
+   * Set exclusively by Sell > Trade-In when cost_basis is a system-computed
+   * payout so Assistant-run trade-ins preserve their real payout basis.
+   */
+  computedTradeInBasis?: boolean;
 }
 
 interface BulkDraftTab {

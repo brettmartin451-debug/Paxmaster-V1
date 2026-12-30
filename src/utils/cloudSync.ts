@@ -1614,12 +1614,15 @@ function buildAssistantCardUpdatePayloads(
   return payloads;
 }
 
-function buildAssistantCreateCardFields(card: CardRecord): Record<string, unknown> {
+function buildAssistantCreateCardFields(
+  card: CardRecord,
+  preserveComputedBasis = false
+): Record<string, unknown> {
   const fields = buildCardFields(card);
   return {
     ...fields,
-    // Assistant-created cards store cost_basis: 0 and preserve basis_note (defaulting to assumed-zero note)
-    cost_basis: 0,
+    // Assistant-created cards store cost_basis: 0 unless explicitly exempted as a computed Sell Trade-In payout
+    cost_basis: preserveComputedBasis ? optNum(card.cost_basis, 0, 1000000) ?? 0 : 0,
     basis_note: optStr(card.basis_note, 1000) ?? ASSUMED_ZERO_COST_BASIS_NOTE,
   };
 }
@@ -2375,7 +2378,8 @@ export async function syncUpsertCard(
 export async function syncUpsertCardsBatch(
   workspaceOwnerId: string,
   cards: CardRecord[],
-  role: UserAccessRole = 'owner'
+  role: UserAccessRole = 'owner',
+  options?: { preserveComputedBasisIds?: ReadonlySet<string> }
 ): Promise<void> {
   ensureKnownUid(workspaceOwnerId);
   if (cards.length === 0) return;
@@ -2412,8 +2416,11 @@ export async function syncUpsertCardsBatch(
         });
       }
     } else {
+      const preserveBasis = Boolean(options?.preserveComputedBasisIds?.has(card.id));
       const createFields =
-        role === 'assistant' ? omitNullFields(buildAssistantCreateCardFields(card)) : buildCardCreateFields(card);
+        role === 'assistant'
+          ? omitNullFields(buildAssistantCreateCardFields(card, preserveBasis))
+          : buildCardCreateFields(card);
       items.push({
         kind: 'set',
         ref,

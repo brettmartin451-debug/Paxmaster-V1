@@ -278,6 +278,29 @@ export function assignLiveBatchCardIds(
   return { cards: assignedCards, counters: nextCounters };
 }
 
+/**
+ * Applies the Report #11 / Report #15 role cost-basis policy on card creation:
+ * - Owner / Co-Owner: record untouched.
+ * - Assistant + Sell Trade-In (`computedTradeInBasis === true`): preserves the
+ *   system-computed payout as `cost_basis` and its trade-in `basis_note`.
+ * - Assistant on all other creation surfaces: forces `cost_basis: 0` and defaults
+ *   blank `basis_note` to `ASSUMED_ZERO_COST_BASIS_NOTE`.
+ */
+export function applyRoleCostBasisPolicy(
+  card: CardRecord,
+  role: 'owner' | 'co_owner' | 'assistant',
+  computedTradeInBasis = false
+): CardRecord {
+  if (role !== 'assistant' || computedTradeInBasis === true) {
+    return card;
+  }
+  return {
+    ...card,
+    cost_basis: 0,
+    basis_note: card.basis_note?.trim() || ASSUMED_ZERO_COST_BASIS_NOTE,
+  };
+}
+
 const COMPACT_DATE_RE = /^\d{8}$/;
 
 export function todayCompactDate(): string {
