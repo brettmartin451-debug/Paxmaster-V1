@@ -33,9 +33,15 @@ import { formatUserFriendlyError } from '../utils/userErrors';
 import CardVisionScanner, { type VisionIdentifiedCard } from './CardVisionScanner';
 import BulkIntakeWorkspace, { type BatchCardCreationItem } from './BulkIntakeWorkspace';
 
+import {
+  getActiveIntakeModeForWorkspace,
+  setActiveIntakeModeForWorkspace,
+} from '../utils/bulkMediaStaging';
+
 const BulkMediaImportView = lazy(() => import('./BulkMediaImportView'));
 
 interface IntakeViewProps {
+  workspaceKey: string;
   counters: CatalogCounters;
   setMappings: SetMappingMap;
   pricingRules: PricingRules;
@@ -50,6 +56,7 @@ interface IntakeViewProps {
 }
 
 export default function IntakeView({
+  workspaceKey,
   counters,
   setMappings,
   pricingRules,
@@ -59,7 +66,13 @@ export default function IntakeView({
   onSelectCard,
   onOpenLabels,
 }: IntakeViewProps) {
-  const [intakeMode, setIntakeMode] = useState<'single' | 'media' | 'bulk'>('single');
+  const [intakeMode, setIntakeModeState] = useState<'single' | 'media' | 'bulk'>(() =>
+    getActiveIntakeModeForWorkspace(workspaceKey)
+  );
+  const setIntakeMode = (nextMode: 'single' | 'media' | 'bulk') => {
+    setIntakeModeState(nextMode);
+    setActiveIntakeModeForWorkspace(workspaceKey, nextMode);
+  };
   const [isSlab, setIsSlab] = useState(false);
   const [name, setName] = useState('');
   const [nameJp, setNameJp] = useState('');
@@ -675,6 +688,7 @@ export default function IntakeView({
           }
         >
           <BulkMediaImportView
+            workspaceKey={workspaceKey}
             counters={counters}
             setMappings={setMappings}
             pricingRules={pricingRules}

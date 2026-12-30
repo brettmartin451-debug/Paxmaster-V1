@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   Camera,
   CheckCircle2,
   Copy,
@@ -9,6 +10,7 @@ import {
   Grid3X3,
   ImagePlus,
   Loader2,
+  Play,
   Plus,
   RefreshCw,
   SlidersHorizontal,
@@ -39,30 +41,38 @@ import {
 import { authedApiFetch } from '../utils/apiClient';
 import { formatUserFriendlyError } from '../utils/userErrors';
 import {
-  type ExtractedVideoFrame,
   type GridLayoutPreset,
-  type PreparedGridPage,
   extractVideoKeyframes,
   formatVideoTimestamp,
   getGridDimensions,
   prepareGridPageImage,
   resliceGridThumbnails,
 } from '../utils/bulkMediaProcessor';
+import {
+  type MediaSourceMode,
+  type PendingDuplicateResolution,
+  type QueuedGridPage,
+  type StagedImportCard,
+  OWNER_VIDEO_SCAN_WARNING,
+  dedupeIncomingScanCards,
+  formatFileSize,
+  formatGridProvenance,
+  formatMediaIntakeHistorySource,
+  formatVideoProvenance,
+  getMediaStagingSession,
+  partitionCrossScanDuplicates,
+  saveMediaStagingSession,
+} from '../utils/bulkMediaStaging';
 import type { BatchCardCreationItem } from './BulkIntakeWorkspace';
 
 interface BulkMediaImportViewProps {
+  workspaceKey: string;
   counters: CatalogCounters;
   setMappings: SetMappingMap;
   pricingRules: PricingRules;
   onCreateCardsBatch: (items: BatchCardCreationItem[]) => void;
   onSelectCard: (cardId: string) => void;
   onOpenLabels: () => void;
-}
-
-type MediaSourceMode = 'grid' | 'video';
-
-interface QueuedGridPage extends PreparedGridPage {
-  id: string;
 }
 
 interface BulkVisionCardRaw {
@@ -86,39 +96,14 @@ interface BulkVisionCardRaw {
   slot_label?: string;
 }
 
-interface StagedImportCard {
-  uid: string;
-  selected: boolean;
-  sourceKind: 'grid' | 'video' | 'manual';
-  sourceBadge: string;
-  thumbnailUrl: string;
-  fullPreviewUrl: string;
-  confidence: 'high' | 'medium' | 'low';
-  isSlab: boolean;
-  name: string;
-  nameJp: string;
-  language: string;
-  set: string;
-  setCode: string;
-  number: string;
-  variant: string;
-  condition: string;
-  conditionNote: string;
-  grader: string;
-  grade: string;
-  cert: string;
-  marketStr: string;
-  askingStr: string;
-  askingTouched: boolean;
-  costBasisStr: string;
-  placement: 'display_case' | 'binder' | 'bulk_bin';
-  basisNote: string;
-  marketSource: string;
-  marketSourceFromFetch?: boolean;
-  lastFetchedNmPrice?: number;
-  lastFetchedSourceHint?: string;
-  priceStatus: 'idle' | 'loading' | 'priced' | 'not_found';
-  priceHint?: string;
+interface VideoScanProgressState {
+  totalBatches: number;
+  completedBatches: number;
+  activeBatches: number;
+  totalFrames: number;
+  processedFrames: number;
+  startedAtMs: number;
+  elapsedSec: number;
 }
 
 const LAYOUT_OPTIONS: Array<{ value: GridLayoutPreset; label: string; sub: string }> = [
@@ -135,7 +120,8 @@ const VIDEO_INTERVAL_OPTIONS: Array<{ value: number; label: string; sub: string 
   { value: 4.0, label: 'Every 4s', sub: 'Long clips' },
 ];
 
-const VIDEO_BATCH_SIZE = 8;
+const VIDEO_BATCH_SIZE = 4;
+const VIDEO_SCAN_CONCURRENCY = 3;
 
 function normalizeConfidence(raw?: string): 'high' | 'medium' | 'low' {
   const s = (raw || '').toLowerCase();
@@ -159,16 +145,6 @@ function normalizeCondition(raw?: string, isSlab?: boolean): string {
   return 'NM';
 }
 
-function normalizeDedupKey(c: {
-  name?: string;
-  set?: string;
-  number?: string;
-  variant?: string;
-}): string {
-  const norm = (v?: string) => (v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-  return `${norm(c.name)}|${norm(c.set)}|${norm(c.number)}|${norm(c.variant)}`;
-}
-
 function parseNonNegNumber(val: string): number | null {
   if (!val.trim()) return null;
   const n = parseFloat(val);
@@ -179,7 +155,33 @@ function makeUid(): string {
   return `bm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function formatElapsedClock(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export default function BulkMediaImportView({
+  workspaceKey,
   counters,
   setMappings,
   pricingRules,
@@ -187,18 +189,24 @@ export default function BulkMediaImportView({
   onSelectCard,
   onOpenLabels,
 }: BulkMediaImportViewProps) {
-  const [sourceMode, setSourceMode] = useState<MediaSourceMode>('grid');
+  const initialSession = useMemo(() => getMediaStagingSession(workspaceKey), [workspaceKey]);
+
+  const [sourceMode, setSourceMode] = useState<MediaSourceMode>(initialSession.sourceMode);
 
   // Grid mode state
-  const [gridLayout, setGridLayout] = useState<GridLayoutPreset>('3x3');
-  const [gridPages, setGridPages] = useState<QueuedGridPage[]>([]);
+  const [gridLayout, setGridLayout] = useState<GridLayoutPreset>(initialSession.gridLayout);
+  const [gridPages, setGridPages] = useState<QueuedGridPage[]>(initialSession.gridPages);
   const [preparingGrid, setPreparingGrid] = useState(false);
 
   // Video mode state
-  const [videoIntervalSec, setVideoIntervalSec] = useState<number>(0);
-  const [videoFile, setVideoFile] = useState<File | null>(null);
-  const [videoDurationSec, setVideoDurationSec] = useState<number>(0);
-  const [videoFrames, setVideoFrames] = useState<ExtractedVideoFrame[]>([]);
+  const [videoIntervalSec, setVideoIntervalSec] = useState<number>(initialSession.videoIntervalSec);
+  const [videoFile, setVideoFile] = useState<File | null>(initialSession.videoFile);
+  const [videoFileName, setVideoFileName] = useState<string>(initialSession.videoFileName);
+  const [videoFileSizeBytes, setVideoFileSizeBytes] = useState<number>(
+    initialSession.videoFileSizeBytes
+  );
+  const [videoDurationSec, setVideoDurationSec] = useState<number>(initialSession.videoDurationSec);
+  const [videoFrames, setVideoFrames] = useState(initialSession.videoFrames);
   const [extractingVideo, setExtractingVideo] = useState(false);
   const [extractProgress, setExtractProgress] = useState<{ pct: number; status: string }>({
     pct: 0,
@@ -209,14 +217,20 @@ export default function BulkMediaImportView({
   const [scanning, setScanning] = useState(false);
   const [scanStatus, setScanStatus] = useState('');
   const [scanError, setScanError] = useState<string | null>(null);
+  const [scanNotice, setScanNotice] = useState<string | null>(null);
+  const [videoScanProgress, setVideoScanProgress] = useState<VideoScanProgressState | null>(null);
 
-  // Staging queue state
-  const [stagedCards, setStagedCards] = useState<StagedImportCard[]>([]);
-  const [showLotDefaults, setShowLotDefaults] = useState(false);
-  const [lotCondition, setLotCondition] = useState('');
-  const [lotPlacement, setLotPlacement] = useState<'' | 'display_case' | 'binder' | 'bulk_bin'>('');
-  const [lotCostBasis, setLotCostBasis] = useState('');
-  const [lotBasisNote, setLotBasisNote] = useState('');
+  // Staging queue state (persisted across in-app navigation via session store)
+  const [stagedCards, setStagedCards] = useState<StagedImportCard[]>(initialSession.stagedCards);
+  const [pendingDuplicateResolution, setPendingDuplicateResolution] =
+    useState<PendingDuplicateResolution | null>(null);
+  const [showLotDefaults, setShowLotDefaults] = useState(initialSession.showLotDefaults);
+  const [lotCondition, setLotCondition] = useState(initialSession.lotCondition);
+  const [lotPlacement, setLotPlacement] = useState<'' | 'display_case' | 'binder' | 'bulk_bin'>(
+    initialSession.lotPlacement
+  );
+  const [lotCostBasis, setLotCostBasis] = useState(initialSession.lotCostBasis);
+  const [lotBasisNote, setLotBasisNote] = useState(initialSession.lotBasisNote);
 
   // Auto-pricing state
   const [autoPricing, setAutoPricing] = useState(false);
@@ -244,6 +258,86 @@ export default function BulkMediaImportView({
   const abortScanRef = useRef<AbortController | null>(null);
   const cancelPricingRef = useRef(false);
   const mountedRef = useRef(true);
+  const prevWorkspaceRef = useRef<string>(workspaceKey);
+
+  // Re-hydrate cleanly when active workspace switches (prevents leaking staged work across workspaces)
+  useEffect(() => {
+    if (prevWorkspaceRef.current === workspaceKey) return;
+    prevWorkspaceRef.current = workspaceKey;
+    const next = getMediaStagingSession(workspaceKey);
+    setSourceMode(next.sourceMode);
+    setGridLayout(next.gridLayout);
+    setGridPages(next.gridPages);
+    setVideoIntervalSec(next.videoIntervalSec);
+    setVideoFile(next.videoFile);
+    setVideoFileName(next.videoFileName);
+    setVideoFileSizeBytes(next.videoFileSizeBytes);
+    setVideoDurationSec(next.videoDurationSec);
+    setVideoFrames(next.videoFrames);
+    setStagedCards(next.stagedCards);
+    setShowLotDefaults(next.showLotDefaults);
+    setLotCondition(next.lotCondition);
+    setLotPlacement(next.lotPlacement);
+    setLotCostBasis(next.lotCostBasis);
+    setLotBasisNote(next.lotBasisNote);
+    setPendingDuplicateResolution(null);
+    setScanError(null);
+    setScanNotice(null);
+  }, [workspaceKey]);
+
+  // Persist active Media Import session across in-app navigation (Task 3)
+  useEffect(() => {
+    saveMediaStagingSession(workspaceKey, {
+      sourceMode,
+      gridLayout,
+      gridPages,
+      videoIntervalSec,
+      videoFile,
+      videoFileName,
+      videoFileSizeBytes,
+      videoDurationSec,
+      videoFrames,
+      stagedCards,
+      showLotDefaults,
+      lotCondition,
+      lotPlacement,
+      lotCostBasis,
+      lotBasisNote,
+    });
+  }, [
+    workspaceKey,
+    sourceMode,
+    gridLayout,
+    gridPages,
+    videoIntervalSec,
+    videoFile,
+    videoFileName,
+    videoFileSizeBytes,
+    videoDurationSec,
+    videoFrames,
+    stagedCards,
+    showLotDefaults,
+    lotCondition,
+    lotPlacement,
+    lotCostBasis,
+    lotBasisNote,
+  ]);
+
+  // Update live elapsed clock during video scanning (Task 5)
+  useEffect(() => {
+    if (!scanning || !videoScanProgress) return;
+    const timer = setInterval(() => {
+      setVideoScanProgress((prev) =>
+        prev
+          ? {
+              ...prev,
+              elapsedSec: Math.max(0, Math.floor((Date.now() - prev.startedAtMs) / 1000)),
+            }
+          : null
+      );
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [scanning, videoScanProgress !== null]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -352,21 +446,24 @@ export default function BulkMediaImportView({
     []
   );
 
-  const handleSelectVideoFile = useCallback(
-    async (fileList: FileList | null) => {
-      if (!fileList || fileList.length === 0) return;
-      const file = fileList[0];
-      if (!file.type.startsWith('video/') && !/\.(mp4|mov|webm|m4v)$/i.test(file.name)) {
-        setScanError('Please select a video file (MP4, MOV, or WebM).');
-        return;
-      }
-      setVideoFile(file);
-      await runVideoExtraction(file, videoIntervalSec);
-      if (videoInputRef.current) videoInputRef.current.value = '';
-      if (videoCameraRef.current) videoCameraRef.current.value = '';
-    },
-    [runVideoExtraction, videoIntervalSec]
-  );
+  const handleSelectVideoFile = useCallback((fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const file = fileList[0];
+    if (!file.type.startsWith('video/') && !/\.(mp4|mov|webm|m4v)$/i.test(file.name)) {
+      setScanError('Please select a video file (MP4, MOV, or WebM).');
+      return;
+    }
+    // Hold selected video before extraction so the owner-directed warning is always visible first (Task 6)
+    setScanError(null);
+    setScanNotice(null);
+    setVideoFile(file);
+    setVideoFileName(file.name);
+    setVideoFileSizeBytes(file.size);
+    setVideoFrames([]);
+    setVideoDurationSec(0);
+    if (videoInputRef.current) videoInputRef.current.value = '';
+    if (videoCameraRef.current) videoCameraRef.current.value = '';
+  }, []);
 
   const mapRawToStaged = useCallback(
     (
@@ -374,6 +471,7 @@ export default function BulkMediaImportView({
       opts: {
         sourceKind: 'grid' | 'video';
         sourceBadge: string;
+        mediaProvenance: string;
         thumbnailUrl: string;
         fullPreviewUrl: string;
       }
@@ -384,6 +482,7 @@ export default function BulkMediaImportView({
         selected: true,
         sourceKind: opts.sourceKind,
         sourceBadge: opts.sourceBadge,
+        mediaProvenance: opts.mediaProvenance,
         thumbnailUrl: opts.thumbnailUrl,
         fullPreviewUrl: opts.fullPreviewUrl,
         confidence: normalizeConfidence(raw.confidence),
@@ -413,10 +512,46 @@ export default function BulkMediaImportView({
     [lotBasisNote, lotCostBasis, lotPlacement]
   );
 
+  const stageScanResultsWithDedup = useCallback(
+    (detected: StagedImportCard[], mode: MediaSourceMode) => {
+      const { cards: dedupedIncoming, collapsedCount } = dedupeIncomingScanCards(detected, mode);
+      const { uniqueRows, duplicateRows } = partitionCrossScanDuplicates(
+        stagedCards,
+        dedupedIncoming,
+        mode
+      );
+
+      if (duplicateRows.length > 0) {
+        setPendingDuplicateResolution({
+          sourceMode: mode,
+          incomingAll: dedupedIncoming,
+          uniqueRows,
+          duplicateRows,
+          intraCollapsedCount: collapsedCount,
+        });
+        setScanNotice(null);
+        return;
+      }
+
+      setPendingDuplicateResolution(null);
+      setStagedCards((prev) => [...prev, ...dedupedIncoming]);
+      if (collapsedCount > 0) {
+        setScanNotice(
+          `Collapsed ${collapsedCount} duplicate ${
+            mode === 'video' ? 'video frame read' : 'slot read'
+          }${collapsedCount === 1 ? '' : 's'}, keeping the strongest match for each card.`
+        );
+      }
+    },
+    [stagedCards]
+  );
+
   const handleScanGridPages = useCallback(async () => {
     if (gridPages.length === 0 || scanning) return;
     setScanError(null);
+    setScanNotice(null);
     setImportBanner(null);
+    setPendingDuplicateResolution(null);
     setScanning(true);
     const controller = new AbortController();
     abortScanRef.current = controller;
@@ -438,6 +573,7 @@ export default function BulkMediaImportView({
           body: JSON.stringify({
             mode: 'grid',
             layout: gridLayout,
+            batchLabel: `grid-page-${p + 1}-of-${gridPages.length}`,
             frames: [{ dataUrl: page.dataUrl, label: `Page ${p + 1}: ${page.fileName}` }],
           }),
         });
@@ -453,11 +589,13 @@ export default function BulkMediaImportView({
           const slotLabel =
             raw.slot_label?.trim() || (r > 0 && c > 0 ? `R${r}·C${c}` : `Page ${p + 1}`);
           const sourceBadge = gridPages.length > 1 ? `P${p + 1} · ${slotLabel}` : slotLabel;
+          const mediaProvenance = formatGridProvenance(gridLayout, slotLabel, p, gridPages.length);
 
           detected.push(
             mapRawToStaged(raw, {
               sourceKind: 'grid',
               sourceBadge,
+              mediaProvenance,
               thumbnailUrl: cellThumb,
               fullPreviewUrl: page.dataUrl,
             })
@@ -465,13 +603,13 @@ export default function BulkMediaImportView({
         }
       }
 
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || controller.signal.aborted) return;
       if (detected.length === 0) {
         setScanError(
           'No cards could be clearly identified in the uploaded photo(s). Try brighter lighting or a closer shot showing card titles and collector numbers.'
         );
       } else {
-        setStagedCards((prev) => [...prev, ...detected]);
+        stageScanResultsWithDedup(detected, 'grid');
       }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
@@ -485,83 +623,162 @@ export default function BulkMediaImportView({
       }
       abortScanRef.current = null;
     }
-  }, [gridLayout, gridPages, mapRawToStaged, scanning]);
+  }, [gridLayout, gridPages, mapRawToStaged, scanning, stageScanResultsWithDedup]);
 
   const handleScanVideoFrames = useCallback(async () => {
     if (videoFrames.length === 0 || scanning) return;
     setScanError(null);
+    setScanNotice(null);
     setImportBanner(null);
+    setPendingDuplicateResolution(null);
     setScanning(true);
     const controller = new AbortController();
     abortScanRef.current = controller;
 
-    const totalChunks = Math.ceil(videoFrames.length / VIDEO_BATCH_SIZE);
-    const seenAcrossChunks = new Set<string>();
-    const detected: StagedImportCard[] = [];
-
-    try {
-      for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx += 1) {
-        if (controller.signal.aborted) break;
+    const chunks = Array.from(
+      { length: Math.ceil(videoFrames.length / VIDEO_BATCH_SIZE) },
+      (_, chunkIdx) => {
         const start = chunkIdx * VIDEO_BATCH_SIZE;
-        const chunkFrames = videoFrames.slice(start, start + VIDEO_BATCH_SIZE);
-        setScanStatus(
-          `Scanning video batch ${chunkIdx + 1} of ${totalChunks} (frames ${start + 1}–${
-            start + chunkFrames.length
-          })...`
-        );
+        return {
+          chunkIdx,
+          start,
+          frames: videoFrames.slice(start, start + VIDEO_BATCH_SIZE),
+        };
+      }
+    );
 
-        const res = await authedApiFetch('/api/intake/bulk-scan', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          actionLabel: `Video scan (batch ${chunkIdx + 1})`,
-          signal: controller.signal,
-          body: JSON.stringify({
-            mode: 'video_frames',
-            layout: 'auto',
-            frames: chunkFrames.map((f) => ({ dataUrl: f.dataUrl, label: f.label })),
-          }),
-        });
+    const totalBatches = chunks.length;
+    const totalFrames = videoFrames.length;
+    const startedAtMs = Date.now();
+    const concurrency = Math.min(VIDEO_SCAN_CONCURRENCY, totalBatches);
 
-        const payload = await res.json().catch(() => ({}));
+    setVideoScanProgress({
+      totalBatches,
+      completedBatches: 0,
+      activeBatches: concurrency,
+      totalFrames,
+      processedFrames: 0,
+      startedAtMs,
+      elapsedSec: 0,
+    });
+    setScanStatus(
+      `Scanning ${totalFrames} frames across ${totalBatches} concurrent ${
+        totalBatches === 1 ? 'batch' : 'batches'
+      }...`
+    );
 
-        const rawCards = Array.isArray(payload?.cards) ? (payload.cards as BulkVisionCardRaw[]) : [];
-        const chunkKeys = new Set<string>();
-        for (const raw of rawCards) {
-          const key = normalizeDedupKey(raw);
-          // Deduplicate cards that reappear across consecutive chunk boundaries
-          if (chunkIdx > 0 && key !== '|||' && seenAcrossChunks.has(key)) {
+    const batchResults: StagedImportCard[][] = Array.from({ length: totalBatches }, () => []);
+    let cursor = 0;
+    let completedBatches = 0;
+    let processedFrames = 0;
+    let activeBatches = 0;
+
+    const scanSingleBatch = async (chunk: (typeof chunks)[number]) => {
+      const requestBody = JSON.stringify({
+        mode: 'video_frames',
+        layout: 'auto',
+        batchLabel: `video-batch-${chunk.chunkIdx + 1}-of-${totalBatches}`,
+        frames: chunk.frames.map((f) => ({ dataUrl: f.dataUrl, label: f.label })),
+      });
+
+      let attempt = 0;
+      while (true) {
+        try {
+          const res = await authedApiFetch('/api/intake/bulk-scan', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            actionLabel: `Video scan (batch ${chunk.chunkIdx + 1}/${totalBatches})`,
+            signal: controller.signal,
+            body: requestBody,
+          });
+          const payload = await res.json().catch(() => ({}));
+          return Array.isArray(payload?.cards) ? (payload.cards as BulkVisionCardRaw[]) : [];
+        } catch (err) {
+          if ((err as Error)?.name === 'AbortError') throw err;
+          const httpStatus = (err as { httpStatus?: number })?.httpStatus;
+          if (httpStatus === 429 && attempt < 1) {
+            attempt += 1;
+            await sleepAbortable(1800, controller.signal);
             continue;
           }
-          if (key !== '|||') chunkKeys.add(key);
+          throw err;
+        }
+      }
+    };
 
-          const fi =
-            typeof raw.frame_index === 'number' &&
-            raw.frame_index >= 0 &&
-            raw.frame_index < chunkFrames.length
-              ? raw.frame_index
-              : 0;
-          const matchedFrame = chunkFrames[fi];
-          const sourceBadge = raw.slot_label?.trim() || matchedFrame.label;
-
-          detected.push(
-            mapRawToStaged(raw, {
-              sourceKind: 'video',
-              sourceBadge,
-              thumbnailUrl: matchedFrame.thumbnailUrl,
-              fullPreviewUrl: matchedFrame.dataUrl,
-            })
+    const worker = async () => {
+      while (cursor < totalBatches && !controller.signal.aborted && mountedRef.current) {
+        const currentChunk = chunks[cursor];
+        cursor += 1;
+        activeBatches += 1;
+        if (mountedRef.current) {
+          setVideoScanProgress((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  activeBatches,
+                  elapsedSec: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
+                }
+              : null
           );
         }
-        chunkKeys.forEach((k) => seenAcrossChunks.add(k));
-      }
 
-      if (!mountedRef.current) return;
-      if (detected.length === 0) {
+        try {
+          const rawCards = await scanSingleBatch(currentChunk);
+          const stagedForBatch: StagedImportCard[] = rawCards.map((raw) => {
+            const fi =
+              typeof raw.frame_index === 'number' &&
+              raw.frame_index >= 0 &&
+              raw.frame_index < currentChunk.frames.length
+                ? raw.frame_index
+                : 0;
+            const matchedFrame = currentChunk.frames[fi];
+            const sourceBadge = raw.slot_label?.trim() || matchedFrame.label;
+            const mediaProvenance = formatVideoProvenance(matchedFrame.label, raw.slot_label);
+            return mapRawToStaged(raw, {
+              sourceKind: 'video',
+              sourceBadge,
+              mediaProvenance,
+              thumbnailUrl: matchedFrame.thumbnailUrl,
+              fullPreviewUrl: matchedFrame.dataUrl,
+            });
+          });
+          batchResults[currentChunk.chunkIdx] = stagedForBatch;
+        } finally {
+          activeBatches = Math.max(0, activeBatches - 1);
+          completedBatches += 1;
+          processedFrames += currentChunk.frames.length;
+          if (mountedRef.current && !controller.signal.aborted) {
+            setVideoScanProgress({
+              totalBatches,
+              completedBatches,
+              activeBatches,
+              totalFrames,
+              processedFrames,
+              startedAtMs,
+              elapsedSec: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
+            });
+            setScanStatus(
+              `Completed ${completedBatches}/${totalBatches} batches (${processedFrames}/${totalFrames} frames)...`
+            );
+          }
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+      if (!mountedRef.current || controller.signal.aborted) return;
+
+      // Flatten strictly in chronological chunk order so dedupe & display order are deterministic
+      const orderedDetected = batchResults.flat();
+      if (orderedDetected.length === 0) {
         setScanError(
           'No cards were clearly legible in the extracted video frames. Try filming slightly slower or pausing 1 second per page/card.'
         );
       } else {
-        setStagedCards((prev) => [...prev, ...detected]);
+        stageScanResultsWithDedup(orderedDetected, 'video');
       }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
@@ -576,10 +793,11 @@ export default function BulkMediaImportView({
       if (mountedRef.current) {
         setScanning(false);
         setScanStatus('');
+        setVideoScanProgress(null);
       }
       abortScanRef.current = null;
     }
-  }, [mapRawToStaged, scanning, videoFrames]);
+  }, [mapRawToStaged, scanning, stageScanResultsWithDedup, videoFrames]);
 
   const updateStagedCard = useCallback(
     (uid: string, patch: Partial<StagedImportCard>) => {
@@ -791,6 +1009,7 @@ export default function BulkMediaImportView({
         selected: true,
         sourceKind: 'manual',
         sourceBadge: 'Manual',
+        mediaProvenance: '',
         thumbnailUrl: '',
         fullPreviewUrl: '',
         confidence: 'high',
@@ -926,7 +1145,14 @@ export default function BulkMediaImportView({
         parseNonNegNumber(row.askingStr) ??
         computeRuleAskingPrice(marketNum, isBin, costForPricing, pricingRules);
 
-      const srcLabel = row.marketSource || (marketNum > 0 ? 'bulk_import' : '');
+      const mediaProvenance = row.mediaProvenance.trim() || null;
+      const cleanMarketSource =
+        row.marketSource.trim() || (marketNum > 0 ? 'Media intake entry' : null);
+      const historySource = formatMediaIntakeHistorySource(
+        row.marketSource.trim() || null,
+        mediaProvenance
+      );
+
       const card: CardRecord = {
         id,
         name: row.name.trim(),
@@ -944,15 +1170,16 @@ export default function BulkMediaImportView({
         market: Number(marketNum.toFixed(2)),
         asking_price: Number(askingVal.toFixed(2)),
         cost_basis: finalCost,
-        market_source: srcLabel || null,
+        market_source: cleanMarketSource,
         price_history:
           marketNum > 0
-            ? [{ date: today, market: Number(marketNum.toFixed(2)), src: srcLabel || 'bulk_import' }]
+            ? [{ date: today, market: Number(marketNum.toFixed(2)), src: historySource }]
             : [],
         date_added: today,
         label_status: 'pending',
         basis_note: finalBasisNote,
         notes: row.conditionNote.trim() || null,
+        ...(mediaProvenance ? { media_provenance: mediaProvenance } : {}),
       };
 
       if (row.isSlab) {
@@ -1076,6 +1303,104 @@ export default function BulkMediaImportView({
             >
               <X className="w-4 h-4" />
             </button>
+          </div>
+        )}
+
+        {/* Informational notice banner (e.g., collapsed video frame duplicates / skipped duplicates) */}
+        {scanNotice && (
+          <div className="rounded-xl border border-sky-200 bg-sky-50 dark:bg-sky-950/30 dark:border-sky-900/50 p-3.5 flex items-start gap-2.5 text-xs text-sky-900 dark:text-sky-200">
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-sky-600 dark:text-sky-400" />
+            <div className="flex-1">{scanNotice}</div>
+            <button
+              type="button"
+              onClick={() => setScanNotice(null)}
+              className="p-1 rounded-lg hover:bg-sky-100 dark:hover:bg-sky-900/40"
+              aria-label="Dismiss notice"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Cross-scan duplicate resolution prompt (Task 1) */}
+        {pendingDuplicateResolution && (
+          <div
+            role="alert"
+            className="rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-4 space-y-3"
+          >
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1 text-sm">
+                <p className="font-bold text-amber-950 dark:text-amber-100">
+                  {pendingDuplicateResolution.duplicateRows.length} of these{' '}
+                  {pendingDuplicateResolution.duplicateRows.length === 1 ? 'card is' : 'cards are'}{' '}
+                  already staged
+                </p>
+                <p className="text-xs text-amber-900/90 dark:text-amber-200/90 mt-1">
+                  {pendingDuplicateResolution.uniqueRows.length > 0
+                    ? `${pendingDuplicateResolution.uniqueRows.length} new ${
+                        pendingDuplicateResolution.uniqueRows.length === 1 ? 'card was' : 'cards were'
+                      } also detected. Choose whether to skip the duplicates or add all ${
+                        pendingDuplicateResolution.incomingAll.length
+                      } scanned cards.`
+                    : `All ${pendingDuplicateResolution.duplicateRows.length} scanned cards match rows already in your staging queue.`}
+                  {pendingDuplicateResolution.intraCollapsedCount > 0 &&
+                    ` (${pendingDuplicateResolution.intraCollapsedCount} repeated frame read${
+                      pendingDuplicateResolution.intraCollapsedCount === 1 ? '' : 's'
+                    } within this scan were already collapsed.)`}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDuplicateResolution(null)}
+                className="min-h-[38px] px-3.5 rounded-xl border border-amber-300 dark:border-amber-700 text-xs font-semibold text-amber-950 dark:text-amber-100 hover:bg-amber-100/70 dark:hover:bg-amber-900/40"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const all = pendingDuplicateResolution.incomingAll;
+                  setStagedCards((prev) => [...prev, ...all]);
+                  setPendingDuplicateResolution(null);
+                  setScanNotice(
+                    `Added all ${all.length} scanned ${all.length === 1 ? 'card' : 'cards'} to the staging queue.`
+                  );
+                }}
+                className="min-h-[38px] px-3.5 rounded-xl border border-amber-400 dark:border-amber-700 bg-white dark:bg-amber-950/60 text-xs font-semibold text-amber-950 dark:text-amber-100 hover:bg-amber-100/70"
+              >
+                Add anyway ({pendingDuplicateResolution.incomingAll.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const { uniqueRows, duplicateRows } = pendingDuplicateResolution;
+                  if (uniqueRows.length > 0) {
+                    setStagedCards((prev) => [...prev, ...uniqueRows]);
+                  }
+                  setPendingDuplicateResolution(null);
+                  setScanNotice(
+                    uniqueRows.length > 0
+                      ? `Added ${uniqueRows.length} new ${
+                          uniqueRows.length === 1 ? 'card' : 'cards'
+                        } and skipped ${duplicateRows.length} already-staged ${
+                          duplicateRows.length === 1 ? 'duplicate' : 'duplicates'
+                        }.`
+                      : `Skipped ${duplicateRows.length} already-staged ${
+                          duplicateRows.length === 1 ? 'duplicate' : 'duplicates'
+                        } — staging queue unchanged.`
+                  );
+                }}
+                className="min-h-[38px] px-4 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold"
+              >
+                Skip duplicates
+                {pendingDuplicateResolution.uniqueRows.length > 0
+                  ? ` (Add ${pendingDuplicateResolution.uniqueRows.length} New)`
+                  : ''}
+              </button>
+            </div>
           </div>
         )}
 
@@ -1339,6 +1664,17 @@ export default function BulkMediaImportView({
         {/* VIDEO MODE */}
         {sourceMode === 'video' && (
           <div className="space-y-4">
+            {/* Persistent owner-directed time-and-size warning (Task 6) */}
+            <div
+              role="note"
+              className="rounded-2xl border border-amber-300 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/35 p-3.5 flex items-start gap-3"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+              <p className="text-xs leading-relaxed text-amber-950 dark:text-amber-100 font-medium">
+                {OWNER_VIDEO_SCAN_WARNING}
+              </p>
+            </div>
+
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <p className="text-xs font-semibold uppercase tracking-wider text-[var(--pm-ink-muted)]">
@@ -1354,7 +1690,7 @@ export default function BulkMediaImportView({
                         disabled={extractingVideo || scanning}
                         onClick={() => {
                           setVideoIntervalSec(opt.value);
-                          if (videoFile) {
+                          if (videoFile && videoFrames.length > 0) {
                             void runVideoExtraction(videoFile, opt.value);
                           }
                         }}
@@ -1384,7 +1720,7 @@ export default function BulkMediaImportView({
                   type="file"
                   accept="video/*"
                   className="hidden"
-                  onChange={(e) => void handleSelectVideoFile(e.target.files)}
+                  onChange={(e) => handleSelectVideoFile(e.target.files)}
                 />
                 <input
                   ref={videoCameraRef}
@@ -1392,7 +1728,7 @@ export default function BulkMediaImportView({
                   accept="video/*"
                   capture="environment"
                   className="hidden"
-                  onChange={(e) => void handleSelectVideoFile(e.target.files)}
+                  onChange={(e) => handleSelectVideoFile(e.target.files)}
                 />
                 <button
                   type="button"
@@ -1433,12 +1769,56 @@ export default function BulkMediaImportView({
               </div>
             )}
 
-            {!extractingVideo && videoFrames.length === 0 && (
+            {/* Pre-extraction review panel when video is selected (warning shown before extraction starts) */}
+            {!extractingVideo && videoFrames.length === 0 && videoFile && (
+              <div className="rounded-2xl border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-[var(--pm-accent-soft)] text-[var(--pm-accent)] flex items-center justify-center shrink-0">
+                      <Video className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-[var(--pm-ink)] truncate">
+                        {videoFileName || videoFile.name}
+                      </p>
+                      <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5 tabular-nums">
+                        {formatFileSize(videoFileSizeBytes || videoFile.size)} · Ready to extract sharp keyframes
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVideoFile(null);
+                        setVideoFileName('');
+                        setVideoFileSizeBytes(0);
+                        setVideoFrames([]);
+                        setVideoDurationSec(0);
+                      }}
+                      className="min-h-[40px] px-3.5 rounded-xl border border-[var(--pm-border)] text-xs font-semibold text-[var(--pm-ink-secondary)] hover:text-[var(--pm-ink)]"
+                    >
+                      Clear
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void runVideoExtraction(videoFile, videoIntervalSec)}
+                      className="min-h-[42px] px-4 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      Extract Keyframes
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {!extractingVideo && videoFrames.length === 0 && !videoFile && (
               <div
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
-                  void handleSelectVideoFile(e.dataTransfer.files);
+                  handleSelectVideoFile(e.dataTransfer.files);
                 }}
                 onClick={() => videoInputRef.current?.click()}
                 role="button"
@@ -1458,7 +1838,7 @@ export default function BulkMediaImportView({
                   Drop a binder flip-through or tabletop pan video (MP4, MOV, WebM)
                 </p>
                 <p className="text-xs text-[var(--pm-ink-muted)] mt-1 max-w-md mx-auto">
-                  Sharp keyframes are extracted right in your browser (even from 4K phone videos), skipping static repeats and blurry transitions before scanning.
+                  Sharp keyframes are extracted right in your browser, skipping static repeats and blurry transitions before scanning.
                 </p>
               </div>
             )}
@@ -1467,8 +1847,10 @@ export default function BulkMediaImportView({
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--pm-ink-muted)]">
                   <span>
-                    <strong className="text-[var(--pm-ink)]">{videoFile?.name}</strong> ·{' '}
-                    {formatVideoTimestamp(videoDurationSec)} ·{' '}
+                    <strong className="text-[var(--pm-ink)]">
+                      {videoFileName || videoFile?.name || 'Selected video'}
+                    </strong>{' '}
+                    · {formatVideoTimestamp(videoDurationSec)} ·{' '}
                     <strong className="text-[var(--pm-ink)]">{videoFrames.length}</strong> sharp
                     keyframes ready (remove any blurry frames before scanning)
                   </span>
@@ -1477,6 +1859,8 @@ export default function BulkMediaImportView({
                     disabled={scanning}
                     onClick={() => {
                       setVideoFile(null);
+                      setVideoFileName('');
+                      setVideoFileSizeBytes(0);
                       setVideoFrames([]);
                       setVideoDurationSec(0);
                     }}
@@ -1500,7 +1884,7 @@ export default function BulkMediaImportView({
                         onClick={() =>
                           setZoomCard({
                             title: `Video Frame · ${frame.label}`,
-                            subtitle: videoFile?.name || 'Extracted keyframe',
+                            subtitle: videoFileName || videoFile?.name || 'Extracted keyframe',
                             url: frame.dataUrl,
                           })
                         }
@@ -1524,6 +1908,41 @@ export default function BulkMediaImportView({
                     </div>
                   ))}
                 </div>
+
+                {/* Live concurrent video scan progress panel (Task 5) */}
+                {scanning && videoScanProgress && (
+                  <div className="rounded-2xl border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] p-4 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="inline-flex items-center gap-2 font-semibold text-[var(--pm-ink)]">
+                        <Loader2 className="w-4 h-4 animate-spin text-[var(--pm-accent)]" />
+                        Batches completed: {videoScanProgress.completedBatches} /{' '}
+                        {videoScanProgress.totalBatches} · Frames processed:{' '}
+                        {videoScanProgress.processedFrames} / {videoScanProgress.totalFrames}
+                      </span>
+                      <span className="font-mono tabular-nums text-[var(--pm-ink-muted)]">
+                        {videoScanProgress.activeBatches > 0
+                          ? `${videoScanProgress.activeBatches} active · `
+                          : ''}
+                        Elapsed {formatElapsedClock(videoScanProgress.elapsedSec)}
+                      </span>
+                    </div>
+                    <div className="h-2.5 rounded-full bg-[var(--pm-surface-muted)] overflow-hidden">
+                      <div
+                        className="h-full bg-[var(--pm-accent)] transition-all duration-300"
+                        style={{
+                          width: `${Math.max(
+                            8,
+                            Math.round(
+                              (videoScanProgress.processedFrames /
+                                Math.max(1, videoScanProgress.totalFrames)) *
+                                100
+                            )
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                   {scanning && (
@@ -1794,7 +2213,7 @@ export default function BulkMediaImportView({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="px-2 py-0.5 rounded-md bg-[var(--pm-surface-muted)] text-[11px] font-mono font-semibold text-[var(--pm-ink)]">
-                          {row.sourceBadge}
+                          {row.mediaProvenance || row.sourceBadge}
                         </span>
                         <span
                           className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${

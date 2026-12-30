@@ -131,6 +131,10 @@ import {
   loadPricingRules,
   savePricingRules,
 } from './utils/pricingRules';
+import {
+  getUncommittedMediaStagingCount,
+  subscribeMediaStagingChanges,
+} from './utils/bulkMediaStaging';
 import CatalogView from './components/CatalogView';
 import NotificationsMenu from './components/NotificationsMenu';
 import type { BatchCardCreationItem } from './components/BulkIntakeWorkspace';
@@ -423,6 +427,26 @@ export default function App() {
     return subscribeToUsageSummary((summary) => {
       setUsageSummary(summary);
     });
+  }, [activeWorkspaceOwnerId]);
+
+  // Warn before browser refresh/tab close whenever uncommitted Media Import staged rows exist (Report #12 Task 3)
+  useEffect(() => {
+    const workspaceKey = activeWorkspaceOwnerId || 'offline_user';
+    let uncommittedCount = getUncommittedMediaStagingCount(workspaceKey);
+    const unsub = subscribeMediaStagingChanges(() => {
+      uncommittedCount = getUncommittedMediaStagingCount(workspaceKey);
+    });
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (uncommittedCount > 0) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      unsub();
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
   }, [activeWorkspaceOwnerId]);
 
   useEffect(() => {
@@ -4430,6 +4454,7 @@ export default function App() {
 
             {activeView === 'intake' && (
               <IntakeView
+                workspaceKey={activeWorkspaceOwnerId || 'offline_user'}
                 counters={catalog.counters}
                 setMappings={setMappings}
                 pricingRules={pricingRules}

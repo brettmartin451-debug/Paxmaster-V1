@@ -138,6 +138,7 @@ export const CORE_CARD_KEYS = new Set<string>([
   'source_offer',
   'source_quote',
   'notes',
+  'media_provenance',
 ]);
 
 /**

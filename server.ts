@@ -10,6 +10,7 @@ import {
   verifyCardsBatchWaterfall,
   type BatchVerifyRequestItem,
 } from './server/cardVerifier.ts';
+import { normalizeBulkScanCards } from './server/bulkScanNormalizer.ts';
 import {
   checkAdminBulkDeleteReadiness,
   createRateLimitMiddleware,
@@ -469,6 +470,13 @@ Inspect the provided card photo${backImage ? 's (front and back)' : ' (front)'} 
           ? 'a 3x4 grid (3 rows, 4 columns — up to 12 cards)'
           : 'a multi-card layout (binder page, tabletop spread, or stack)';
 
+      const batchLabel =
+        typeof req.body?.batchLabel === 'string' && req.body.batchLabel.trim()
+          ? req.body.batchLabel.trim().slice(0, 60)
+          : mode === 'grid'
+          ? 'grid-page'
+          : 'video-batch';
+
       const bulkPrompt =
         mode === 'grid'
           ? `You are an expert trading card cataloger for PaxMaster (by CardPax LLC).
@@ -477,14 +485,15 @@ Inspect this photo of ${layoutDesc} and identify EVERY visible trading card, rea
 - If a slot contains a card whose details are partially obscured or glossy, still include it with your best identification and set "confidence": "low" or "medium".
 - Set "slot_row" (1-based row number from top) and "slot_col" (1-based column number from left) accurately for every card, and set "slot_label" like "R1·C1" through "R3·C3". Set "frame_index": 0.
 - Provide the English card name in "name", and native printed name in "name_jp" if Japanese/Chinese/Korean (else "").
-- Provide exact "set" name, official "set_code" (e.g. "SSP", "PRE", "CRZ"), bottom-corner collector "number" (e.g. "161/131"), and "variant" finish (e.g. "Special Illustration Rare", "Illustration Rare", "Reverse Holofoil", "Holofoil", "Full Art", "Common").
-- For raw cards, set "is_slab": false and estimate "condition" conservatively ("NM", "LP", "MP", "HP", "DMG"). For graded slabs (PSA, CGC, BGS, SGC, TAG), set "is_slab": true, fill "grader", "grade", "cert", and set "condition" to "<grader> <grade>".`
+- Provide exact official "set" name, official "set_code" (e.g. "AR", "SSP", "PRE", "CRZ"), bottom-corner collector "number" (e.g. "AR1", "161/131"), and canonical "variant" finish using ONLY one of: "Holofoil", "Reverse Holofoil", "Normal", "Full Art", "Illustration Rare", "Special Illustration Rare", "Ultra Rare", "Secret Rare", "Promo".
+- Condition rule for raw cards in binder pages/sleeves/toploaders: set "is_slab": false and default "condition" to "NM" unless clear physical damage ON THE CARD ITSELF (visible whitening, edge/corner wear, creases, bends, dents, tears, or scratches clearly on the card — NOT sleeve/toploader glare or lighting haze) is unmistakable; whenever setting LP/MP/HP/DMG, cite the exact physical defect in "condition_note". For graded slabs (PSA, CGC, BGS, SGC, TAG), set "is_slab": true, fill "grader", "grade", "cert", and set "condition" to "<grader> <grade>".`
           : `You are an expert trading card cataloger for PaxMaster (by CardPax LLC).
 The images above are chronological keyframes extracted from a collector's video (such as flipping through a binder, fanning a stack, or panning across cards on a table).
 - Identify EVERY distinct trading card clearly visible across these frames.
 - IMPORTANT DEDUPLICATION: Because consecutive video frames often show the same card or binder page from slightly different angles, output each physical card ONLY ONCE (unless two clearly separate physical copies sit side-by-side in the same frame).
 - For each card, set "frame_index" to the 0-based index of the sharpest frame where that card is most clearly visible, and set "slot_label" to that frame's timestamp label (plus position like "0:06 · Top-Left" if multiple cards share a frame). Set "slot_row" and "slot_col" to 0 unless clearly in a 3x3 page.
-- Provide English "name", native "name_jp" if non-English (else ""), "language", exact "set", "set_code", collector "number", "variant" finish, "condition" ("NM"/"LP"/"MP"/"HP"/"DMG" or "<grader> <grade>"), "is_slab", "grader", "grade", "cert", and "confidence" ("high" | "medium" | "low").
+- Provide English "name", native "name_jp" if non-English (else ""), "language", exact official "set", official "set_code", collector "number", canonical "variant" finish ("Holofoil", "Reverse Holofoil", "Normal", "Full Art", "Illustration Rare", "Special Illustration Rare", "Ultra Rare", "Secret Rare", "Promo"), "is_slab", "grader", "grade", "cert", and "confidence" ("high" | "medium" | "low").
+- Condition rule for raw cards in sleeves/toploaders/video frames: default "condition" to "NM" unless clear physical damage ON THE CARD ITSELF (visible whitening, edge/corner wear, creases, bends, dents, tears, or scratches clearly on the card — NOT sleeve/toploader glare or video motion blur) is unmistakable; whenever setting LP/MP/HP/DMG, cite the exact physical defect in "condition_note". For graded slabs, set "is_slab": true and "condition" to "<grader> <grade>".
 - Skip blurry transition frames where no card is legible.`;
 
       inputBlocks.push({ type: 'text', text: bulkPrompt });
@@ -524,47 +533,116 @@ The images above are chronological keyframes extracted from a collector's video 
         required: ['cards'],
       };
 
-      const runInteraction = (model: string) =>
-        ai.interactions.create({
+      const buildBulkGenerationConfig = (model: string) =>
+        model === BULK_SCAN_PRIMARY_MODEL
+          ? { thinking_level: 'low' as const, seed: SCAN_DETERMINISTIC_SEED }
+          : { temperature: 0, seed: SCAN_DETERMINISTIC_SEED };
+
+      const runInteraction = async (model: string, isFallback: boolean) => {
+        const generationConfig = buildBulkGenerationConfig(model);
+        const startedAt = Date.now();
+        console.info('[Intake Bulk Scan] invoking model', {
+          route: '/api/intake/bulk-scan',
+          mode,
+          layout: safeLayout,
+          batchLabel,
+          frameCount: frames.length,
+          model,
+          isFallback,
+          generation_config: generationConfig,
+          store: false,
+        });
+        const interaction = await ai.interactions.create({
           model,
           input: inputBlocks,
           store: false,
-          // Gemini Helium deprecates temperature/top_p; use deterministic seed on Helium and seed + temperature: 0 on 3.x fallback
-          generation_config:
-            model === BULK_SCAN_PRIMARY_MODEL
-              ? { thinking_level: 'low' as const, seed: SCAN_DETERMINISTIC_SEED }
-              : { temperature: 0, seed: SCAN_DETERMINISTIC_SEED },
+          // Gemini Helium deprecates temperature/top_p; keep thinking_level: "low" + seed: 42 on primary,
+          // and temperature: 0 + seed: 42 on Gemini 3.x fallback.
+          generation_config: generationConfig,
           response_format: {
             type: 'text',
             mime_type: 'application/json',
             schema: responseSchema,
           },
         });
+        return {
+          interaction,
+          model,
+          isFallback,
+          generationConfig,
+          durationMs: Date.now() - startedAt,
+        };
+      };
 
-      let interaction;
+      let callResult;
       try {
-        interaction = await runInteraction(BULK_SCAN_PRIMARY_MODEL);
+        callResult = await runInteraction(BULK_SCAN_PRIMARY_MODEL, false);
       } catch (primaryErr) {
-        if (!isQuotaError(primaryErr)) throw primaryErr;
-        console.warn('[Intake Scan] /api/intake/bulk-scan quota fallback triggered', {
+        const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+        const isTransientOverload =
+          isQuotaError(primaryErr) ||
+          primaryMsg.includes('503') ||
+          primaryMsg.includes('UNAVAILABLE') ||
+          primaryMsg.toLowerCase().includes('high demand') ||
+          primaryMsg.toLowerCase().includes('overloaded');
+        if (!isTransientOverload) throw primaryErr;
+        console.warn('[Intake Scan] /api/intake/bulk-scan capacity/quota fallback triggered', {
           from: BULK_SCAN_PRIMARY_MODEL,
           to: BULK_SCAN_FALLBACK_MODEL,
           mode,
+          batchLabel,
           frameCount: frames.length,
-          reason: primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
+          reason: primaryMsg,
         });
         await sleep(800);
-        interaction = await runInteraction(BULK_SCAN_FALLBACK_MODEL);
+        callResult = await runInteraction(BULK_SCAN_FALLBACK_MODEL, true);
       }
 
       const parsed = parseJsonFromText<{ cards?: Array<IdentifiedCard & Record<string, unknown>> }>(
-        interaction.output_text
+        callResult.interaction.output_text
       );
-      const cards = Array.isArray(parsed?.cards)
+      const rawCards = Array.isArray(parsed?.cards)
         ? parsed!.cards.filter((c) => c && typeof c.name === 'string' && c.name.trim().length > 0)
         : [];
 
-      res.json({ cards });
+      const { cards, setsResolvedCount, lpNormalizedToNmCount } =
+        await normalizeBulkScanCards(rawCards);
+
+      console.info('[Intake Bulk Scan] completed', {
+        route: '/api/intake/bulk-scan',
+        mode,
+        layout: safeLayout,
+        batchLabel,
+        frameCount: frames.length,
+        model: callResult.model,
+        isFallback: callResult.isFallback,
+        generation_config: callResult.generationConfig,
+        durationMs: callResult.durationMs,
+        rawCardCount: rawCards.length,
+        normalizedCardCount: cards.length,
+        setsResolvedCount,
+        lpNormalizedToNmCount,
+      });
+
+      res.json({
+        cards,
+        meta: {
+          model: callResult.model,
+          isFallback: callResult.isFallback,
+          seed: SCAN_DETERMINISTIC_SEED,
+          thinkingLevel:
+            'thinking_level' in callResult.generationConfig
+              ? callResult.generationConfig.thinking_level
+              : null,
+          temperature:
+            'temperature' in callResult.generationConfig
+              ? callResult.generationConfig.temperature
+              : null,
+          durationMs: callResult.durationMs,
+          setsResolvedCount,
+          lpNormalizedToNmCount,
+        },
+      });
     } catch (err) {
       const { status, message } = formatApiError(err);
       sendScanError(res, '/api/intake/bulk-scan', status, message, err, {

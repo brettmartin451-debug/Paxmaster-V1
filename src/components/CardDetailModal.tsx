@@ -1515,6 +1515,11 @@ export default function CardDetailModal({
                 ['Label Status', formatLabelStatus(card.label_status), false],
                 ['Label Batch', card.label_batch, true],
                 ['Market Source', card.market_source, false],
+                ...(card.media_provenance
+                  ? ([['Import Provenance', card.media_provenance, true]] as Array<
+                      [string, string | null | undefined, boolean]
+                    >)
+                  : []),
                 ...(canViewCostBasis
                   ? ([
                       ['Basis Note', card.basis_note, false],

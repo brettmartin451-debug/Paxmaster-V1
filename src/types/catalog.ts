@@ -45,6 +45,7 @@ export interface CardRecord {
   name_jp?: string | null;
   language?: string | null;
   market_at_sale?: number | null;
+  media_provenance?: string | null;
   // Preserve every unrecognized field on round-trip export
   [key: string]: unknown;
 }
