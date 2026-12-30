@@ -132,7 +132,11 @@ import {
   savePricingRules,
 } from './utils/pricingRules';
 import {
+  clearAllMediaStagingSessions,
+  clearMediaStagingSession,
+  flushMediaStagingToIdb,
   getUncommittedMediaStagingCount,
+  hydrateMediaStagingSession,
   subscribeMediaStagingChanges,
 } from './utils/bulkMediaStaging';
 import CatalogView from './components/CatalogView';
@@ -429,23 +433,40 @@ export default function App() {
     });
   }, [activeWorkspaceOwnerId]);
 
-  // Warn before browser refresh/tab close whenever uncommitted Media Import staged rows exist (Report #12 Task 3)
+  // Hydrate IndexedDB media staging on startup, flush on mobile pagehide/backgrounding,
+  // and warn before desktop browser refresh/tab close when uncommitted staged rows exist (Report #12 Task 3 + Report #13 Task 2)
   useEffect(() => {
     const workspaceKey = activeWorkspaceOwnerId || 'offline_user';
     let uncommittedCount = getUncommittedMediaStagingCount(workspaceKey);
     const unsub = subscribeMediaStagingChanges(() => {
       uncommittedCount = getUncommittedMediaStagingCount(workspaceKey);
     });
+    void hydrateMediaStagingSession(workspaceKey).then(() => {
+      uncommittedCount = getUncommittedMediaStagingCount(workspaceKey);
+    });
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      flushMediaStagingToIdb();
       if (uncommittedCount > 0) {
         e.preventDefault();
         e.returnValue = '';
       }
     };
+    const handlePageHide = () => {
+      flushMediaStagingToIdb();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushMediaStagingToIdb();
+      }
+    };
     window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pagehide', handlePageHide);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       unsub();
       window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', handlePageHide);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [activeWorkspaceOwnerId]);
 
@@ -772,6 +793,7 @@ export default function App() {
       saveNotifications([]);
       saveLastDailyAuditAt(null);
       clearPreviousSweepRunSnapshots();
+      clearAllMediaStagingSessions();
     } catch {
       // Never let local storage cleanup errors interrupt sign-out
     }
@@ -941,6 +963,7 @@ export default function App() {
           saveForcedLogoutNotice(notice);
           setForcedLogoutNotice(notice);
           setWhatsNewRelease(null);
+          clearAllMediaStagingSessions();
           void signOutFromCloud().catch((err) => {
             console.error('Forced sign-out error:', err);
           });
@@ -1082,6 +1105,7 @@ export default function App() {
           if (cancelled) return;
           if (!membership || !membership.active) {
             void clearCachedWorkspaceCatalog(viewerUid, sharedConnection.workspaceOwnerId);
+            clearMediaStagingSession(sharedConnection.workspaceOwnerId);
             saveSharedWorkspaceConnection(null);
             await saveUserActiveSharedWorkspace(cloudUser!, null);
             if (cancelled) return;
@@ -1422,7 +1446,8 @@ export default function App() {
 
   const handleCloudSignOut = useCallback(async () => {
     try {
-      // Clear local workspace pointers & session cache cleanly even if sign-out triggers listener teardown
+      // Clear local workspace pointers, media staging & session cache cleanly even if sign-out triggers listener teardown
+      clearAllMediaStagingSessions();
       saveSharedWorkspaceConnection(null);
       setSharedConnection(null);
       setWorkspaceOwnerLabel(null);
@@ -1496,6 +1521,9 @@ export default function App() {
     setSetMappings({});
     setPriceLabelNotices({});
 
+    if (sharedConnection) {
+      clearMediaStagingSession(sharedConnection.workspaceOwnerId);
+    }
     if (sharedConnection && cloudUser) {
       try {
         await leaveSharedWorkspace(sharedConnection.workspaceOwnerId, cloudUser.uid);
@@ -1974,6 +2002,7 @@ export default function App() {
     setSelectedCardId(null);
     setPreviewCard(null);
     setSessionSales([]);
+    clearMediaStagingSession(cloudUser?.uid || 'offline_user');
     setSourceFilename(cloudUser ? 'Cloud Sync (Clean Database)' : 'New Database');
     showToast('Your database is wiped clean and ready for upload (starting at CPX-0001).');
   }, [cloudUser, permissions.canImportReplaceDatabase, persistCatalog, sharedConnection, showToast]);

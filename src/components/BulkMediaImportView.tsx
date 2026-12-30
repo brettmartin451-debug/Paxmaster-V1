@@ -49,6 +49,7 @@ import {
   resliceGridThumbnails,
 } from '../utils/bulkMediaProcessor';
 import {
+  type FallbackDisclosureInfo,
   type MediaSourceMode,
   type PendingDuplicateResolution,
   type QueuedGridPage,
@@ -60,8 +61,11 @@ import {
   formatMediaIntakeHistorySource,
   formatVideoProvenance,
   getMediaStagingSession,
+  hydrateMediaStagingSession,
+  isMediaStagingHydrated,
   partitionCrossScanDuplicates,
   saveMediaStagingSession,
+  subscribeMediaStagingChanges,
 } from '../utils/bulkMediaStaging';
 import type { BatchCardCreationItem } from './BulkIntakeWorkspace';
 
@@ -132,7 +136,8 @@ function normalizeConfidence(raw?: string): 'high' | 'medium' | 'low' {
 
 function normalizeCondition(raw?: string, isSlab?: boolean): string {
   const cleaned = (raw || '').trim();
-  if (isSlab) return cleaned || 'PSA 10';
+  // Report #13 Task 4: Never invent "PSA 10" when a slab's grade/condition is unreadable or blank
+  if (isSlab) return cleaned;
   const upper = cleaned.toUpperCase();
   if (STANDARD_CONDITIONS.includes(upper as (typeof STANDARD_CONDITIONS)[number])) {
     return upper;
@@ -143,6 +148,37 @@ function normalizeCondition(raw?: string, isSlab?: boolean): string {
   if (upper.startsWith('HP') || upper.includes('HEAV')) return 'HP';
   if (upper.startsWith('DMG') || upper.includes('DAMAG')) return 'DMG';
   return 'NM';
+}
+
+const SLAB_GRADE_UNREADABLE_FLAG = 'Slab grade unreadable — verify';
+
+/**
+ * Extracts explicit grader & grade from a raw bulk-scan slab entry without EVER fabricating
+ * a default grader ("PSA") or grade ("10").
+ */
+function extractExplicitSlabFields(raw: BulkVisionCardRaw): {
+  grader: string;
+  grade: string;
+  condition: string;
+} {
+  let grader = (raw.grader || '').trim();
+  let grade = (raw.grade || '').trim();
+  const rawCond = (raw.condition || '').trim();
+
+  // Only parse grader/grade out of condition if condition explicitly contains a real grade value
+  if ((!grader || !grade) && rawCond) {
+    const condMatch = rawCond.match(
+      /^(PSA|BGS|CGC|SGC|TAG|ARS|ACE|Beckett)\s+([0-9]+(?:\.[0-9]+)?|Authentic|AUTH|A)$/i
+    );
+    if (condMatch) {
+      if (!grader) grader = condMatch[1].trim().toUpperCase();
+      if (!grade) grade = condMatch[2].trim();
+    }
+  }
+
+  const combined = [grader, grade].filter(Boolean).join(' ').trim();
+  const condition = rawCond || combined;
+  return { grader, grade, condition };
 }
 
 function parseNonNegNumber(val: string): number | null {
@@ -220,8 +256,11 @@ export default function BulkMediaImportView({
   const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [videoScanProgress, setVideoScanProgress] = useState<VideoScanProgressState | null>(null);
 
-  // Staging queue state (persisted across in-app navigation via session store)
+  // Staging queue state (persisted across in-app navigation AND reloads via IndexedDB)
   const [stagedCards, setStagedCards] = useState<StagedImportCard[]>(initialSession.stagedCards);
+  const [fallbackDisclosure, setFallbackDisclosure] = useState<FallbackDisclosureInfo | null>(
+    initialSession.fallbackDisclosure
+  );
   const [pendingDuplicateResolution, setPendingDuplicateResolution] =
     useState<PendingDuplicateResolution | null>(null);
   const [showLotDefaults, setShowLotDefaults] = useState(initialSession.showLotDefaults);
@@ -256,54 +295,128 @@ export default function BulkMediaImportView({
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const videoCameraRef = useRef<HTMLInputElement | null>(null);
   const abortScanRef = useRef<AbortController | null>(null);
+  const userCancelledScanRef = useRef(false);
   const cancelPricingRef = useRef(false);
   const mountedRef = useRef(true);
   const prevWorkspaceRef = useRef<string>(workspaceKey);
+  const hydrationReadyRef = useRef<boolean>(isMediaStagingHydrated(workspaceKey));
+  const lastSavedBySelfRef = useRef<boolean>(false);
 
-  // Re-hydrate cleanly when active workspace switches (prevents leaking staged work across workspaces)
-  useEffect(() => {
-    if (prevWorkspaceRef.current === workspaceKey) return;
-    prevWorkspaceRef.current = workspaceKey;
-    const next = getMediaStagingSession(workspaceKey);
-    setSourceMode(next.sourceMode);
-    setGridLayout(next.gridLayout);
-    setGridPages(next.gridPages);
-    setVideoIntervalSec(next.videoIntervalSec);
-    setVideoFile(next.videoFile);
-    setVideoFileName(next.videoFileName);
-    setVideoFileSizeBytes(next.videoFileSizeBytes);
-    setVideoDurationSec(next.videoDurationSec);
-    setVideoFrames(next.videoFrames);
-    setStagedCards(next.stagedCards);
-    setShowLotDefaults(next.showLotDefaults);
-    setLotCondition(next.lotCondition);
-    setLotPlacement(next.lotPlacement);
-    setLotCostBasis(next.lotCostBasis);
-    setLotBasisNote(next.lotBasisNote);
-    setPendingDuplicateResolution(null);
-    setScanError(null);
-    setScanNotice(null);
-  }, [workspaceKey]);
+  const applySessionSnapshotToState = useCallback(
+    (next: ReturnType<typeof getMediaStagingSession>, resetUiNotices = false) => {
+      setSourceMode(next.sourceMode);
+      setGridLayout(next.gridLayout);
+      setGridPages(next.gridPages);
+      setVideoIntervalSec(next.videoIntervalSec);
+      setVideoFile(next.videoFile);
+      setVideoFileName(next.videoFileName);
+      setVideoFileSizeBytes(next.videoFileSizeBytes);
+      setVideoDurationSec(next.videoDurationSec);
+      setVideoFrames(next.videoFrames);
+      setStagedCards(next.stagedCards);
+      setFallbackDisclosure(next.fallbackDisclosure);
+      setShowLotDefaults(next.showLotDefaults);
+      setLotCondition(next.lotCondition);
+      setLotPlacement(next.lotPlacement);
+      setLotCostBasis(next.lotCostBasis);
+      setLotBasisNote(next.lotBasisNote);
+      if (resetUiNotices) {
+        setPendingDuplicateResolution(null);
+        setScanError(null);
+        setScanNotice(null);
+      }
+    },
+    []
+  );
 
-  // Persist active Media Import session across in-app navigation (Task 3)
+  // Hydrate from IndexedDB on mount & workspace switch (Report #13 Task 2)
   useEffect(() => {
-    saveMediaStagingSession(workspaceKey, {
-      sourceMode,
-      gridLayout,
-      gridPages,
-      videoIntervalSec,
-      videoFile,
-      videoFileName,
-      videoFileSizeBytes,
-      videoDurationSec,
-      videoFrames,
-      stagedCards,
-      showLotDefaults,
-      lotCondition,
-      lotPlacement,
-      lotCostBasis,
-      lotBasisNote,
+    let active = true;
+    const switchedWorkspace = prevWorkspaceRef.current !== workspaceKey;
+    if (switchedWorkspace) {
+      prevWorkspaceRef.current = workspaceKey;
+      hydrationReadyRef.current = isMediaStagingHydrated(workspaceKey);
+      applySessionSnapshotToState(getMediaStagingSession(workspaceKey), true);
+    }
+
+    if (!isMediaStagingHydrated(workspaceKey)) {
+      void hydrateMediaStagingSession(workspaceKey).then((restored) => {
+        if (!active || !mountedRef.current) return;
+        hydrationReadyRef.current = true;
+        if (
+          restored.stagedCards.length > 0 ||
+          restored.gridPages.length > 0 ||
+          restored.videoFrames.length > 0 ||
+          restored.videoFileName
+        ) {
+          applySessionSnapshotToState(restored, false);
+        }
+      });
+    } else {
+      hydrationReadyRef.current = true;
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [workspaceKey, applySessionSnapshotToState]);
+
+  // Reset local state immediately if staging is externally cleared (e.g. sign-out or workspace removal, Task 8)
+  useEffect(() => {
+    return subscribeMediaStagingChanges(() => {
+      if (lastSavedBySelfRef.current) return;
+      const current = getMediaStagingSession(workspaceKey);
+      if (
+        current.stagedCards.length === 0 &&
+        current.gridPages.length === 0 &&
+        current.videoFrames.length === 0 &&
+        !current.videoFileName
+      ) {
+        applySessionSnapshotToState(current, true);
+      }
     });
+  }, [workspaceKey, applySessionSnapshotToState]);
+
+  // Clear fallback disclosure automatically once all staged rows are removed/imported
+  useEffect(() => {
+    if (stagedCards.length === 0 && fallbackDisclosure !== null) {
+      setFallbackDisclosure(null);
+    }
+  }, [stagedCards.length, fallbackDisclosure]);
+
+  // Persist active Media Import session across in-app navigation AND reloads (Task 2)
+  useEffect(() => {
+    const isEmpty =
+      stagedCards.length === 0 &&
+      gridPages.length === 0 &&
+      videoFrames.length === 0 &&
+      !videoFileName;
+    if (!hydrationReadyRef.current && isEmpty) {
+      return;
+    }
+    lastSavedBySelfRef.current = true;
+    try {
+      saveMediaStagingSession(workspaceKey, {
+        sourceMode,
+        gridLayout,
+        gridPages,
+        videoIntervalSec,
+        videoFile,
+        videoFileName,
+        videoFileSizeBytes,
+        videoDurationSec,
+        videoFrames,
+        stagedCards,
+        fallbackDisclosure,
+        showLotDefaults,
+        lotCondition,
+        lotPlacement,
+        lotCostBasis,
+        lotBasisNote,
+      });
+    } finally {
+      lastSavedBySelfRef.current = false;
+    }
   }, [
     workspaceKey,
     sourceMode,
@@ -316,6 +429,7 @@ export default function BulkMediaImportView({
     videoDurationSec,
     videoFrames,
     stagedCards,
+    fallbackDisclosure,
     showLotDefaults,
     lotCondition,
     lotPlacement,
@@ -477,6 +591,12 @@ export default function BulkMediaImportView({
       }
     ): StagedImportCard => {
       const isSlab = Boolean(raw.is_slab);
+      const slabFields = isSlab ? extractExplicitSlabFields(raw) : null;
+      const baseConfidence = normalizeConfidence(raw.confidence);
+      const missingSlabGrade = isSlab && !slabFields?.grade;
+      const confidence: 'high' | 'medium' | 'low' =
+        missingSlabGrade && baseConfidence === 'high' ? 'medium' : baseConfidence;
+
       return {
         uid: makeUid(),
         selected: true,
@@ -485,7 +605,11 @@ export default function BulkMediaImportView({
         mediaProvenance: opts.mediaProvenance,
         thumbnailUrl: opts.thumbnailUrl,
         fullPreviewUrl: opts.fullPreviewUrl,
-        confidence: normalizeConfidence(raw.confidence),
+        confidence,
+        reviewFlag: missingSlabGrade ? SLAB_GRADE_UNREADABLE_FLAG : undefined,
+        reviewFlagDetail: missingSlabGrade
+          ? 'No grade could be read from the slab label — verify before importing.'
+          : undefined,
         isSlab,
         name: (raw.name || '').trim(),
         nameJp: (raw.name_jp || '').trim(),
@@ -494,10 +618,12 @@ export default function BulkMediaImportView({
         setCode: (raw.set_code || '').trim(),
         number: (raw.number || '').trim(),
         variant: (raw.variant || '').trim(),
-        condition: normalizeCondition(raw.condition, isSlab),
+        condition: isSlab
+          ? slabFields?.condition || ''
+          : normalizeCondition(raw.condition, false),
         conditionNote: (raw.condition_note || '').trim(),
-        grader: isSlab ? (raw.grader || 'PSA').trim() : 'PSA',
-        grade: isSlab ? (raw.grade || '10').trim() : '10',
+        grader: isSlab ? slabFields?.grader || '' : '',
+        grade: isSlab ? slabFields?.grade || '' : '',
         cert: isSlab ? (raw.cert || '').trim() : '',
         marketStr: '',
         askingStr: '',
@@ -546,6 +672,23 @@ export default function BulkMediaImportView({
     [stagedCards]
   );
 
+  const handleCancelScan = useCallback(() => {
+    userCancelledScanRef.current = true;
+    abortScanRef.current?.abort();
+  }, []);
+
+  const recordFallbackUsage = useCallback(
+    (fallbackBatches: number, totalBatches: number, fallbackModel?: string) => {
+      if (fallbackBatches <= 0) return;
+      setFallbackDisclosure((prev) => ({
+        fallbackBatches: (prev?.fallbackBatches ?? 0) + fallbackBatches,
+        totalBatches: (prev?.totalBatches ?? 0) + totalBatches,
+        fallbackModel: fallbackModel || prev?.fallbackModel,
+      }));
+    },
+    []
+  );
+
   const handleScanGridPages = useCallback(async () => {
     if (gridPages.length === 0 || scanning) return;
     setScanError(null);
@@ -553,10 +696,14 @@ export default function BulkMediaImportView({
     setImportBanner(null);
     setPendingDuplicateResolution(null);
     setScanning(true);
+    userCancelledScanRef.current = false;
     const controller = new AbortController();
     abortScanRef.current = controller;
 
     const detected: StagedImportCard[] = [];
+    let fallbackPages = 0;
+    let fallbackModelName: string | undefined;
+
     try {
       for (let p = 0; p < gridPages.length; p += 1) {
         if (controller.signal.aborted) break;
@@ -579,6 +726,12 @@ export default function BulkMediaImportView({
         });
 
         const payload = await res.json().catch(() => ({}));
+        if (payload?.meta?.isFallback) {
+          fallbackPages += 1;
+          if (typeof payload.meta.model === 'string') {
+            fallbackModelName = payload.meta.model;
+          }
+        }
 
         const rawCards = Array.isArray(payload?.cards) ? (payload.cards as BulkVisionCardRaw[]) : [];
         for (const raw of rawCards) {
@@ -603,16 +756,31 @@ export default function BulkMediaImportView({
         }
       }
 
-      if (!mountedRef.current || controller.signal.aborted) return;
+      if (!mountedRef.current) return;
+      if (controller.signal.aborted) {
+        if (userCancelledScanRef.current) {
+          setScanNotice('Scan cancelled.');
+        }
+        return;
+      }
+
       if (detected.length === 0) {
         setScanError(
           'No cards could be clearly identified in the uploaded photo(s). Try brighter lighting or a closer shot showing card titles and collector numbers.'
         );
       } else {
+        if (fallbackPages > 0) {
+          recordFallbackUsage(fallbackPages, gridPages.length, fallbackModelName);
+        }
         stageScanResultsWithDedup(detected, 'grid');
       }
     } catch (err) {
-      if ((err as Error)?.name === 'AbortError') return;
+      if (controller.signal.aborted || (err as Error)?.name === 'AbortError') {
+        if (mountedRef.current && userCancelledScanRef.current) {
+          setScanNotice('Scan cancelled.');
+        }
+        return;
+      }
       if (mountedRef.current) {
         setScanError(formatUserFriendlyError(err, { action: 'Grid photo scan' }));
       }
@@ -621,9 +789,10 @@ export default function BulkMediaImportView({
         setScanning(false);
         setScanStatus('');
       }
+      userCancelledScanRef.current = false;
       abortScanRef.current = null;
     }
-  }, [gridLayout, gridPages, mapRawToStaged, scanning, stageScanResultsWithDedup]);
+  }, [gridLayout, gridPages, mapRawToStaged, recordFallbackUsage, scanning, stageScanResultsWithDedup]);
 
   const handleScanVideoFrames = useCallback(async () => {
     if (videoFrames.length === 0 || scanning) return;
@@ -632,6 +801,7 @@ export default function BulkMediaImportView({
     setImportBanner(null);
     setPendingDuplicateResolution(null);
     setScanning(true);
+    userCancelledScanRef.current = false;
     const controller = new AbortController();
     abortScanRef.current = controller;
 
@@ -672,8 +842,12 @@ export default function BulkMediaImportView({
     let completedBatches = 0;
     let processedFrames = 0;
     let activeBatches = 0;
+    let fallbackBatches = 0;
+    let fallbackModelName: string | undefined;
 
-    const scanSingleBatch = async (chunk: (typeof chunks)[number]) => {
+    const scanSingleBatch = async (
+      chunk: (typeof chunks)[number]
+    ): Promise<{ cards: BulkVisionCardRaw[]; isFallback: boolean; model?: string }> => {
       const requestBody = JSON.stringify({
         mode: 'video_frames',
         layout: 'auto',
@@ -692,9 +866,13 @@ export default function BulkMediaImportView({
             body: requestBody,
           });
           const payload = await res.json().catch(() => ({}));
-          return Array.isArray(payload?.cards) ? (payload.cards as BulkVisionCardRaw[]) : [];
+          return {
+            cards: Array.isArray(payload?.cards) ? (payload.cards as BulkVisionCardRaw[]) : [],
+            isFallback: Boolean(payload?.meta?.isFallback),
+            model: typeof payload?.meta?.model === 'string' ? payload.meta.model : undefined,
+          };
         } catch (err) {
-          if ((err as Error)?.name === 'AbortError') throw err;
+          if (controller.signal.aborted || (err as Error)?.name === 'AbortError') throw err;
           const httpStatus = (err as { httpStatus?: number })?.httpStatus;
           if (httpStatus === 429 && attempt < 1) {
             attempt += 1;
@@ -724,8 +902,12 @@ export default function BulkMediaImportView({
         }
 
         try {
-          const rawCards = await scanSingleBatch(currentChunk);
-          const stagedForBatch: StagedImportCard[] = rawCards.map((raw) => {
+          const batchRes = await scanSingleBatch(currentChunk);
+          if (batchRes.isFallback) {
+            fallbackBatches += 1;
+            if (batchRes.model) fallbackModelName = batchRes.model;
+          }
+          const stagedForBatch: StagedImportCard[] = batchRes.cards.map((raw) => {
             const fi =
               typeof raw.frame_index === 'number' &&
               raw.frame_index >= 0 &&
@@ -769,7 +951,13 @@ export default function BulkMediaImportView({
     try {
       await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
-      if (!mountedRef.current || controller.signal.aborted) return;
+      if (!mountedRef.current) return;
+      if (controller.signal.aborted) {
+        if (userCancelledScanRef.current) {
+          setScanNotice('Scan cancelled.');
+        }
+        return;
+      }
 
       // Flatten strictly in chronological chunk order so dedupe & display order are deterministic
       const orderedDetected = batchResults.flat();
@@ -778,10 +966,18 @@ export default function BulkMediaImportView({
           'No cards were clearly legible in the extracted video frames. Try filming slightly slower or pausing 1 second per page/card.'
         );
       } else {
+        if (fallbackBatches > 0) {
+          recordFallbackUsage(fallbackBatches, totalBatches, fallbackModelName);
+        }
         stageScanResultsWithDedup(orderedDetected, 'video');
       }
     } catch (err) {
-      if ((err as Error)?.name === 'AbortError') return;
+      if (controller.signal.aborted || (err as Error)?.name === 'AbortError') {
+        if (mountedRef.current && userCancelledScanRef.current) {
+          setScanNotice('Scan cancelled.');
+        }
+        return;
+      }
       if (mountedRef.current) {
         setScanError(
           formatUserFriendlyError(err, {
@@ -795,9 +991,10 @@ export default function BulkMediaImportView({
         setScanStatus('');
         setVideoScanProgress(null);
       }
+      userCancelledScanRef.current = false;
       abortScanRef.current = null;
     }
-  }, [mapRawToStaged, scanning, stageScanResultsWithDedup, videoFrames]);
+  }, [mapRawToStaged, recordFallbackUsage, scanning, stageScanResultsWithDedup, videoFrames]);
 
   const updateStagedCard = useCallback(
     (uid: string, patch: Partial<StagedImportCard>) => {
@@ -1023,8 +1220,8 @@ export default function BulkMediaImportView({
         variant: '',
         condition: lotCondition || 'NM',
         conditionNote: '',
-        grader: 'PSA',
-        grade: '10',
+        grader: '',
+        grade: '',
         cert: '',
         marketStr: '',
         askingStr: '',
@@ -1153,6 +1350,18 @@ export default function BulkMediaImportView({
         mediaProvenance
       );
 
+      const slabGrader = row.grader.trim();
+      const slabGrade = row.grade.trim();
+      const slabCondition =
+        row.condition.trim() ||
+        (slabGrader && slabGrade
+          ? `${slabGrader} ${slabGrade}`
+          : slabGrader
+          ? `${slabGrader} (Grade Unverified)`
+          : slabGrade
+          ? `Slab ${slabGrade}`
+          : 'Grade Unverified');
+
       const card: CardRecord = {
         id,
         name: row.name.trim(),
@@ -1162,9 +1371,7 @@ export default function BulkMediaImportView({
         set_code: row.setCode.trim() ? row.setCode.trim().toUpperCase() : null,
         number: row.number.trim() || null,
         variant: row.variant.trim() || null,
-        condition: row.isSlab
-          ? row.condition.trim() || `${row.grader || 'PSA'} ${row.grade || '10'}`
-          : row.condition || 'NM',
+        condition: row.isSlab ? slabCondition : row.condition || 'NM',
         status: 'in_stock',
         placement: isBin ? 'bulk_bin' : row.placement || 'binder',
         market: Number(marketNum.toFixed(2)),
@@ -1183,8 +1390,8 @@ export default function BulkMediaImportView({
       };
 
       if (row.isSlab) {
-        card.grader = row.grader.trim() || null;
-        card.grade = row.grade.trim() || null;
+        card.grader = slabGrader || null;
+        card.grade = slabGrade || null;
         card.cert = row.cert.trim() || null;
       }
 
@@ -1352,54 +1559,93 @@ export default function BulkMediaImportView({
               </div>
             </div>
             <div className="flex flex-wrap items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPendingDuplicateResolution(null)}
-                className="min-h-[38px] px-3.5 rounded-xl border border-amber-300 dark:border-amber-700 text-xs font-semibold text-amber-950 dark:text-amber-100 hover:bg-amber-100/70 dark:hover:bg-amber-900/40"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const all = pendingDuplicateResolution.incomingAll;
-                  setStagedCards((prev) => [...prev, ...all]);
-                  setPendingDuplicateResolution(null);
-                  setScanNotice(
-                    `Added all ${all.length} scanned ${all.length === 1 ? 'card' : 'cards'} to the staging queue.`
-                  );
-                }}
-                className="min-h-[38px] px-3.5 rounded-xl border border-amber-400 dark:border-amber-700 bg-white dark:bg-amber-950/60 text-xs font-semibold text-amber-950 dark:text-amber-100 hover:bg-amber-100/70"
-              >
-                Add anyway ({pendingDuplicateResolution.incomingAll.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const { uniqueRows, duplicateRows } = pendingDuplicateResolution;
-                  if (uniqueRows.length > 0) {
-                    setStagedCards((prev) => [...prev, ...uniqueRows]);
-                  }
-                  setPendingDuplicateResolution(null);
-                  setScanNotice(
-                    uniqueRows.length > 0
-                      ? `Added ${uniqueRows.length} new ${
-                          uniqueRows.length === 1 ? 'card' : 'cards'
-                        } and skipped ${duplicateRows.length} already-staged ${
-                          duplicateRows.length === 1 ? 'duplicate' : 'duplicates'
-                        }.`
-                      : `Skipped ${duplicateRows.length} already-staged ${
-                          duplicateRows.length === 1 ? 'duplicate' : 'duplicates'
-                        } — staging queue unchanged.`
-                  );
-                }}
-                className="min-h-[38px] px-4 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold"
-              >
-                Skip duplicates
-                {pendingDuplicateResolution.uniqueRows.length > 0
-                  ? ` (Add ${pendingDuplicateResolution.uniqueRows.length} New)`
-                  : ''}
-              </button>
+              {(() => {
+                const dupCount = pendingDuplicateResolution.duplicateRows.length;
+                const newCount = pendingDuplicateResolution.uniqueRows.length;
+                const totalCount = pendingDuplicateResolution.incomingAll.length;
+                return (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingDuplicateResolution(null);
+                        setScanNotice(
+                          newCount > 0
+                            ? `Discarded scan (${newCount} new ${
+                                newCount === 1 ? 'card' : 'cards'
+                              } and ${dupCount} ${
+                                dupCount === 1 ? 'duplicate' : 'duplicates'
+                              } not added).`
+                            : `Dismissed scan (${dupCount} already-staged ${
+                                dupCount === 1 ? 'duplicate' : 'duplicates'
+                              } not added).`
+                        );
+                      }}
+                      className="min-h-[38px] px-3.5 rounded-xl border border-amber-300 dark:border-amber-700 text-xs font-semibold text-amber-950 dark:text-amber-100 hover:bg-amber-100/70 dark:hover:bg-amber-900/40"
+                    >
+                      {newCount > 0
+                        ? `Discard scan (including ${newCount} new ${
+                            newCount === 1 ? 'card' : 'cards'
+                          })`
+                        : `Dismiss (${dupCount} ${
+                            dupCount === 1 ? 'duplicate' : 'duplicates'
+                          } skipped)`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const all = pendingDuplicateResolution.incomingAll;
+                        setStagedCards((prev) => [...prev, ...all]);
+                        setPendingDuplicateResolution(null);
+                        setScanNotice(
+                          `Added all ${all.length} scanned ${
+                            all.length === 1 ? 'card' : 'cards'
+                          } to the staging queue.`
+                        );
+                      }}
+                      className="min-h-[38px] px-3.5 rounded-xl border border-amber-400 dark:border-amber-700 bg-white dark:bg-amber-950/60 text-xs font-semibold text-amber-950 dark:text-amber-100 hover:bg-amber-100/70"
+                    >
+                      {newCount > 0
+                        ? `Add all ${totalCount} anyway (${newCount} new + ${dupCount} ${
+                            dupCount === 1 ? 'duplicate' : 'duplicates'
+                          })`
+                        : `Add all ${dupCount} ${
+                            dupCount === 1 ? 'duplicate' : 'duplicates'
+                          } anyway`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const { uniqueRows, duplicateRows } = pendingDuplicateResolution;
+                        if (uniqueRows.length > 0) {
+                          setStagedCards((prev) => [...prev, ...uniqueRows]);
+                        }
+                        setPendingDuplicateResolution(null);
+                        setScanNotice(
+                          uniqueRows.length > 0
+                            ? `Added ${uniqueRows.length} new ${
+                                uniqueRows.length === 1 ? 'card' : 'cards'
+                              } and skipped ${duplicateRows.length} already-staged ${
+                                duplicateRows.length === 1 ? 'duplicate' : 'duplicates'
+                              }.`
+                            : `Skipped ${duplicateRows.length} already-staged ${
+                                duplicateRows.length === 1 ? 'duplicate' : 'duplicates'
+                              } — staging queue unchanged.`
+                        );
+                      }}
+                      className="min-h-[38px] px-4 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold"
+                    >
+                      {newCount > 0
+                        ? `Skip ${dupCount} ${
+                            dupCount === 1 ? 'duplicate' : 'duplicates'
+                          } (keep ${newCount} new)`
+                        : `Skip all ${dupCount} ${
+                            dupCount === 1 ? 'duplicate' : 'duplicates'
+                          } (keep queue as-is)`}
+                    </button>
+                  </>
+                );
+              })()}
             </div>
           </div>
         )}
@@ -1629,7 +1875,7 @@ export default function BulkMediaImportView({
                     {scanning && (
                       <button
                         type="button"
-                        onClick={() => abortScanRef.current?.abort()}
+                        onClick={handleCancelScan}
                         className="min-h-[42px] px-3.5 rounded-xl border border-[var(--pm-border)] text-xs font-semibold text-[var(--pm-ink)]"
                       >
                         Cancel
@@ -1948,7 +2194,7 @@ export default function BulkMediaImportView({
                   {scanning && (
                     <button
                       type="button"
-                      onClick={() => abortScanRef.current?.abort()}
+                      onClick={handleCancelScan}
                       className="min-h-[42px] px-3.5 rounded-xl border border-[var(--pm-border)] text-xs font-semibold text-[var(--pm-ink)]"
                     >
                       Cancel
@@ -2065,13 +2311,33 @@ export default function BulkMediaImportView({
               <button
                 type="button"
                 disabled={autoPricing}
-                onClick={() => setStagedCards([])}
+                onClick={() => {
+                  setStagedCards([]);
+                  setFallbackDisclosure(null);
+                }}
                 className="min-h-[38px] px-3 rounded-xl border border-[var(--pm-border)] text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50"
               >
                 Clear
               </button>
             </div>
           </div>
+
+          {/* Backup/fallback model disclosure banner (Report #13 Task 6) */}
+          {fallbackDisclosure && fallbackDisclosure.fallbackBatches > 0 && (
+            <div
+              role="status"
+              className="px-4 sm:px-5 py-3 bg-amber-50 dark:bg-amber-950/35 border-b border-amber-200 dark:border-amber-900/60 flex items-start gap-2.5 text-xs text-amber-950 dark:text-amber-100"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+              <p className="leading-relaxed font-medium">
+                {fallbackDisclosure.fallbackBatches < fallbackDisclosure.totalBatches
+                  ? `Part of this scan used the backup model (${fallbackDisclosure.fallbackBatches} of ${fallbackDisclosure.totalBatches} ${
+                      fallbackDisclosure.totalBatches === 1 ? 'batch' : 'batches'
+                    }) — results may vary; consider rescanning low-confidence rows.`
+                  : 'This scan used the backup model — results may vary; consider rescanning low-confidence rows.'}
+              </p>
+            </div>
+          )}
 
           {/* Optional Shared Lot Defaults Drawer */}
           {showLotDefaults && (
@@ -2230,15 +2496,48 @@ export default function BulkMediaImportView({
                             ? 'Check details'
                             : 'Low confidence'}
                         </span>
+                        {row.reviewFlag && (
+                          <span
+                            title={row.reviewFlagDetail || row.reviewFlag}
+                            className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-800 inline-flex items-center gap-1"
+                          >
+                            <AlertTriangle className="w-3 h-3 shrink-0" />
+                            {row.reviewFlag}
+                          </span>
+                        )}
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            const nextIsSlab = !row.isSlab;
+                            const nextGrader = nextIsSlab ? row.grader.trim() : '';
+                            const nextGrade = nextIsSlab ? row.grade.trim() : '';
+                            const nextCond = nextIsSlab
+                              ? [nextGrader, nextGrade].filter(Boolean).join(' ')
+                              : 'NM';
+                            const nextReviewFlag = nextIsSlab
+                              ? nextGrade
+                                ? row.reviewFlag === SLAB_GRADE_UNREADABLE_FLAG
+                                  ? undefined
+                                  : row.reviewFlag
+                                : SLAB_GRADE_UNREADABLE_FLAG
+                              : row.reviewFlag === SLAB_GRADE_UNREADABLE_FLAG
+                              ? undefined
+                              : row.reviewFlag;
                             updateStagedCard(row.uid, {
-                              isSlab: !row.isSlab,
-                              condition: !row.isSlab ? `${row.grader || 'PSA'} ${row.grade || '10'}` : 'NM',
-                              placement: !row.isSlab ? 'display_case' : 'binder',
-                            })
-                          }
+                              isSlab: nextIsSlab,
+                              grader: nextGrader,
+                              grade: nextGrade,
+                              condition: nextCond,
+                              placement: nextIsSlab ? 'display_case' : 'binder',
+                              reviewFlag: nextReviewFlag,
+                              reviewFlagDetail:
+                                nextReviewFlag === SLAB_GRADE_UNREADABLE_FLAG
+                                  ? 'Enter the slab grade before importing.'
+                                  : row.reviewFlag === SLAB_GRADE_UNREADABLE_FLAG
+                                  ? undefined
+                                  : row.reviewFlagDetail,
+                            });
+                          }}
                           className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border transition-colors ${
                             row.isSlab
                               ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)] border-[var(--pm-primary)]'
@@ -2295,6 +2594,12 @@ export default function BulkMediaImportView({
                         </button>
                       </div>
                     </div>
+
+                    {row.reviewFlag && row.reviewFlagDetail && (
+                      <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                        {row.reviewFlagDetail}
+                      </p>
+                    )}
 
                     {/* Identity inputs */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2">
@@ -2355,7 +2660,7 @@ export default function BulkMediaImportView({
                         <>
                           <input
                             type="text"
-                            placeholder="Grader (PSA)"
+                            placeholder="Grader"
                             value={row.grader}
                             onChange={(e) =>
                               updateStagedCard(row.uid, {
@@ -2367,15 +2672,26 @@ export default function BulkMediaImportView({
                           />
                           <input
                             type="text"
-                            placeholder="Grade (10)"
+                            placeholder="Grade *"
                             value={row.grade}
-                            onChange={(e) =>
+                            onChange={(e) => {
+                              const nextGrade = e.target.value;
+                              const clearMissingGradeFlag =
+                                nextGrade.trim().length > 0 &&
+                                row.reviewFlag === SLAB_GRADE_UNREADABLE_FLAG;
                               updateStagedCard(row.uid, {
-                                grade: e.target.value,
-                                condition: `${row.grader} ${e.target.value}`.trim(),
-                              })
-                            }
-                            className="lg:col-span-1 h-9 px-2 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs font-mono text-[var(--pm-ink)]"
+                                grade: nextGrade,
+                                condition: `${row.grader} ${nextGrade}`.trim(),
+                                ...(clearMissingGradeFlag
+                                  ? { reviewFlag: undefined, reviewFlagDetail: undefined }
+                                  : {}),
+                              });
+                            }}
+                            className={`lg:col-span-1 h-9 px-2 rounded-lg border bg-[var(--pm-surface-hover)] text-xs font-mono text-[var(--pm-ink)] ${
+                              !row.grade.trim()
+                                ? 'border-amber-400 dark:border-amber-600'
+                                : 'border-[var(--pm-border)]'
+                            }`}
                           />
                           <input
                             type="text"

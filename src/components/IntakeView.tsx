@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -35,6 +35,7 @@ import BulkIntakeWorkspace, { type BatchCardCreationItem } from './BulkIntakeWor
 
 import {
   getActiveIntakeModeForWorkspace,
+  hydrateMediaStagingSession,
   setActiveIntakeModeForWorkspace,
 } from '../utils/bulkMediaStaging';
 
@@ -69,10 +70,28 @@ export default function IntakeView({
   const [intakeMode, setIntakeModeState] = useState<'single' | 'media' | 'bulk'>(() =>
     getActiveIntakeModeForWorkspace(workspaceKey)
   );
+  const userPickedModeRef = useRef(false);
   const setIntakeMode = (nextMode: 'single' | 'media' | 'bulk') => {
+    userPickedModeRef.current = true;
     setIntakeModeState(nextMode);
     setActiveIntakeModeForWorkspace(workspaceKey, nextMode);
   };
+
+  // Restore Media Import tab automatically after reload if uncommitted staged rows exist in IndexedDB (Report #13 Task 2)
+  useEffect(() => {
+    let active = true;
+    userPickedModeRef.current = false;
+    setIntakeModeState(getActiveIntakeModeForWorkspace(workspaceKey));
+    void hydrateMediaStagingSession(workspaceKey).then((restored) => {
+      if (!active || userPickedModeRef.current) return;
+      if (restored.stagedCards.length > 0) {
+        setIntakeModeState('media');
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [workspaceKey]);
   const [isSlab, setIsSlab] = useState(false);
   const [name, setName] = useState('');
   const [nameJp, setNameJp] = useState('');

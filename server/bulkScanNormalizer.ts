@@ -40,12 +40,58 @@ export interface RawBulkScanCard {
 }
 
 /**
- * Exact conservative condition rule (bulk-scan only):
- * Matches explicit physical damage observed on the card itself.
- * Sleeve glare, toploader haze, binder plastic, or lighting uncertainty do NOT match.
+ * Exact conservative condition rule (bulk-scan ONLY — single-photo intake does not use this):
+ *
+ * Step 1: Strip suffix-negated compounds (e.g. "damage-free", "scratch-free", "wear-free").
+ * Step 2: Split condition_note into independent sub-clauses on punctuation
+ *         (`[.;!?\n,]+`) and contrast conjunctions (`but`, `however`, `except`, `although`, `though`).
+ * Step 3: Within each sub-clause, truncate anything from a negation trigger
+ *         (`no`, `not`, `without`, `zero`, `free of/from`, `lack/lacks/lacking`, `absent`, `never`, `none`)
+ *         to the end of that sub-clause so negated phrases (e.g. "no visible damage",
+ *         "no whitening or scratches", "without scratches") never trigger a defect match,
+ *         while a following contrast clause (e.g. "no scratches, but worn corners") still matches.
+ * Step 4: Test remaining non-negated text against CONCRETE_CARD_DAMAGE_REGEX using stem-based
+ *         defect patterns covering inflections ("whitened", "worn", "bending", "print lines",
+ *         "edgewear", "lightly played", etc.).
  */
+export const SUFFIX_NEGATION_REGEX = /\b[a-z]+[\s-]+free\b/gi;
+
+export const CLAUSE_SPLIT_REGEX =
+  /(?:[.;!?\n,]+|\b(?:but|however|except|although|though)\b)/i;
+
+export const PREFIX_NEGATION_REGEX =
+  /\b(?:no|not|without|zero|free\s+(?:of|from)|lack(?:s|ing)?|absent|never|none)\b/i;
+
 export const CONCRETE_CARD_DAMAGE_REGEX =
-  /\b(whitening|white\s+edge|edge\s*wear|corner\s*(?:wear|ding|whitening|damage|bend)|ding|dent|crease|creased|bend|bent|scratch|scratched|scratches|scuff|scuffed|tear|torn|rip|stain|stained|peel|peeling|silvering|chip|chipped|nick|nicked|surface\s*wear|play\s*wear|heavy\s*wear|warp|warped|damaged|damage|holo\s*scratch|print\s*line)\b/i;
+  /\b(?:whiten[a-z]*|white\s+edge[a-z]*|edge\s*wear(?:ing)?|edge\s*worn|worn|wear(?:ing)?|light(?:ly)?\s+play(?:ed)?|moderate(?:ly)?\s+play(?:ed)?|heav(?:y|ily)\s+play(?:ed)?|play(?:ed)?\s+wear|surface\s*wear|corner\s*(?:wear|worn|ding[a-z]*|whiten[a-z]*|damag[a-z]*|bend[a-z]*|bent|soft[a-z]*|fray[a-z]*)|ding[a-z]*|dent[a-z]*|creas[a-z]*|bend[a-z]*|bent|scratch[a-z]*|scuff[a-z]*|tear[a-z]*|torn|rip(?:ped|s|ping)?|stain[a-z]*|peel[a-z]*|silver(?:ing|ed)?|chip(?:ped|s|ping)?|nick(?:ed|s)?|warp(?:ed|ing|s)?|damag[a-z]*|holo\s*scratch[a-z]*|print\s*lines?|indent(?:s|ed|ation[a-z]*)?|cloud(?:ing|ed)|blemish[a-z]*|fray[a-z]*)\b/i;
+
+export function hasConcreteCardDamageEvidence(rawConditionNote?: string | null): boolean {
+  const note = (rawConditionNote || '').trim();
+  if (!note) return false;
+
+  // Step 1: Remove suffix-negated compounds like "damage-free", "scratch-free", "wear-free"
+  const withoutSuffixNegations = note.replace(SUFFIX_NEGATION_REGEX, ' ');
+
+  // Step 2: Split into independent clauses (punctuation or contrast conjunctions)
+  const clauses = withoutSuffixNegations.split(CLAUSE_SPLIT_REGEX);
+
+  for (const rawClause of clauses) {
+    const clause = rawClause.trim();
+    if (!clause) continue;
+
+    // Step 3: Truncate from first negation trigger to end of this clause
+    const negMatch = PREFIX_NEGATION_REGEX.exec(clause);
+    const nonNegated = negMatch ? clause.slice(0, negMatch.index).trim() : clause;
+    if (!nonNegated) continue;
+
+    // Step 4: Check non-negated text for concrete physical card defect stems
+    if (CONCRETE_CARD_DAMAGE_REGEX.test(nonNegated)) {
+      return true;
+    }
+  }
+
+  return false;
+}
 
 /**
  * Common official/fan set-code aliases mapped to TCGCSV abbreviations.
@@ -145,7 +191,8 @@ export function normalizeBulkScanCondition(
 ): { condition: string; adjustedFromLp: boolean } {
   const cleaned = (rawCondition || '').trim();
   if (isSlab) {
-    return { condition: cleaned || 'PSA 10', adjustedFromLp: false };
+    // Report #13 Task 4: Never invent "PSA 10" when a slab's grade/condition is unreadable or blank
+    return { condition: cleaned, adjustedFromLp: false };
   }
 
   const upper = cleaned.toUpperCase();
@@ -163,9 +210,7 @@ export function normalizeBulkScanCondition(
   }
 
   if (canonical === 'LP') {
-    const note = (rawConditionNote || '').trim();
-    const hasConcretePhysicalDamage = note.length > 0 && CONCRETE_CARD_DAMAGE_REGEX.test(note);
-    if (!hasConcretePhysicalDamage) {
+    if (!hasConcreteCardDamageEvidence(rawConditionNote)) {
       return { condition: 'NM', adjustedFromLp: true };
     }
   }

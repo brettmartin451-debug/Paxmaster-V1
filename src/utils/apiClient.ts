@@ -78,6 +78,13 @@ export async function authedApiFetch(
       headers: mergedHeaders,
     });
   } catch (err) {
+    if (restInit.signal?.aborted || (err as { name?: string })?.name === 'AbortError') {
+      const abortErr =
+        err instanceof Error && err.name === 'AbortError'
+          ? err
+          : Object.assign(new Error('Request aborted'), { name: 'AbortError' });
+      throw abortErr;
+    }
     console.error(`[API] Network error calling ${input}:`, err);
     throw new ApiClientError(
       formatUserFriendlyError(err, {
