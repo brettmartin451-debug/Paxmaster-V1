@@ -13,8 +13,10 @@ import {
   STANDARD_CONDITIONS,
   formatCurrency,
   formatSeriesId,
+  resolveCostBasisInput,
   todayISO,
 } from '../utils/catalogUtils';
+import { applyConditionMultiplier, getConditionMultiplier } from '../utils/cardVerification';
 import { type PricingRules, computeRuleAskingPrice } from '../utils/pricingRules';
 import {
   DEFAULT_CATEGORY_ID,
@@ -98,6 +100,13 @@ export default function IntakeView({
   const [priceError, setPriceError] = useState<string | null>(null);
   const [priceSuccessMsg, setPriceSuccessMsg] = useState<string | null>(null);
   const [priceFromTcgcsv, setPriceFromTcgcsv] = useState(false);
+  const [marketSourceFromFetch, setMarketSourceFromFetch] = useState(false);
+  const [lastFetchedMeta, setLastFetchedMeta] = useState<{
+    rawNmPrice: number;
+    productName: string;
+    subTypeName: string;
+  } | null>(null);
+  const [formValidationError, setFormValidationError] = useState<string | null>(null);
   const [ambiguousOptions, setAmbiguousOptions] = useState<{
     productName: string;
     reason: string;
@@ -225,26 +234,50 @@ export default function IntakeView({
       .slice(0, 50);
   }, [tcgcsvGroups, groupSearch, trimmedSetKey, setCode]);
 
-  const applyFetchedPrice = useCallback((price: number, productName: string, subTypeName: string) => {
-    const rounded = Math.round(price * 100) / 100;
-    const today = todayISO();
-    setMarketStr(rounded.toFixed(2));
-    setAskingTouched(false);
-    setPlacementTouched(false);
-    setMarketSource(`tcgcsv (TCGplayer mirror) ${today}`);
-    setPriceFromTcgcsv(true);
-    setAmbiguousOptions(null);
-    setPriceError(null);
-    setPriceSuccessMsg(
-      `Matched "${productName}" (${subTypeName}) → ${formatCurrency(rounded)} via tcgcsv.com`
-    );
-  }, []);
+  const applyFetchedPrice = useCallback(
+    (
+      rawNmPrice: number,
+      productName: string,
+      subTypeName: string,
+      override?: { condition?: string; isSlab?: boolean }
+    ) => {
+      const effectiveCondition = override?.condition ?? condition;
+      const effectiveIsSlab = override?.isSlab ?? isSlab;
+      const rawRounded = Math.round(rawNmPrice * 100) / 100;
+      const condInfo = getConditionMultiplier(effectiveCondition, {
+        isGradedSlab: effectiveIsSlab,
+      });
+      const adjusted = applyConditionMultiplier(rawNmPrice, effectiveCondition, {
+        isGradedSlab: effectiveIsSlab,
+      });
+      const today = todayISO();
+      const condPct = Math.round(condInfo.multiplier * 100);
+      setMarketStr(adjusted.toFixed(2));
+      setMarketSource(
+        condInfo.adjusted
+          ? `tcgcsv (TCGplayer mirror) ${today} (${condInfo.code} ${condPct}%)`
+          : `tcgcsv (TCGplayer mirror) ${today}`
+      );
+      setMarketSourceFromFetch(true);
+      setPriceFromTcgcsv(true);
+      setLastFetchedMeta({ rawNmPrice: rawRounded, productName, subTypeName });
+      setAmbiguousOptions(null);
+      setPriceError(null);
+      setPriceSuccessMsg(
+        condInfo.adjusted
+          ? `Matched "${productName}" (${subTypeName}) → ${formatCurrency(adjusted)} (${condInfo.code} ${condPct}% of ${formatCurrency(rawRounded)} NM) via tcgcsv.com`
+          : `Matched "${productName}" (${subTypeName}) → ${formatCurrency(adjusted)} via tcgcsv.com`
+      );
+    },
+    [condition, isSlab]
+  );
 
   const fetchPriceFromGroup = useCallback(
     async (
       groupId: number,
       categoryId: number,
-      cardInfo: { name: string; number: string; variant: string }
+      cardInfo: { name: string; number: string; variant: string },
+      override?: { condition?: string; isSlab?: boolean }
     ) => {
       setFetchingPrice(true);
       setPriceError(null);
@@ -289,7 +322,8 @@ export default function IntakeView({
         applyFetchedPrice(
           selection.row.marketPrice as number,
           product.name,
-          selection.row.subTypeName || 'Normal'
+          selection.row.subTypeName || 'Normal',
+          override
         );
       } catch (err) {
         setPriceError(formatUserFriendlyError(err, { action: 'Fetching market pricing' }));
@@ -400,7 +434,8 @@ export default function IntakeView({
       const stdMatch = STANDARD_CONDITIONS.find(
         (c) => c.toUpperCase() === (card.condition || '').toUpperCase()
       );
-      setCondition(stdMatch || 'NM');
+      const nextCondition = stdMatch || 'NM';
+      setCondition(nextCondition);
 
       // If this set is already mapped to a tcgcsv group, fetch its price automatically!
       const setKey = (card.set || '').trim();
@@ -413,7 +448,8 @@ export default function IntakeView({
             name: card.name,
             number: card.number || '',
             variant: card.variant || '',
-          }
+          },
+          { condition: nextCondition, isSlab: false }
         );
       } else if (setKey && (!card.language || card.language.toLowerCase() === 'english')) {
         // Open searchable set picker so user can confirm the group once
@@ -426,13 +462,28 @@ export default function IntakeView({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setFormValidationError(null);
     if (!name.trim()) return;
+
+    const costRes = resolveCostBasisInput(costBasisStr, basisNote);
+    if (!costRes.ok) {
+      setFormValidationError(costRes.error);
+      return;
+    }
+
+    const parsedMarketRaw = parseFloat(marketStr);
+    if (marketStr.trim() === '' || !Number.isFinite(parsedMarketRaw) || parsedMarketRaw < 0) {
+      setFormValidationError('Market price must be $0 or higher.');
+      return;
+    }
 
     const today = todayISO();
     const parsedAsking = parseFloat(effectiveAskingStr);
+    if (effectiveAskingStr.trim() !== '' && (!Number.isFinite(parsedAsking) || parsedAsking < 0)) {
+      setFormValidationError('Asking price cannot be negative.');
+      return;
+    }
     const finalAsking = Number.isFinite(parsedAsking) ? parsedAsking : computedAsking;
-    const parsedCost = costBasisStr.trim() === '' ? null : parseFloat(costBasisStr);
-    const finalCost = parsedCost !== null && Number.isFinite(parsedCost) ? parsedCost : null;
     const finalCondition = isSlab
       ? `${grader.trim()} ${grade.trim()}`.trim() || condition
       : condition;
@@ -447,16 +498,16 @@ export default function IntakeView({
       condition: finalCondition,
       status: 'in_stock',
       placement: effectivePlacement,
-      market: marketNum,
-      asking_price: finalAsking,
-      cost_basis: finalCost,
+      market: Math.round(parsedMarketRaw * 100) / 100,
+      asking_price: Math.round(finalAsking * 100) / 100,
+      cost_basis: costRes.costBasis,
       market_source:
         marketSource.trim() ||
         (priceFromTcgcsv ? `tcgcsv (TCGplayer mirror) ${today}` : 'Manual intake entry'),
       price_history: [
         {
           date: today,
-          market: marketNum,
+          market: Math.round(parsedMarketRaw * 100) / 100,
           src: priceFromTcgcsv ? 'tcgcsv' : 'intake',
         },
       ],
@@ -465,7 +516,7 @@ export default function IntakeView({
       sold_date: null,
       label_status: 'pending',
       label_batch: null,
-      basis_note: basisNote.trim() || (finalCost === null ? 'basis unknown' : null),
+      basis_note: costRes.basisNote,
       source_offer: sourceOffer.trim() || null,
       source_quote: sourceQuote.trim() || null,
     };
@@ -529,7 +580,10 @@ export default function IntakeView({
     setNotes('');
     setCopies(1);
     setMarketSource('');
+    setMarketSourceFromFetch(false);
     setPriceFromTcgcsv(false);
+    setLastFetchedMeta(null);
+    setFormValidationError(null);
     setPriceError(null);
     setPriceSuccessMsg(null);
     setAmbiguousOptions(null);
@@ -633,6 +687,7 @@ export default function IntakeView({
         <BulkIntakeWorkspace
           counters={counters}
           setMappings={setMappings}
+          pricingRules={pricingRules}
           onSaveSetMappings={onSaveSetMappings}
           onCreateCardsBatch={onCreateCardsBatch}
           onSelectCard={onSelectCard}
@@ -857,7 +912,17 @@ export default function IntakeView({
                 <button
                   key={cond}
                   type="button"
-                  onClick={() => setCondition(cond)}
+                  onClick={() => {
+                    setCondition(cond);
+                    if (lastFetchedMeta && priceFromTcgcsv) {
+                      applyFetchedPrice(
+                        lastFetchedMeta.rawNmPrice,
+                        lastFetchedMeta.productName,
+                        lastFetchedMeta.subTypeName,
+                        { condition: cond, isSlab: false }
+                      );
+                    }
+                  }}
                   className={`min-h-[44px] min-w-[60px] px-4 rounded-xl font-mono text-sm font-semibold border transition-colors ${
                     condition === cond
                       ? 'bg-[var(--pm-primary)] border-[var(--pm-primary)] text-[var(--pm-primary-fg)]'
@@ -1034,6 +1099,16 @@ export default function IntakeView({
             </div>
           )}
 
+          {formValidationError && (
+            <div
+              role="alert"
+              className="bg-red-50 dark:bg-red-950/35 border border-red-200 dark:border-red-900/60 rounded-xl px-3.5 py-2.5 flex items-start gap-2 text-xs text-red-800 dark:text-red-300 font-medium"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{formValidationError}</span>
+            </div>
+          )}
+
           {/* Price & Placement Inputs (Manual entry always works as fallback) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <label className="block">
@@ -1047,6 +1122,12 @@ export default function IntakeView({
                 onChange={(e) => {
                   setMarketStr(e.target.value);
                   setPriceFromTcgcsv(false);
+                  setLastFetchedMeta(null);
+                  setFormValidationError(null);
+                  if (marketSourceFromFetch) {
+                    setMarketSource('');
+                    setMarketSourceFromFetch(false);
+                  }
                 }}
                 placeholder="0.00"
                 className="mt-1.5 w-full h-12 px-3.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-base font-semibold text-[var(--pm-ink)] focus:outline-none focus:ring-2 focus:ring-[var(--pm-accent)]/30 focus:border-[var(--pm-accent)]"
@@ -1066,6 +1147,7 @@ export default function IntakeView({
                 onChange={(e) => {
                   setAskingTouched(true);
                   setAskingStr(e.target.value);
+                  setFormValidationError(null);
                 }}
                 placeholder="0.00"
                 className="mt-1.5 w-full h-12 px-3.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-base font-bold text-[var(--pm-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--pm-accent)]/30 focus:border-[var(--pm-accent)]"
@@ -1074,15 +1156,17 @@ export default function IntakeView({
 
             <label className="block">
               <span className="text-xs font-semibold text-[var(--pm-ink)]">
-                Cost Basis (optional)
+                Cost Basis (blank = $0 assumed)
               </span>
               <input
                 type="number"
                 step="0.01"
-                min="0"
                 value={costBasisStr}
-                onChange={(e) => setCostBasisStr(e.target.value)}
-                placeholder="Leave blank if unknown"
+                onChange={(e) => {
+                  setCostBasisStr(e.target.value);
+                  setFormValidationError(null);
+                }}
+                placeholder="Blank = $0 (assumed)"
                 className="mt-1.5 w-full h-12 px-3.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
               />
             </label>
@@ -1112,7 +1196,10 @@ export default function IntakeView({
             <input
               type="text"
               value={marketSource}
-              onChange={(e) => setMarketSource(e.target.value)}
+              onChange={(e) => {
+                setMarketSource(e.target.value);
+                setMarketSourceFromFetch(false);
+              }}
               placeholder="e.g. tcgcsv (TCGplayer mirror) YYYY-MM-DD"
               className="mt-1.5 w-full h-11 px-3.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
             />

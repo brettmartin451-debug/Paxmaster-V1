@@ -12,6 +12,106 @@ export const LOCAL_STORAGE_KEY = 'cardpax_catalog_v2_data';
 
 export const STANDARD_CONDITIONS = ['NM', 'LP', 'MP', 'HP', 'DMG'] as const;
 
+export const ASSUMED_ZERO_COST_BASIS_NOTE =
+  'No cost entered — recorded as $0 (assumed; not a documented purchase cost).';
+
+export type CostBasisResolution =
+  | {
+      ok: true;
+      costBasis: number;
+      basisNote: string | null;
+      isAssumedZero: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+const STRICT_NUMBER_PATTERN = /^[+-]?(\d+(\.\d*)?|\.\d+)$/;
+
+/**
+ * Parses and validates a cost basis input across Single Intake, Bulk Intake,
+ * Media Import, and the Edit modal:
+ * - Blank / cleared input -> cost_basis: 0 + automatic ASSUMED_ZERO_COST_BASIS_NOTE
+ * - Explicit "0" (or "0.00") -> documented $0, NO automatic assumed-zero note
+ * - Negative or non-numeric input -> rejected with a plain-language message
+ */
+export function resolveCostBasisInput(
+  rawCost: string,
+  rawBasisNote?: string | null
+): CostBasisResolution {
+  const trimmedCost = (rawCost ?? '').trim();
+  const trimmedNote = (rawBasisNote ?? '').trim();
+  const isLegacyUnknownNote = trimmedNote.toLowerCase() === 'basis unknown';
+
+  if (trimmedCost === '') {
+    let basisNote: string;
+    if (
+      !trimmedNote ||
+      isLegacyUnknownNote ||
+      trimmedNote === ASSUMED_ZERO_COST_BASIS_NOTE
+    ) {
+      basisNote = ASSUMED_ZERO_COST_BASIS_NOTE;
+    } else if (trimmedNote.includes(ASSUMED_ZERO_COST_BASIS_NOTE)) {
+      basisNote = trimmedNote;
+    } else {
+      basisNote = `${ASSUMED_ZERO_COST_BASIS_NOTE} (${trimmedNote})`;
+    }
+    return {
+      ok: true,
+      costBasis: 0,
+      basisNote,
+      isAssumedZero: true,
+    };
+  }
+
+  if (!STRICT_NUMBER_PATTERN.test(trimmedCost)) {
+    return {
+      ok: false,
+      error:
+        'Cost basis must be a valid dollar amount ($0 or higher), or left blank to record an assumed $0.',
+    };
+  }
+
+  const parsed = Number(trimmedCost);
+  if (!Number.isFinite(parsed)) {
+    return {
+      ok: false,
+      error:
+        'Cost basis must be a valid dollar amount ($0 or higher), or left blank to record an assumed $0.',
+    };
+  }
+
+  if (parsed < 0) {
+    return {
+      ok: false,
+      error:
+        'Cost basis cannot be negative. Enter $0 or a positive amount, or leave blank to record an assumed $0.',
+    };
+  }
+
+  const rounded = Math.round(parsed * 100) / 100;
+  const cleanedNote =
+    !trimmedNote || isLegacyUnknownNote || trimmedNote === ASSUMED_ZERO_COST_BASIS_NOTE
+      ? null
+      : trimmedNote;
+
+  return {
+    ok: true,
+    costBasis: rounded,
+    basisNote: cleanedNote,
+    isAssumedZero: false,
+  };
+}
+
+export function isValidOptionalNonNegativeInput(raw: string): boolean {
+  const trimmed = (raw ?? '').trim();
+  if (trimmed === '') return true;
+  if (!STRICT_NUMBER_PATTERN.test(trimmed)) return false;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed >= 0;
+}
+
 export const CORE_CARD_KEYS = new Set<string>([
   'id',
   'name',

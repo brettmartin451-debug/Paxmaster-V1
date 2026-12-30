@@ -21,11 +21,12 @@ import { formatUserFriendlyError } from '../utils/userErrors';
 import type { CardRecord, CatalogCounters } from '../types/catalog';
 import {
   STANDARD_CONDITIONS,
-  computeDefaultAskingPrice,
   formatCurrency,
   formatSeriesId,
+  resolveCostBasisInput,
   todayISO,
 } from '../utils/catalogUtils';
+import { type PricingRules, computeRuleAskingPrice } from '../utils/pricingRules';
 import {
   DEFAULT_CATEGORY_ID,
   type SetMappingMap,
@@ -37,7 +38,11 @@ import {
   selectPriceRowForCard,
   suggestGroupForSet,
 } from '../utils/tcgcsv';
-import { verifyCardViaServer } from '../utils/cardVerification';
+import {
+  applyConditionMultiplier,
+  getConditionMultiplier,
+  verifyCardViaServer,
+} from '../utils/cardVerification';
 import type { VisionIdentifiedCard } from './CardVisionScanner';
 
 export interface BatchCardCreationItem {
@@ -72,6 +77,10 @@ interface BulkDraftTab {
   sourceQuote: string;
   notes: string;
   priceFromTcgcsv: boolean;
+  marketSourceFromFetch?: boolean;
+  lastFetchedNmPrice?: number;
+  lastFetchedSourceName?: string;
+  lastFetchedMatchLabel?: string;
   photoPreview?: string;
   scanning?: boolean;
   scanError?: string | null;
@@ -97,6 +106,7 @@ interface SharedBatchDefaults {
 interface BulkIntakeWorkspaceProps {
   counters: CatalogCounters;
   setMappings: SetMappingMap;
+  pricingRules: PricingRules;
   onSaveSetMappings: (next: SetMappingMap) => void;
   onCreateCardsBatch: (items: BatchCardCreationItem[]) => void;
   onSelectCard: (cardId: string) => void;
@@ -190,26 +200,42 @@ function getDraftCounterKey(draft: BulkDraftTab): 'card_seq' | 'bin_seq' | 'slab
   return 'card_seq';
 }
 
+function getDraftCostValidation(draft: BulkDraftTab) {
+  return resolveCostBasisInput(draft.costBasisStr, draft.basisNote);
+}
+
 function isDraftReady(draft: BulkDraftTab): boolean {
   if (draft.scanning) return false;
   if (!draft.name.trim() || !draft.set.trim()) return false;
   if (draft.marketStr.trim() === '') return false;
   const m = parseFloat(draft.marketStr);
-  return Number.isFinite(m) && m >= 0;
+  if (!Number.isFinite(m) || m < 0) return false;
+  if (!getDraftCostValidation(draft).ok) return false;
+  if (draft.askingTouched && draft.askingStr.trim() !== '') {
+    const a = parseFloat(draft.askingStr);
+    if (!Number.isFinite(a) || a < 0) return false;
+  }
+  return true;
 }
 
 function buildCardRecordFromDraft(
   draft: BulkDraftTab,
   assignedId: string,
-  today: string
+  today: string,
+  pricingRules: PricingRules
 ): CardRecord {
-  const marketNum = getDraftMarketNum(draft);
+  const marketNum = Math.round(getDraftMarketNum(draft) * 100) / 100;
   const isBin = !draft.isSlab && marketNum < 1.0;
-  const computedAsking = computeDefaultAskingPrice(marketNum, isBin);
+  const costRes = getDraftCostValidation(draft);
+  const finalCost = costRes.ok ? costRes.costBasis : 0;
+  const finalBasisNote = costRes.ok ? costRes.basisNote : null;
+  const costForPricing = draft.costBasisStr.trim() === '' ? null : finalCost;
+  const computedAsking = computeRuleAskingPrice(marketNum, isBin, costForPricing, pricingRules);
   const parsedAsking = draft.askingTouched ? parseFloat(draft.askingStr) : computedAsking;
-  const finalAsking = Number.isFinite(parsedAsking) ? parsedAsking : computedAsking;
-  const parsedCost = draft.costBasisStr.trim() === '' ? null : parseFloat(draft.costBasisStr);
-  const finalCost = parsedCost !== null && Number.isFinite(parsedCost) ? parsedCost : null;
+  const finalAsking =
+    Number.isFinite(parsedAsking) && parsedAsking >= 0
+      ? Math.round(parsedAsking * 100) / 100
+      : computedAsking;
   const finalCondition = draft.isSlab
     ? `${draft.grader.trim()} ${draft.grade.trim()}`.trim() || draft.condition
     : draft.condition;
@@ -249,7 +275,7 @@ function buildCardRecordFromDraft(
     sold_date: null,
     label_status: 'pending',
     label_batch: null,
-    basis_note: draft.basisNote.trim() || (finalCost === null ? 'basis unknown' : null),
+    basis_note: finalBasisNote,
     source_offer: draft.sourceOffer.trim() || null,
     source_quote: draft.sourceQuote.trim() || null,
   };
@@ -275,6 +301,7 @@ function buildCardRecordFromDraft(
 export default function BulkIntakeWorkspace({
   counters,
   setMappings,
+  pricingRules,
   onSaveSetMappings,
   onCreateCardsBatch,
   onSelectCard,
@@ -349,7 +376,10 @@ export default function BulkIntakeWorkspace({
     []
   );
 
-  // Compute projected sequential IDs across all open tabs in tab order
+  const readyTabs = useMemo(() => tabs.filter(isDraftReady), [tabs]);
+
+  // Project sequential IDs strictly over ready tabs in tab order so every displayed ID
+  // matches the exact ID assigned by "Add All Ready". Unready tabs do not reserve IDs.
   const projectedIds = useMemo(() => {
     const running = {
       card_seq: counters.card_seq,
@@ -357,16 +387,14 @@ export default function BulkIntakeWorkspace({
       slab_seq: counters.slab_seq,
     };
     const map = new Map<string, { id: string; counterKey: 'card_seq' | 'bin_seq' | 'slab_seq' }>();
-    for (const tab of tabs) {
+    for (const tab of readyTabs) {
       const key = getDraftCounterKey(tab);
       running[key] += 1;
       const prefix = key === 'slab_seq' ? 'SLB' : key === 'bin_seq' ? 'BIN' : 'CPX';
       map.set(tab.tabId, { id: formatSeriesId(prefix, running[key]), counterKey: key });
     }
     return map;
-  }, [tabs, counters]);
-
-  const readyTabs = useMemo(() => tabs.filter(isDraftReady), [tabs]);
+  }, [readyTabs, counters]);
 
   const ensureGroupsLoaded = useCallback(async (): Promise<TcgcsvGroup[]> => {
     if (tcgcsvGroups.length > 0) return tcgcsvGroups;
@@ -424,22 +452,36 @@ export default function BulkIntakeWorkspace({
           res.marketPrice !== null &&
           res.marketPrice > 0
         ) {
-          const rounded = Math.round(res.marketPrice * 100) / 100;
+          const rawRounded = Math.round(res.marketPrice * 100) / 100;
           const srcName = res.source === 'None' ? 'Market Feed' : res.source;
-          updateTab(tab.tabId, (t) => ({
-            ...t,
-            fetchingPrice: false,
-            marketStr: rounded.toFixed(2),
-            askingTouched: false,
-            placementTouched: false,
-            marketSource: `${srcName} Market Price ${today}`,
-            priceFromTcgcsv: srcName === 'TCGplayer',
-            ambiguousOptions: null,
-            priceError: null,
-            priceSuccessMsg: `Matched on ${srcName}: "${res.matchedTitle || t.name}"${
+          updateTab(tab.tabId, (t) => {
+            const condInfo = getConditionMultiplier(t.condition, { isGradedSlab: t.isSlab });
+            const adjusted = applyConditionMultiplier(res.marketPrice as number, t.condition, {
+              isGradedSlab: t.isSlab,
+            });
+            const condPct = Math.round(condInfo.multiplier * 100);
+            const matchLabel = `"${res.matchedTitle || t.name}"${
               res.matchedFinish ? ` (${res.matchedFinish})` : ''
-            } → ${formatCurrency(rounded)}`,
-          }));
+            }`;
+            return {
+              ...t,
+              fetchingPrice: false,
+              marketStr: adjusted.toFixed(2),
+              marketSource: condInfo.adjusted
+                ? `${srcName} Market Price ${today} (${condInfo.code} ${condPct}%)`
+                : `${srcName} Market Price ${today}`,
+              marketSourceFromFetch: true,
+              lastFetchedNmPrice: rawRounded,
+              lastFetchedSourceName: srcName,
+              lastFetchedMatchLabel: matchLabel,
+              priceFromTcgcsv: srcName === 'TCGplayer',
+              ambiguousOptions: null,
+              priceError: null,
+              priceSuccessMsg: condInfo.adjusted
+                ? `Matched on ${srcName}: ${matchLabel} → ${formatCurrency(adjusted)} (${condInfo.code} ${condPct}% of ${formatCurrency(rawRounded)} NM)`
+                : `Matched on ${srcName}: ${matchLabel} → ${formatCurrency(adjusted)}`,
+            };
+          });
           return;
         }
 
@@ -536,22 +578,35 @@ export default function BulkIntakeWorkspace({
           return;
         }
 
-        const rounded = Math.round((selection.row.marketPrice as number) * 100) / 100;
+        const rawNm = selection.row.marketPrice as number;
+        const rawRounded = Math.round(rawNm * 100) / 100;
         const today = todayISO();
-        updateTab(tab.tabId, (t) => ({
-          ...t,
-          fetchingPrice: false,
-          marketStr: rounded.toFixed(2),
-          askingTouched: false,
-          placementTouched: false,
-          marketSource: `TCGplayer Market Price ${today}`,
-          priceFromTcgcsv: true,
-          ambiguousOptions: null,
-          priceError: null,
-          priceSuccessMsg: `Matched on TCGplayer: "${product.name}" (${selection.row.subTypeName || 'Normal'}) → ${formatCurrency(
-            rounded
-          )}`,
-        }));
+        const matchLabel = `"${product.name}" (${selection.row.subTypeName || 'Normal'})`;
+        updateTab(tab.tabId, (t) => {
+          const condInfo = getConditionMultiplier(t.condition, { isGradedSlab: t.isSlab });
+          const adjusted = applyConditionMultiplier(rawNm, t.condition, {
+            isGradedSlab: t.isSlab,
+          });
+          const condPct = Math.round(condInfo.multiplier * 100);
+          return {
+            ...t,
+            fetchingPrice: false,
+            marketStr: adjusted.toFixed(2),
+            marketSource: condInfo.adjusted
+              ? `TCGplayer Market Price ${today} (${condInfo.code} ${condPct}%)`
+              : `TCGplayer Market Price ${today}`,
+            marketSourceFromFetch: true,
+            lastFetchedNmPrice: rawRounded,
+            lastFetchedSourceName: 'TCGplayer',
+            lastFetchedMatchLabel: matchLabel,
+            priceFromTcgcsv: true,
+            ambiguousOptions: null,
+            priceError: null,
+            priceSuccessMsg: condInfo.adjusted
+              ? `Matched on TCGplayer: ${matchLabel} → ${formatCurrency(adjusted)} (${condInfo.code} ${condPct}% of ${formatCurrency(rawRounded)} NM)`
+              : `Matched on TCGplayer: ${matchLabel} → ${formatCurrency(adjusted)}`,
+          };
+        });
       } catch {
         // If tcgcsv fails, seamlessly continue through the 7-source waterfall!
         await fetchPriceViaWaterfall(tab);
@@ -830,7 +885,7 @@ export default function BulkIntakeWorkspace({
       const prefix = key === 'slab_seq' ? 'SLB' : key === 'bin_seq' ? 'BIN' : 'CPX';
       const assignedId = formatSeriesId(prefix, running[key]);
       return {
-        card: buildCardRecordFromDraft(draft, assignedId, today),
+        card: buildCardRecordFromDraft(draft, assignedId, today, pricingRules),
         counterKey: key,
       };
     });
@@ -854,9 +909,23 @@ export default function BulkIntakeWorkspace({
   if (!activeTab) return null;
 
   const activeProjected = projectedIds.get(activeTab.tabId);
+  const activeSingleKey = getDraftCounterKey(activeTab);
+  const activeSinglePrefix =
+    activeSingleKey === 'slab_seq' ? 'SLB' : activeSingleKey === 'bin_seq' ? 'BIN' : 'CPX';
+  const activeSingleCommitId = formatSeriesId(activeSinglePrefix, counters[activeSingleKey] + 1);
+  const activeCostValidation = getDraftCostValidation(activeTab);
   const activeMarketNum = getDraftMarketNum(activeTab);
   const activeIsBin = !activeTab.isSlab && activeTab.marketStr.trim() !== '' && activeMarketNum < 1.0;
-  const activeComputedAsking = computeDefaultAskingPrice(activeMarketNum, activeIsBin);
+  const activeCostForPricing =
+    activeTab.costBasisStr.trim() !== '' && activeCostValidation.ok
+      ? activeCostValidation.costBasis
+      : null;
+  const activeComputedAsking = computeRuleAskingPrice(
+    activeMarketNum,
+    activeIsBin,
+    activeCostForPricing,
+    pricingRules
+  );
   const activeAskingStr = activeTab.askingTouched
     ? activeTab.askingStr
     : activeTab.marketStr.trim() === ''
@@ -1246,8 +1315,10 @@ export default function BulkIntakeWorkspace({
                       {tab.name.trim() || `Card #${idx + 1}`}
                     </div>
                     <div className="font-mono text-[10px] text-[var(--pm-ink-subtle)] tabular-nums truncate">
-                      {proj?.id}
-                      {tab.marketStr ? ` · $${parseFloat(tab.marketStr).toFixed(2)}` : ''}
+                      {proj ? proj.id : 'Pending ID'}
+                      {tab.marketStr && Number.isFinite(parseFloat(tab.marketStr))
+                        ? ` · $${parseFloat(tab.marketStr).toFixed(2)}`
+                        : ''}
                     </div>
                   </div>
                 </div>
@@ -1281,13 +1352,15 @@ export default function BulkIntakeWorkspace({
         <div className="px-5 py-3 bg-[var(--pm-surface-muted)]/70 border-b border-[var(--pm-border-subtle)] flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs">
             <span className="font-mono font-bold text-[var(--pm-accent)] bg-[var(--pm-surface)] border border-[var(--pm-border)] px-2.5 py-1 rounded-lg">
-              {activeProjected?.id}
+              {activeProjected ? activeProjected.id : 'Pending ID'}
             </span>
             <span className="font-semibold text-[var(--pm-ink)]">
               Working Tab {activeIndex + 1} of {tabs.length}
             </span>
             {isDraftReady(activeTab) ? (
               <span className="text-emerald-700 dark:text-emerald-400 font-semibold">· Ready to add</span>
+            ) : !activeCostValidation.ok ? (
+              <span className="text-red-700 dark:text-red-400 font-semibold">· Fix invalid cost basis</span>
             ) : (
               <span className="text-amber-700 dark:text-amber-400">· Fill Name, Set &amp; Market</span>
             )}
@@ -1408,7 +1481,36 @@ export default function BulkIntakeWorkspace({
                   <button
                     key={cond}
                     type="button"
-                    onClick={() => updateTab(activeTab.tabId, (t) => ({ ...t, condition: cond }))}
+                    onClick={() =>
+                      updateTab(activeTab.tabId, (t) => {
+                        if (
+                          t.marketSourceFromFetch &&
+                          typeof t.lastFetchedNmPrice === 'number' &&
+                          t.lastFetchedNmPrice > 0
+                        ) {
+                          const condInfo = getConditionMultiplier(cond, { isGradedSlab: false });
+                          const adjusted = applyConditionMultiplier(t.lastFetchedNmPrice, cond, {
+                            isGradedSlab: false,
+                          });
+                          const condPct = Math.round(condInfo.multiplier * 100);
+                          const srcName = t.lastFetchedSourceName || 'TCGplayer';
+                          const today = todayISO();
+                          const matchLabel = t.lastFetchedMatchLabel || `"${t.name}"`;
+                          return {
+                            ...t,
+                            condition: cond,
+                            marketStr: adjusted.toFixed(2),
+                            marketSource: condInfo.adjusted
+                              ? `${srcName} Market Price ${today} (${condInfo.code} ${condPct}%)`
+                              : `${srcName} Market Price ${today}`,
+                            priceSuccessMsg: condInfo.adjusted
+                              ? `Matched on ${srcName}: ${matchLabel} → ${formatCurrency(adjusted)} (${condInfo.code} ${condPct}% of ${formatCurrency(t.lastFetchedNmPrice)} NM)`
+                              : `Matched on ${srcName}: ${matchLabel} → ${formatCurrency(adjusted)}`,
+                          };
+                        }
+                        return { ...t, condition: cond };
+                      })
+                    }
                     className={`min-h-[36px] min-w-[46px] px-2.5 rounded-lg font-mono text-xs font-semibold border transition-colors ${
                       activeTab.condition === cond
                         ? 'bg-[var(--pm-primary)] border-[var(--pm-primary)] text-[var(--pm-primary-fg)]'
@@ -1644,19 +1746,34 @@ export default function BulkIntakeWorkspace({
                       key={opt.subTypeName}
                       type="button"
                       onClick={() => {
-                        const rounded = Math.round(opt.marketPrice * 100) / 100;
+                        const rawRounded = Math.round(opt.marketPrice * 100) / 100;
                         const today = todayISO();
-                        updateTab(activeTab.tabId, (t) => ({
-                          ...t,
-                          marketStr: rounded.toFixed(2),
-                          askingTouched: false,
-                          placementTouched: false,
-                          marketSource: `tcgcsv (TCGplayer mirror) ${today}`,
-                          priceFromTcgcsv: true,
-                          ambiguousOptions: null,
-                          priceError: null,
-                          priceSuccessMsg: `Selected ${opt.subTypeName} → ${formatCurrency(rounded)}`,
-                        }));
+                        updateTab(activeTab.tabId, (t) => {
+                          const condInfo = getConditionMultiplier(t.condition, {
+                            isGradedSlab: t.isSlab,
+                          });
+                          const adjusted = applyConditionMultiplier(opt.marketPrice, t.condition, {
+                            isGradedSlab: t.isSlab,
+                          });
+                          const condPct = Math.round(condInfo.multiplier * 100);
+                          return {
+                            ...t,
+                            marketStr: adjusted.toFixed(2),
+                            marketSource: condInfo.adjusted
+                              ? `tcgcsv (TCGplayer mirror) ${today} (${condInfo.code} ${condPct}%)`
+                              : `tcgcsv (TCGplayer mirror) ${today}`,
+                            marketSourceFromFetch: true,
+                            lastFetchedNmPrice: rawRounded,
+                            lastFetchedSourceName: 'TCGplayer',
+                            lastFetchedMatchLabel: `${opt.subTypeName}`,
+                            priceFromTcgcsv: true,
+                            ambiguousOptions: null,
+                            priceError: null,
+                            priceSuccessMsg: condInfo.adjusted
+                              ? `Selected ${opt.subTypeName} → ${formatCurrency(adjusted)} (${condInfo.code} ${condPct}% of ${formatCurrency(rawRounded)} NM)`
+                              : `Selected ${opt.subTypeName} → ${formatCurrency(adjusted)}`,
+                          };
+                        });
                       }}
                       className="min-h-[36px] px-3 rounded-lg bg-[var(--pm-surface)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] border border-amber-300 dark:border-amber-700/70 text-xs font-semibold text-[var(--pm-ink)] flex items-center gap-1.5"
                     >
@@ -1678,6 +1795,15 @@ export default function BulkIntakeWorkspace({
                 {activeTab.priceError}
               </div>
             )}
+            {!activeCostValidation.ok && (
+              <div
+                role="alert"
+                className="bg-red-50 dark:bg-red-950/35 border border-red-200 dark:border-red-900/60 rounded-xl px-3 py-2 text-xs text-red-800 dark:text-red-300 font-medium flex items-center gap-1.5"
+              >
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>{activeCostValidation.error}</span>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
               <label className="block">
@@ -1688,11 +1814,23 @@ export default function BulkIntakeWorkspace({
                   min="0"
                   value={activeTab.marketStr}
                   onChange={(e) =>
-                    updateTab(activeTab.tabId, (t) => ({
-                      ...t,
-                      marketStr: e.target.value,
-                      priceFromTcgcsv: false,
-                    }))
+                    updateTab(activeTab.tabId, (t) => {
+                      const wasFetched =
+                        t.marketSourceFromFetch ||
+                        t.priceFromTcgcsv ||
+                        /market price|tcgcsv|tcgplayer|pricecharting|pokemontcg|tcgdex|limitless/i.test(
+                          t.marketSource
+                        );
+                      return {
+                        ...t,
+                        marketStr: e.target.value,
+                        priceFromTcgcsv: false,
+                        marketSourceFromFetch: false,
+                        lastFetchedNmPrice: undefined,
+                        marketSource: wasFetched ? '' : t.marketSource,
+                        priceSuccessMsg: wasFetched ? null : t.priceSuccessMsg,
+                      };
+                    })
                   }
                   placeholder="0.00"
                   className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm font-semibold text-[var(--pm-ink)]"
@@ -1719,17 +1857,22 @@ export default function BulkIntakeWorkspace({
               </label>
 
               <label className="block">
-                <span className="text-xs font-semibold text-[var(--pm-ink)]">Cost Basis ($)</span>
+                <span className="text-xs font-semibold text-[var(--pm-ink)]">
+                  Cost Basis (blank = $0)
+                </span>
                 <input
                   type="number"
                   step="0.01"
-                  min="0"
                   value={activeTab.costBasisStr}
                   onChange={(e) =>
                     updateTab(activeTab.tabId, (t) => ({ ...t, costBasisStr: e.target.value }))
                   }
-                  placeholder="Optional"
-                  className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
+                  placeholder="Blank = $0 (assumed)"
+                  className={`mt-1 w-full h-11 px-3 rounded-xl border bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)] ${
+                    !activeCostValidation.ok
+                      ? 'border-red-400 dark:border-red-700'
+                      : 'border-[var(--pm-border)]'
+                  }`}
                 />
               </label>
 
@@ -1797,7 +1940,7 @@ export default function BulkIntakeWorkspace({
                 className="min-h-[44px] px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-40 text-[var(--pm-primary-fg)] text-sm font-semibold flex items-center gap-1.5"
               >
                 <PlusCircle className="w-4 h-4" />
-                Add {activeProjected?.id} Only
+                {isDraftReady(activeTab) ? `Add ${activeSingleCommitId} Only` : 'Add This Tab Only'}
               </button>
               <button
                 type="button"

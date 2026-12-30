@@ -114,6 +114,7 @@ import type {
   SessionSaleItem,
 } from './types/catalog';
 import {
+  ASSUMED_ZERO_COST_BASIS_NOTE,
   LOCAL_STORAGE_KEY,
   computeCatalogVerificationMetrics,
   formatCurrency,
@@ -2137,7 +2138,15 @@ export default function App() {
   }, []);
 
   const handleCreateCard = useCallback(
-    (newCard: CardRecord, counterKey: 'card_seq' | 'bin_seq' | 'slab_seq') => {
+    (rawCard: CardRecord, counterKey: 'card_seq' | 'bin_seq' | 'slab_seq') => {
+      const newCard: CardRecord =
+        activeRole === 'assistant'
+          ? {
+              ...rawCard,
+              cost_basis: 0,
+              basis_note: rawCard.basis_note?.trim() || ASSUMED_ZERO_COST_BASIS_NOTE,
+            }
+          : rawCard;
       const current = catalogRef.current;
       const nextCounters = current
         ? {
@@ -2161,7 +2170,7 @@ export default function App() {
       });
       showToast(`Created ${newCard.id} — ${newCard.name}`);
     },
-    [updateCatalog, showToast, runCloudWrite]
+    [activeRole, updateCatalog, showToast, runCloudWrite]
   );
 
   const handleCreateCardsBatch = useCallback(
@@ -2174,7 +2183,15 @@ export default function App() {
           nextCounters[item.counterKey] += 1;
         }
       }
-      const createdCards = items.map((i) => i.card);
+      const createdCards = items.map((i) =>
+        activeRole === 'assistant'
+          ? {
+              ...i.card,
+              cost_basis: 0,
+              basis_note: i.card.basis_note?.trim() || ASSUMED_ZERO_COST_BASIS_NOTE,
+            }
+          : i.card
+      );
       updateCatalog((prev) => {
         const updatedCounters = { ...prev.counters };
         for (const item of items) {
@@ -2194,7 +2211,7 @@ export default function App() {
       });
       showToast(`Added ${items.length} ${items.length === 1 ? 'card' : 'cards'} to inventory`);
     },
-    [updateCatalog, showToast, runCloudWrite]
+    [activeRole, updateCatalog, showToast, runCloudWrite]
   );
 
   const handleRepriceAndQueueLabel = useCallback(

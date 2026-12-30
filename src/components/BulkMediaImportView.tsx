@@ -25,11 +25,17 @@ import {
   STANDARD_CONDITIONS,
   formatCurrency,
   formatSeriesId,
+  resolveCostBasisInput,
   todayISO,
 } from '../utils/catalogUtils';
 import { type PricingRules, computeRuleAskingPrice } from '../utils/pricingRules';
 import type { SetMappingMap } from '../utils/tcgcsv';
-import { verifyCardViaServer, verificationSourceToSrcTag } from '../utils/cardVerification';
+import {
+  applyConditionMultiplier,
+  getConditionMultiplier,
+  verifyCardViaServer,
+  verificationSourceToSrcTag,
+} from '../utils/cardVerification';
 import { authedApiFetch } from '../utils/apiClient';
 import { formatUserFriendlyError } from '../utils/userErrors';
 import {
@@ -108,6 +114,9 @@ interface StagedImportCard {
   placement: 'display_case' | 'binder' | 'bulk_bin';
   basisNote: string;
   marketSource: string;
+  marketSourceFromFetch?: boolean;
+  lastFetchedNmPrice?: number;
+  lastFetchedSourceHint?: string;
   priceStatus: 'idle' | 'loading' | 'priced' | 'not_found';
   priceHint?: string;
 }
@@ -220,6 +229,7 @@ export default function BulkMediaImportView({
   const [zoomCard, setZoomCard] = useState<{ title: string; subtitle: string; url: string } | null>(
     null
   );
+  const [unpricedConfirmRows, setUnpricedConfirmRows] = useState<StagedImportCard[] | null>(null);
   const [importBanner, setImportBanner] = useState<{
     count: number;
     firstId: string;
@@ -627,15 +637,23 @@ export default function BulkMediaImportView({
         if (!mountedRef.current) return;
 
         if (typeof result.marketPrice === 'number' && result.marketPrice > 0) {
-          const marketVal = Number(result.marketPrice.toFixed(2));
-          const isBin = !row.isSlab && marketVal < 1.0;
-          const costNum = parseNonNegNumber(row.costBasisStr);
-          const suggestedAsking = computeRuleAskingPrice(marketVal, isBin, costNum, pricingRules);
+          const rawNmRounded = Number(result.marketPrice.toFixed(2));
           const srcTag = verificationSourceToSrcTag(result.source, 'tcgcsv');
+          const baseHint = result.source !== 'None' ? result.source : 'Live market';
 
           setStagedCards((prev) =>
             prev.map((item) => {
               if (item.uid !== row.uid) return item;
+              const condInfo = getConditionMultiplier(item.condition, {
+                isGradedSlab: item.isSlab,
+              });
+              const marketVal = applyConditionMultiplier(result.marketPrice as number, item.condition, {
+                isGradedSlab: item.isSlab,
+              });
+              const isBin = !item.isSlab && marketVal < 1.0;
+              const costNum = parseNonNegNumber(item.costBasisStr);
+              const suggestedAsking = computeRuleAskingPrice(marketVal, isBin, costNum, pricingRules);
+              const condPct = Math.round(condInfo.multiplier * 100);
               return {
                 ...item,
                 set: item.set || result.matchedSet || '',
@@ -648,9 +666,16 @@ export default function BulkMediaImportView({
                   ? String(suggestedAsking)
                   : '',
                 placement: isBin ? 'bulk_bin' : item.placement,
-                marketSource: srcTag,
+                marketSource: condInfo.adjusted
+                  ? `${srcTag} (${condInfo.code} ${condPct}%)`
+                  : srcTag,
+                marketSourceFromFetch: true,
+                lastFetchedNmPrice: rawNmRounded,
+                lastFetchedSourceHint: baseHint,
                 priceStatus: 'priced',
-                priceHint: result.source !== 'None' ? result.source : 'Live market',
+                priceHint: condInfo.adjusted
+                  ? `${baseHint} (${condInfo.code} ${condPct}% of ${formatCurrency(rawNmRounded)} NM)`
+                  : baseHint,
               };
             })
           );
@@ -704,11 +729,43 @@ export default function BulkMediaImportView({
   }, [autoPricing, priceSingleRow, stagedCards]);
 
   const handleApplyLotDefaults = useCallback(() => {
+    if (lotCostBasis.trim() !== '') {
+      const lotCostCheck = resolveCostBasisInput(lotCostBasis, lotBasisNote);
+      if (!lotCostCheck.ok) {
+        setScanError(lotCostCheck.error);
+        return;
+      }
+    }
+    setScanError(null);
     setStagedCards((prev) =>
       prev.map((row) => {
         if (!row.selected) return row;
         const next = { ...row };
-        if (lotCondition && !row.isSlab) next.condition = lotCondition;
+        if (lotCondition && !row.isSlab) {
+          next.condition = lotCondition;
+          if (
+            next.marketSourceFromFetch &&
+            typeof next.lastFetchedNmPrice === 'number' &&
+            next.lastFetchedNmPrice > 0
+          ) {
+            const condInfo = getConditionMultiplier(lotCondition, { isGradedSlab: false });
+            const adjusted = applyConditionMultiplier(next.lastFetchedNmPrice, lotCondition, {
+              isGradedSlab: false,
+            });
+            const condPct = Math.round(condInfo.multiplier * 100);
+            next.marketStr = adjusted.toFixed(2);
+            const baseHint = next.lastFetchedSourceHint || 'Live market';
+            next.priceHint = condInfo.adjusted
+              ? `${baseHint} (${condInfo.code} ${condPct}% of ${formatCurrency(next.lastFetchedNmPrice)} NM)`
+              : baseHint;
+            if (!next.askingTouched) {
+              const isBin = adjusted < 1.0;
+              const costNum = parseNonNegNumber(next.costBasisStr);
+              const target = computeRuleAskingPrice(adjusted, isBin, costNum, pricingRules);
+              next.askingStr = target > 0 ? String(target) : '';
+            }
+          }
+        }
         if (lotPlacement) next.placement = lotPlacement;
         if (lotCostBasis.trim() !== '') {
           next.costBasisStr = lotCostBasis.trim();
@@ -780,6 +837,15 @@ export default function BulkMediaImportView({
     [stagedCards]
   );
 
+  const unpricedSelectedCards = useMemo(
+    () =>
+      selectedCards.filter((row) => {
+        const m = parseNonNegNumber(row.marketStr);
+        return m === null || m <= 0;
+      }),
+    [selectedCards]
+  );
+
   const summaryStats = useMemo(() => {
     let marketTotal = 0;
     let askingTotal = 0;
@@ -803,8 +869,29 @@ export default function BulkMediaImportView({
     return { marketTotal, askingTotal, cpxCount, binCount, slabCount };
   }, [pricingRules, selectedCards]);
 
-  const handleImportSelected = useCallback(() => {
+  const executeImportSelected = useCallback(() => {
     if (selectedCards.length === 0) return;
+
+    // Validate all cost bases before committing any card
+    const invalidCostRows: string[] = [];
+    for (const row of selectedCards) {
+      const check = resolveCostBasisInput(row.costBasisStr, row.basisNote);
+      if (!check.ok) {
+        invalidCostRows.push(`${row.name.trim() || row.sourceBadge} ("${row.costBasisStr}")`);
+      }
+    }
+    if (invalidCostRows.length > 0) {
+      setScanError(
+        `Fix invalid or negative Cost Basis before importing: ${invalidCostRows.slice(0, 4).join(', ')}${
+          invalidCostRows.length > 4 ? ` (+${invalidCostRows.length - 4} more)` : ''
+        }. Enter $0 or a positive amount, or leave blank for assumed $0.`
+      );
+      setUnpricedConfirmRows(null);
+      return;
+    }
+
+    setScanError(null);
+    setUnpricedConfirmRows(null);
 
     let nextCardSeq = counters.card_seq;
     let nextBinSeq = counters.bin_seq;
@@ -813,7 +900,10 @@ export default function BulkMediaImportView({
 
     const batchItems: BatchCardCreationItem[] = selectedCards.map((row) => {
       const marketNum = parseNonNegNumber(row.marketStr) ?? 0;
-      const costNum = parseNonNegNumber(row.costBasisStr);
+      const costRes = resolveCostBasisInput(row.costBasisStr, row.basisNote);
+      const finalCost = costRes.ok ? costRes.costBasis : 0;
+      const finalBasisNote = costRes.ok ? costRes.basisNote : null;
+      const costForPricing = row.costBasisStr.trim() === '' ? null : finalCost;
       const isBin = !row.isSlab && row.marketStr.trim() !== '' && marketNum < 1.0;
 
       let id: string;
@@ -834,7 +924,7 @@ export default function BulkMediaImportView({
 
       const askingVal =
         parseNonNegNumber(row.askingStr) ??
-        computeRuleAskingPrice(marketNum, isBin, costNum, pricingRules);
+        computeRuleAskingPrice(marketNum, isBin, costForPricing, pricingRules);
 
       const srcLabel = row.marketSource || (marketNum > 0 ? 'bulk_import' : '');
       const card: CardRecord = {
@@ -843,7 +933,7 @@ export default function BulkMediaImportView({
         name_jp: row.nameJp.trim() || null,
         language: row.language.trim() || 'English',
         set: row.set.trim() || 'Unknown Set',
-        set_code: row.setCode.trim() || null,
+        set_code: row.setCode.trim() ? row.setCode.trim().toUpperCase() : null,
         number: row.number.trim() || null,
         variant: row.variant.trim() || null,
         condition: row.isSlab
@@ -853,7 +943,7 @@ export default function BulkMediaImportView({
         placement: isBin ? 'bulk_bin' : row.placement || 'binder',
         market: Number(marketNum.toFixed(2)),
         asking_price: Number(askingVal.toFixed(2)),
-        cost_basis: costNum !== null ? Number(costNum.toFixed(2)) : null,
+        cost_basis: finalCost,
         market_source: srcLabel || null,
         price_history:
           marketNum > 0
@@ -861,14 +951,14 @@ export default function BulkMediaImportView({
             : [],
         date_added: today,
         label_status: 'pending',
-        basis_note: row.basisNote.trim() || null,
+        basis_note: finalBasisNote,
         notes: row.conditionNote.trim() || null,
       };
 
       if (row.isSlab) {
         card.grader = row.grader.trim() || null;
         card.grade = row.grade.trim() || null;
-        if (row.cert.trim()) card.cert = row.cert.trim();
+        card.cert = row.cert.trim() || null;
       }
 
       return { card, counterKey };
@@ -885,6 +975,35 @@ export default function BulkMediaImportView({
       firstName: batchItems[0].card.name,
     });
   }, [counters, onCreateCardsBatch, pricingRules, selectedCards]);
+
+  const handleImportSelected = useCallback(() => {
+    if (selectedCards.length === 0) return;
+
+    // Validate costs first so invalid cost errors surface immediately
+    const invalidCostRows: string[] = [];
+    for (const row of selectedCards) {
+      const check = resolveCostBasisInput(row.costBasisStr, row.basisNote);
+      if (!check.ok) {
+        invalidCostRows.push(`${row.name.trim() || row.sourceBadge} ("${row.costBasisStr}")`);
+      }
+    }
+    if (invalidCostRows.length > 0) {
+      setScanError(
+        `Fix invalid or negative Cost Basis before importing: ${invalidCostRows.slice(0, 4).join(', ')}${
+          invalidCostRows.length > 4 ? ` (+${invalidCostRows.length - 4} more)` : ''
+        }. Enter $0 or a positive amount, or leave blank for assumed $0.`
+      );
+      return;
+    }
+
+    // Never silently commit unpriced rows — require explicit confirmation naming exact count
+    if (unpricedSelectedCards.length > 0) {
+      setUnpricedConfirmRows(unpricedSelectedCards);
+      return;
+    }
+
+    executeImportSelected();
+  }, [executeImportSelected, selectedCards, unpricedSelectedCards]);
 
   const gridDims = getGridDimensions(gridLayout);
 
@@ -1765,7 +1884,7 @@ export default function BulkMediaImportView({
                         placeholder="Card Name *"
                         value={row.name}
                         onChange={(e) => updateStagedCard(row.uid, { name: e.target.value })}
-                        className="lg:col-span-4 h-9 px-2.5 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs font-semibold text-[var(--pm-ink)]"
+                        className="lg:col-span-3 h-9 px-2.5 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs font-semibold text-[var(--pm-ink)]"
                       />
                       <input
                         type="text"
@@ -1776,7 +1895,15 @@ export default function BulkMediaImportView({
                       />
                       <input
                         type="text"
-                        placeholder="Card # (e.g. 161/131)"
+                        placeholder="Set Code (SSP)"
+                        value={row.setCode}
+                        onChange={(e) => updateStagedCard(row.uid, { setCode: e.target.value })}
+                        aria-label="Set Code"
+                        className="lg:col-span-1 h-9 px-2 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs font-mono uppercase text-[var(--pm-ink)]"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Card # (161/131)"
                         value={row.number}
                         onChange={(e) => updateStagedCard(row.uid, { number: e.target.value })}
                         className="lg:col-span-2 h-9 px-2.5 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs font-mono text-[var(--pm-ink)]"
@@ -1786,8 +1913,21 @@ export default function BulkMediaImportView({
                         placeholder="Finish / Variant"
                         value={row.variant}
                         onChange={(e) => updateStagedCard(row.uid, { variant: e.target.value })}
-                        className="lg:col-span-3 h-9 px-2.5 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs text-[var(--pm-ink)]"
+                        className="lg:col-span-2 h-9 px-2.5 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs text-[var(--pm-ink)]"
                       />
+                      <select
+                        value={row.language}
+                        onChange={(e) => updateStagedCard(row.uid, { language: e.target.value })}
+                        aria-label="Language"
+                        className="lg:col-span-1 h-9 px-1.5 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs text-[var(--pm-ink)]"
+                      >
+                        <option value="English">English</option>
+                        <option value="Japanese">Japanese</option>
+                        <option value="Simplified Chinese">Simplified Chinese</option>
+                        <option value="Traditional Chinese">Traditional Chinese</option>
+                        <option value="Korean">Korean</option>
+                        <option value="Other">Other</option>
+                      </select>
                     </div>
 
                     {/* Condition, Placement & Pricing inputs */}
@@ -1804,7 +1944,7 @@ export default function BulkMediaImportView({
                                 condition: `${e.target.value} ${row.grade}`.trim(),
                               })
                             }
-                            className="lg:col-span-2 h-9 px-2.5 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs text-[var(--pm-ink)]"
+                            className="lg:col-span-1 h-9 px-2 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs text-[var(--pm-ink)]"
                           />
                           <input
                             type="text"
@@ -1816,13 +1956,48 @@ export default function BulkMediaImportView({
                                 condition: `${row.grader} ${e.target.value}`.trim(),
                               })
                             }
+                            className="lg:col-span-1 h-9 px-2 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs font-mono text-[var(--pm-ink)]"
+                          />
+                          <input
+                            type="text"
+                            placeholder="Cert #"
+                            value={row.cert}
+                            onChange={(e) => updateStagedCard(row.uid, { cert: e.target.value })}
+                            aria-label="Cert Number"
                             className="lg:col-span-2 h-9 px-2.5 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs font-mono text-[var(--pm-ink)]"
                           />
                         </>
                       ) : (
                         <select
                           value={row.condition}
-                          onChange={(e) => updateStagedCard(row.uid, { condition: e.target.value })}
+                          onChange={(e) => {
+                            const nextCond = e.target.value;
+                            if (
+                              row.marketSourceFromFetch &&
+                              typeof row.lastFetchedNmPrice === 'number' &&
+                              row.lastFetchedNmPrice > 0
+                            ) {
+                              const condInfo = getConditionMultiplier(nextCond, {
+                                isGradedSlab: false,
+                              });
+                              const adjusted = applyConditionMultiplier(
+                                row.lastFetchedNmPrice,
+                                nextCond,
+                                { isGradedSlab: false }
+                              );
+                              const condPct = Math.round(condInfo.multiplier * 100);
+                              const baseHint = row.lastFetchedSourceHint || 'Live market';
+                              updateStagedCard(row.uid, {
+                                condition: nextCond,
+                                marketStr: adjusted.toFixed(2),
+                                priceHint: condInfo.adjusted
+                                  ? `${baseHint} (${condInfo.code} ${condPct}% of ${formatCurrency(row.lastFetchedNmPrice)} NM)`
+                                  : baseHint,
+                              });
+                            } else {
+                              updateStagedCard(row.uid, { condition: nextCond });
+                            }
+                          }}
                           className="lg:col-span-2 h-9 px-2 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs font-semibold text-[var(--pm-ink)]"
                           aria-label="Condition"
                         >
@@ -1859,7 +2034,14 @@ export default function BulkMediaImportView({
                           min="0"
                           placeholder="0.00"
                           value={row.marketStr}
-                          onChange={(e) => updateStagedCard(row.uid, { marketStr: e.target.value })}
+                          onChange={(e) =>
+                            updateStagedCard(row.uid, {
+                              marketStr: e.target.value,
+                              marketSourceFromFetch: false,
+                              lastFetchedNmPrice: undefined,
+                              marketSource: row.marketSourceFromFetch ? '' : row.marketSource,
+                            })
+                          }
                           className="w-full h-9 pl-12 pr-2 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs font-mono text-right text-[var(--pm-ink)]"
                         />
                       </div>
@@ -1891,13 +2073,17 @@ export default function BulkMediaImportView({
                         <input
                           type="number"
                           step="0.01"
-                          min="0"
-                          placeholder="—"
+                          placeholder="$0"
                           value={row.costBasisStr}
-                          onChange={(e) =>
-                            updateStagedCard(row.uid, { costBasisStr: e.target.value })
-                          }
-                          className="w-full h-9 pl-12 pr-2 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface-hover)] text-xs font-mono text-right text-[var(--pm-ink)]"
+                          onChange={(e) => {
+                            setScanError(null);
+                            updateStagedCard(row.uid, { costBasisStr: e.target.value });
+                          }}
+                          className={`w-full h-9 pl-12 pr-2 rounded-lg border bg-[var(--pm-surface-hover)] text-xs font-mono text-right text-[var(--pm-ink)] ${
+                            !resolveCostBasisInput(row.costBasisStr, row.basisNote).ok
+                              ? 'border-red-400 dark:border-red-700'
+                              : 'border-[var(--pm-border)]'
+                          }`}
                         />
                       </div>
                     </div>
@@ -1933,6 +2119,13 @@ export default function BulkMediaImportView({
                       : ''
                   }`}
               </p>
+              {unpricedSelectedCards.length > 0 && (
+                <p className="text-amber-700 dark:text-amber-400 font-medium">
+                  {unpricedSelectedCards.length}{' '}
+                  {unpricedSelectedCards.length === 1 ? 'selected card has' : 'selected cards have'}{' '}
+                  no market price yet — confirmation will be required before importing.
+                </p>
+              )}
             </div>
             <button
               type="button"
@@ -1944,6 +2137,71 @@ export default function BulkMediaImportView({
               Import {selectedCards.length}{' '}
               {selectedCards.length === 1 ? 'Card' : 'Cards'} to Inventory
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Unpriced Rows Confirmation Modal */}
+      {unpricedConfirmRows && unpricedConfirmRows.length > 0 && (
+        <div
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm importing unpriced cards"
+          onClick={() => setUnpricedConfirmRows(null)}
+        >
+          <div
+            className="max-w-lg w-full bg-[var(--pm-surface)] border border-[var(--pm-border)] rounded-2xl overflow-hidden shadow-2xl p-5 sm:p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-100 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+                <AlertCircle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="font-display text-base font-bold text-[var(--pm-ink)]">
+                  {unpricedConfirmRows.length}{' '}
+                  {unpricedConfirmRows.length === 1 ? 'card has' : 'cards have'} no market price
+                </h3>
+                <p className="text-xs text-[var(--pm-ink-muted)] mt-1">
+                  Importing unpriced rows will record them at $0.00 market and $0.00 asking price. You can go back to run Auto-Price or enter prices manually, or confirm importing them as unpriced.
+                </p>
+              </div>
+            </div>
+
+            <div className="max-h-44 overflow-y-auto rounded-xl border border-[var(--pm-border-subtle)] bg-[var(--pm-surface-muted)] divide-y divide-[var(--pm-border-subtle)]">
+              {unpricedConfirmRows.map((row) => (
+                <div
+                  key={row.uid}
+                  className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                >
+                  <span className="font-semibold text-[var(--pm-ink)] truncate">
+                    {row.name.trim() || 'Untitled Card'}
+                  </span>
+                  <span className="font-mono text-[11px] text-[var(--pm-ink-muted)] shrink-0">
+                    {row.set.trim() || 'No set'}
+                    {row.number.trim() ? ` #${row.number.trim()}` : ''}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setUnpricedConfirmRows(null)}
+                className="min-h-[42px] px-4 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-xs font-semibold text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)]"
+              >
+                Go Back &amp; Price First
+              </button>
+              <button
+                type="button"
+                onClick={executeImportSelected}
+                className="min-h-[42px] px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold"
+              >
+                Import Anyway ({unpricedConfirmRows.length} Unpriced)
+              </button>
+            </div>
           </div>
         </div>
       )}

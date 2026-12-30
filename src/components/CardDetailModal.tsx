@@ -22,6 +22,7 @@ import {
   formatPlacement,
   formatStatus,
   hasMarketPriceChanged,
+  resolveCostBasisInput,
   todayISO,
 } from '../utils/catalogUtils';
 import { statusTextClass } from './CatalogView';
@@ -78,6 +79,7 @@ export default function CardDetailModal({
   // Quick append price history state
   const [newPriceInput, setNewPriceInput] = useState<string>('');
   const [newPriceSrc, setNewPriceSrc] = useState<string>('manual');
+  const [editError, setEditError] = useState<string | null>(null);
 
   // Edit form state
   const [editDraft, setEditDraft] = useState({
@@ -151,6 +153,7 @@ export default function CardDetailModal({
       sold_txn: card.sold_txn ?? '',
       sold_note: card.sold_note ?? '',
     });
+    setEditError(null);
   }, [card]);
 
   // Close on Escape
@@ -297,6 +300,9 @@ export default function CardDetailModal({
       status: 'in_stock',
       sold_price: null,
       sold_date: null,
+      sold_txn: null,
+      sold_note: null,
+      market_at_sale: null,
     };
     if (card.label_status === 'sold') {
       updated.label_status = card.label_batch ? 'printed' : 'pending';
@@ -333,12 +339,71 @@ export default function CardDetailModal({
 
   const handleSaveEdit = (e: React.FormEvent) => {
     e.preventDefault();
-    const parsedMarket = parseFloat(editDraft.market);
-    const nextMarket = Number.isFinite(parsedMarket) ? parsedMarket : card.market;
-    const parsedAsking =
-      editDraft.asking_price.trim() === '' ? null : parseFloat(editDraft.asking_price);
-    const parsedCost =
-      editDraft.cost_basis.trim() === '' ? null : parseFloat(editDraft.cost_basis);
+    setEditError(null);
+
+    const rawMarket = editDraft.market.trim();
+    let nextMarket: number;
+    if (rawMarket === '') {
+      nextMarket = 0;
+    } else {
+      const parsedMarket = Number(rawMarket);
+      if (!Number.isFinite(parsedMarket) || parsedMarket < 0) {
+        setEditError('Market price must be $0 or higher, or left blank to clear.');
+        return;
+      }
+      nextMarket = Math.round(parsedMarket * 100) / 100;
+    }
+
+    const rawAsking = editDraft.asking_price.trim();
+    let nextAsking: number | null;
+    if (rawAsking === '') {
+      nextAsking = null;
+    } else {
+      const parsedAsking = Number(rawAsking);
+      if (!Number.isFinite(parsedAsking) || parsedAsking < 0) {
+        setEditError('Asking price must be $0 or higher, or left blank.');
+        return;
+      }
+      nextAsking = Math.round(parsedAsking * 100) / 100;
+    }
+
+    let nextCostBasis: number | null = card.cost_basis ?? null;
+    let nextBasisNote: string | null = card.basis_note ?? null;
+    if (canViewCostBasis) {
+      const costRes = resolveCostBasisInput(editDraft.cost_basis, editDraft.basis_note);
+      if (!costRes.ok) {
+        setEditError(costRes.error);
+        return;
+      }
+      nextCostBasis = costRes.costBasis;
+      nextBasisNote = costRes.basisNote;
+    }
+
+    const isSlabRecord = Boolean(
+      card.id.startsWith('SLB-') ||
+        card.grader ||
+        card.grade ||
+        card.cert ||
+        editDraft.grader.trim() ||
+        editDraft.grade.trim()
+    );
+    const trimmedGrader = editDraft.grader.trim();
+    const trimmedGrade = editDraft.grade.trim();
+    const syncedSlabCondition =
+      isSlabRecord && (trimmedGrader || trimmedGrade)
+        ? `${trimmedGrader} ${trimmedGrade}`.trim()
+        : '';
+    const prevSlabCondition = `${(card.grader || '').trim()} ${(card.grade || '').trim()}`.trim();
+    const conditionDraft = editDraft.condition.trim();
+    const nextCondition =
+      isSlabRecord &&
+      syncedSlabCondition &&
+      (!conditionDraft ||
+        conditionDraft === prevSlabCondition ||
+        conditionDraft === (card.condition || '').trim()) &&
+      (trimmedGrader !== (card.grader || '').trim() || trimmedGrade !== (card.grade || '').trim())
+        ? syncedSlabCondition
+        : conditionDraft || syncedSlabCondition || card.condition;
 
     // Start from the original card object so every unrecognized field is 100% preserved
     const updated: CardRecord = {
@@ -348,20 +413,15 @@ export default function CardDetailModal({
       set_code: editDraft.set_code.trim() ? editDraft.set_code.trim() : null,
       number: editDraft.number.trim(),
       variant: editDraft.variant.trim(),
-      condition: editDraft.condition.trim() || card.condition,
+      condition: nextCondition,
       placement: editDraft.placement,
       market: nextMarket,
-      asking_price:
-        parsedAsking !== null && Number.isFinite(parsedAsking) ? parsedAsking : null,
-      cost_basis: canViewCostBasis
-        ? parsedCost !== null && Number.isFinite(parsedCost)
-          ? parsedCost
-          : null
-        : card.cost_basis ?? null,
-      market_source: editDraft.market_source.trim() || null,
+      asking_price: nextAsking,
+      cost_basis: nextCostBasis,
+      market_source: nextMarket === 0 && rawMarket === '' ? null : editDraft.market_source.trim() || null,
       label_status: editDraft.label_status,
       label_batch: editDraft.label_batch.trim() ? editDraft.label_batch.trim() : null,
-      basis_note: canViewCostBasis ? editDraft.basis_note.trim() || null : card.basis_note ?? null,
+      basis_note: nextBasisNote,
       source_offer: canViewCostBasis
         ? editDraft.source_offer.trim() || null
         : card.source_offer ?? null,
@@ -374,11 +434,11 @@ export default function CardDetailModal({
     if (editDraft.notes.trim() || 'notes' in card) {
       updated.notes = editDraft.notes.trim() || null;
     }
-    if (editDraft.grader.trim() || 'grader' in card) {
-      updated.grader = editDraft.grader.trim() || null;
+    if (trimmedGrader || 'grader' in card) {
+      updated.grader = trimmedGrader || null;
     }
-    if (editDraft.grade.trim() || 'grade' in card) {
-      updated.grade = editDraft.grade.trim() || null;
+    if (trimmedGrade || 'grade' in card) {
+      updated.grade = trimmedGrade || null;
     }
     if (editDraft.cert.trim() || 'cert' in card) {
       updated.cert = editDraft.cert.trim() || null;
@@ -397,9 +457,9 @@ export default function CardDetailModal({
       updated.sold_note = editDraft.sold_note.trim() || null;
     }
 
-    // Append-only price_history update ONLY when rounded market price actually changed (Task 5)
-    if (hasMarketPriceChanged(card.market, nextMarket)) {
-      updated.market = Math.round(nextMarket * 100) / 100;
+    // Append-only price_history update ONLY when rounded market price actually changed to a positive value
+    if (nextMarket > 0 && hasMarketPriceChanged(card.market, nextMarket)) {
+      updated.market = nextMarket;
       updated.price_history = appendPriceHistory(
         card.price_history,
         updated.market,
@@ -911,14 +971,17 @@ export default function CardDetailModal({
 
                 <label className="block">
                   <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
-                    Market (USD) — appends history
+                    Market (USD) — blank clears to $0
                   </span>
                   <input
                     type="number"
                     step="0.01"
-                    min="0"
                     value={editDraft.market}
-                    onChange={(e) => setEditDraft({ ...editDraft, market: e.target.value })}
+                    onChange={(e) => {
+                      setEditDraft({ ...editDraft, market: e.target.value });
+                      setEditError(null);
+                    }}
+                    placeholder="Blank to clear"
                     className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                   />
                 </label>
@@ -930,9 +993,11 @@ export default function CardDetailModal({
                   <input
                     type="number"
                     step="0.01"
-                    min="0"
                     value={editDraft.asking_price}
-                    onChange={(e) => setEditDraft({ ...editDraft, asking_price: e.target.value })}
+                    onChange={(e) => {
+                      setEditDraft({ ...editDraft, asking_price: e.target.value });
+                      setEditError(null);
+                    }}
                     className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                   />
                 </label>
@@ -940,14 +1005,17 @@ export default function CardDetailModal({
                 {canViewCostBasis && (
                   <label className="block">
                     <span className="text-xs font-medium text-[var(--pm-ink-muted)]">
-                      Cost Basis (blank = null)
+                      Cost Basis (blank = $0 assumed)
                     </span>
                     <input
                       type="number"
                       step="0.01"
-                      min="0"
                       value={editDraft.cost_basis}
-                      onChange={(e) => setEditDraft({ ...editDraft, cost_basis: e.target.value })}
+                      onChange={(e) => {
+                        setEditDraft({ ...editDraft, cost_basis: e.target.value });
+                        setEditError(null);
+                      }}
+                      placeholder="Blank = $0 (assumed)"
                       className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
                     />
                   </label>
@@ -1022,18 +1090,53 @@ export default function CardDetailModal({
                   </>
                 )}
 
-                {(card.id.startsWith('SLB-') || card.grader || card.cert) && (
+                {(card.id.startsWith('SLB-') || card.grader || card.grade || card.cert) && (
                   <>
                     <label className="block">
                       <span className="text-xs font-medium text-[var(--pm-ink-muted)]">Grader</span>
                       <input
                         type="text"
                         value={editDraft.grader}
-                        onChange={(e) => setEditDraft({ ...editDraft, grader: e.target.value })}
+                        onChange={(e) => {
+                          const nextGrader = e.target.value;
+                          const prevCombo = `${editDraft.grader.trim()} ${editDraft.grade.trim()}`.trim();
+                          const nextCombo = `${nextGrader.trim()} ${editDraft.grade.trim()}`.trim();
+                          setEditDraft({
+                            ...editDraft,
+                            grader: nextGrader,
+                            condition:
+                              !editDraft.condition.trim() || editDraft.condition.trim() === prevCombo
+                                ? nextCombo
+                                : editDraft.condition,
+                          });
+                        }}
+                        placeholder="e.g. PSA, CGC, BGS"
                         className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
                       />
                     </label>
                     <label className="block">
+                      <span className="text-xs font-medium text-[var(--pm-ink-muted)]">Grade</span>
+                      <input
+                        type="text"
+                        value={editDraft.grade}
+                        onChange={(e) => {
+                          const nextGrade = e.target.value;
+                          const prevCombo = `${editDraft.grader.trim()} ${editDraft.grade.trim()}`.trim();
+                          const nextCombo = `${editDraft.grader.trim()} ${nextGrade.trim()}`.trim();
+                          setEditDraft({
+                            ...editDraft,
+                            grade: nextGrade,
+                            condition:
+                              !editDraft.condition.trim() || editDraft.condition.trim() === prevCombo
+                                ? nextCombo
+                                : editDraft.condition,
+                          });
+                        }}
+                        placeholder="e.g. 10, 9.5, 9"
+                        className="mt-1 w-full h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
+                      />
+                    </label>
+                    <label className="block sm:col-span-2">
                       <span className="text-xs font-medium text-[var(--pm-ink-muted)]">Cert #</span>
                       <input
                         type="text"
@@ -1106,6 +1209,15 @@ export default function CardDetailModal({
                 </label>
               </div>
 
+              {editError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/35 px-3.5 py-2.5 text-xs font-medium text-red-800 dark:text-red-300"
+                >
+                  {editError}
+                </div>
+              )}
+
               <div className="flex items-center gap-2.5 pt-1">
                 <button
                   type="submit"
@@ -1115,7 +1227,10 @@ export default function CardDetailModal({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPanel('none')}
+                  onClick={() => {
+                    setEditError(null);
+                    setPanel('none');
+                  }}
                   className="min-h-[44px] px-4 rounded-xl text-sm font-medium text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)]"
                 >
                   Cancel
@@ -1213,7 +1328,11 @@ export default function CardDetailModal({
                 <>
                   <div className="rounded-xl bg-[var(--pm-surface-muted)] p-3.5">
                     <p className="text-xs text-[var(--pm-ink-muted)]">
-                      {card.status === 'sold' ? 'Realized Gain / Loss' : 'Projected Gain / Loss'}
+                      {card.status === 'sold'
+                        ? 'Realized Gain / Loss'
+                        : marginMetrics.basisKind === 'market'
+                        ? 'Est. Gain / Loss (vs. Market)'
+                        : 'Projected Gain / Loss'}
                     </p>
                     {marginMetrics.profit !== null ? (
                       <>
@@ -1225,13 +1344,14 @@ export default function CardDetailModal({
                           {formatSignedCurrency(marginMetrics.profit)}
                         </p>
                         <p className="mt-0.5 text-[11px] text-[var(--pm-ink-muted)]">
-                          {formatMarginLabel(marginMetrics.health)}
+                          {formatMarginLabel(marginMetrics.health, marginMetrics)}
+                          {marginMetrics.basisKind === 'market' ? ' · Asking not set' : ''}
                           {marginMetrics.roiPct !== null
                             ? ` · ${formatSignedPercent(marginMetrics.roiPct, 0)} ROI`
                             : ''}
                         </p>
                       </>
-                    ) : (
+                    ) : marginMetrics.costBasis === null ? (
                       <div className="mt-1 flex items-center justify-between gap-2">
                         <span className="text-xs text-[var(--pm-ink-subtle)]">Cost not set</span>
                         <button
@@ -1242,11 +1362,28 @@ export default function CardDetailModal({
                           Add Cost
                         </button>
                       </div>
+                    ) : (
+                      <div className="mt-1 flex items-center justify-between gap-2">
+                        <span className="text-xs text-[var(--pm-ink-subtle)]">
+                          {card.status === 'sold' ? 'Sold price not set' : 'Asking price not set'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setPanel('edit')}
+                          className="text-xs font-semibold text-[var(--pm-accent)] hover:underline"
+                        >
+                          Set Price
+                        </button>
+                      </div>
                     )}
                   </div>
 
                   <div className="rounded-xl bg-[var(--pm-surface-muted)] p-3.5">
-                    <p className="text-xs text-[var(--pm-ink-muted)]">Gross Margin %</p>
+                    <p className="text-xs text-[var(--pm-ink-muted)]">
+                      {marginMetrics.basisKind === 'market'
+                        ? 'Est. Margin % (vs. Market)'
+                        : 'Gross Margin %'}
+                    </p>
                     {marginMetrics.marginPct !== null ? (
                       <>
                         <p
@@ -1263,7 +1400,11 @@ export default function CardDetailModal({
                         </p>
                       </>
                     ) : (
-                      <p className="mt-1 text-xs text-[var(--pm-ink-subtle)]">—</p>
+                      <p className="mt-1 text-xs text-[var(--pm-ink-subtle)]">
+                        {marginMetrics.costBasis !== null
+                          ? `Break-even ${formatCurrency(marginMetrics.costBasis)}`
+                          : '—'}
+                      </p>
                     )}
                   </div>
                 </>

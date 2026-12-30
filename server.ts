@@ -114,13 +114,56 @@ function formatApiError(err: unknown): { status: number; message: string } {
   };
 }
 
-async function callWithQuotaFallback<T>(runner: (model: string) => Promise<T>): Promise<T> {
+const SCAN_DETERMINISTIC_SEED = 42;
+
+function createScanErrorRef(): string {
+  const tsPart = Date.now().toString(36).slice(-4).toUpperCase();
+  const randPart = Math.random().toString(36).slice(2, 6).toUpperCase();
+  return `SCAN-${tsPart}-${randPart}`;
+}
+
+function sendScanError(
+  res: express.Response,
+  route: string,
+  status: number,
+  message: string,
+  err?: unknown,
+  meta?: Record<string, unknown>
+): void {
+  const ref = createScanErrorRef();
+  const errDetail =
+    err instanceof Error
+      ? { name: err.name, message: err.message, stack: err.stack }
+      : err !== undefined
+      ? String(err)
+      : undefined;
+  console.error(`[Intake Scan Error] ${route} [${ref}]`, {
+    status,
+    message,
+    ...meta,
+    ...(errDetail !== undefined ? { err: errDetail } : {}),
+  });
+  res.status(status).json({
+    error: `${message} (Ref: ${ref})`,
+    errorRef: ref,
+  });
+}
+
+async function callWithQuotaFallback<T>(
+  runner: (model: string) => Promise<T>,
+  routeLabel = '/api/intake/identify'
+): Promise<T> {
   try {
     return await runner(PRIMARY_MODEL);
   } catch (primaryErr) {
     if (!isQuotaError(primaryErr)) {
       throw primaryErr;
     }
+    console.warn(`[Intake Scan] ${routeLabel} quota fallback triggered`, {
+      from: PRIMARY_MODEL,
+      to: FALLBACK_MODEL,
+      reason: primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
+    });
     await sleep(800);
     return await runner(FALLBACK_MODEL);
   }
@@ -209,18 +252,27 @@ async function startServer() {
   );
 
   // POST /api/intake/identify — Pure camera vision card identification (NO web search grounding)
-  app.post('/api/intake/identify', requireFirebaseAuth, verifyAppCheckMiddleware, intakeLimiter, async (req, res) => {
+  app.post('/api/intake/identify', requireFirebaseAuth, verifyAppCheckMiddleware, intakeLimiter, async (req: AuthedRequest, res) => {
     try {
       const { frontImage, backImage, mimeType = 'image/jpeg' } = req.body ?? {};
       if (!frontImage || typeof frontImage !== 'string') {
-        res.status(400).json({ error: 'A front card image is required.' });
+        sendScanError(res, '/api/intake/identify', 400, 'A front card image is required.', undefined, {
+          uid: req.authUid,
+        });
         return;
       }
       if (
         frontImage.length > MAX_IMAGE_BASE64_LEN ||
         (typeof backImage === 'string' && backImage.length > MAX_IMAGE_BASE64_LEN)
       ) {
-        res.status(413).json({ error: 'Card image payload is too large. Please capture a smaller photo.' });
+        sendScanError(
+          res,
+          '/api/intake/identify',
+          413,
+          'Card image payload is too large. Please capture a smaller photo.',
+          undefined,
+          { uid: req.authUid, frontLen: frontImage.length }
+        );
         return;
       }
 
@@ -262,65 +314,89 @@ Inspect the provided card photo${backImage ? 's (front and back)' : ' (front)'} 
 - For raw cards, assess visible condition conservatively as "NM", "LP", "MP", "HP", or "DMG" with a brief 1-sentence "condition_note".
 - For slabs, set "is_slab": true, fill "grader", "grade", "cert", and set "condition" to "<grader> <grade>" (e.g. "CGC 8.5").`;
 
-      const visionResponse = await callWithQuotaFallback((model) =>
-        ai.models.generateContent({
-          model,
-          contents: { parts: [...imageParts, { text: visionPrompt }] },
-          config: {
-            ...(model === PRIMARY_MODEL
-              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-              : {}),
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                is_slab: { type: Type.BOOLEAN },
-                name: { type: Type.STRING },
-                name_jp: { type: Type.STRING },
-                language: { type: Type.STRING },
-                set: { type: Type.STRING },
-                set_code: { type: Type.STRING },
-                number: { type: Type.STRING },
-                variant: { type: Type.STRING },
-                condition: { type: Type.STRING },
-                condition_note: { type: Type.STRING },
-                grader: { type: Type.STRING },
-                grade: { type: Type.STRING },
-                cert: { type: Type.STRING },
-                confidence: { type: Type.STRING },
+      const visionResponse = await callWithQuotaFallback(
+        (model) =>
+          ai.models.generateContent({
+            model,
+            contents: { parts: [...imageParts, { text: visionPrompt }] },
+            config: {
+              seed: SCAN_DETERMINISTIC_SEED,
+              // Gemini 4 models deprecate temperature/top_p; apply temperature: 0 on 3.x fallback only
+              ...(model === PRIMARY_MODEL
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : { temperature: 0 }),
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  is_slab: { type: Type.BOOLEAN },
+                  name: { type: Type.STRING },
+                  name_jp: { type: Type.STRING },
+                  language: { type: Type.STRING },
+                  set: { type: Type.STRING },
+                  set_code: { type: Type.STRING },
+                  number: { type: Type.STRING },
+                  variant: { type: Type.STRING },
+                  condition: { type: Type.STRING },
+                  condition_note: { type: Type.STRING },
+                  grader: { type: Type.STRING },
+                  grade: { type: Type.STRING },
+                  cert: { type: Type.STRING },
+                  confidence: { type: Type.STRING },
+                },
+                required: ['is_slab', 'name', 'set', 'condition'],
               },
-              required: ['is_slab', 'name', 'set', 'condition'],
             },
-          },
-        })
+          }),
+        '/api/intake/identify'
       );
 
       const identified = parseJsonFromText<IdentifiedCard>(visionResponse.text);
       if (!identified || !identified.name) {
-        res.status(422).json({
-          error:
-            'Could not clearly identify a trading card in the photo. Try a sharper, well-lit shot showing the full card front.',
-        });
+        sendScanError(
+          res,
+          '/api/intake/identify',
+          422,
+          'Could not clearly identify a trading card in the photo. Try a sharper, well-lit shot showing the full card front.',
+          undefined,
+          { uid: req.authUid, hasBackImage: Boolean(backImage) }
+        );
         return;
       }
 
       res.json({ card: identified });
     } catch (err) {
       const { status, message } = formatApiError(err);
-      res.status(status).json({ error: message });
+      sendScanError(res, '/api/intake/identify', status, message, err, {
+        uid: req.authUid,
+      });
     }
   });
 
   // POST /api/intake/bulk-scan — Multi-card vision identification for 3x3/2x2/3x4 binder grids & video keyframes
-  app.post('/api/intake/bulk-scan', requireFirebaseAuth, verifyAppCheckMiddleware, intakeLimiter, async (req, res) => {
+  app.post('/api/intake/bulk-scan', requireFirebaseAuth, verifyAppCheckMiddleware, intakeLimiter, async (req: AuthedRequest, res) => {
     try {
       const { mode, layout = '3x3', frames } = req.body ?? {};
       if (mode !== 'grid' && mode !== 'video_frames') {
-        res.status(400).json({ error: 'Invalid bulk scan mode. Expected "grid" or "video_frames".' });
+        sendScanError(
+          res,
+          '/api/intake/bulk-scan',
+          400,
+          'Invalid bulk scan mode. Expected "grid" or "video_frames".',
+          undefined,
+          { uid: req.authUid, mode }
+        );
         return;
       }
       if (!Array.isArray(frames) || frames.length === 0 || frames.length > 12) {
-        res.status(400).json({ error: 'Provide between 1 and 12 image frames per scan batch.' });
+        sendScanError(
+          res,
+          '/api/intake/bulk-scan',
+          400,
+          'Provide between 1 and 12 image frames per scan batch.',
+          undefined,
+          { uid: req.authUid, frameCount: Array.isArray(frames) ? frames.length : 0 }
+        );
         return;
       }
 
@@ -348,11 +424,25 @@ Inspect the provided card photo${backImage ? 's (front and back)' : ' (front)'} 
       for (let i = 0; i < frames.length; i += 1) {
         const f = frames[i];
         if (!f || typeof f.dataUrl !== 'string' || !f.dataUrl.trim()) {
-          res.status(400).json({ error: `Frame ${i + 1} is missing image data.` });
+          sendScanError(
+            res,
+            '/api/intake/bulk-scan',
+            400,
+            `Frame ${i + 1} is missing image data.`,
+            undefined,
+            { uid: req.authUid, mode, frameIndex: i }
+          );
           return;
         }
         if (f.dataUrl.length > MAX_IMAGE_BASE64_LEN) {
-          res.status(413).json({ error: `Frame ${i + 1} exceeds maximum allowed image size.` });
+          sendScanError(
+            res,
+            '/api/intake/bulk-scan',
+            413,
+            `Frame ${i + 1} exceeds maximum allowed image size.`,
+            undefined,
+            { uid: req.authUid, mode, frameIndex: i, frameLen: f.dataUrl.length }
+          );
           return;
         }
         const label =
@@ -439,9 +529,11 @@ The images above are chronological keyframes extracted from a collector's video 
           model,
           input: inputBlocks,
           store: false,
-          ...(model === BULK_SCAN_PRIMARY_MODEL
-            ? { generation_config: { thinking_level: 'low' as const } }
-            : {}),
+          // Gemini Helium deprecates temperature/top_p; use deterministic seed on Helium and seed + temperature: 0 on 3.x fallback
+          generation_config:
+            model === BULK_SCAN_PRIMARY_MODEL
+              ? { thinking_level: 'low' as const, seed: SCAN_DETERMINISTIC_SEED }
+              : { temperature: 0, seed: SCAN_DETERMINISTIC_SEED },
           response_format: {
             type: 'text',
             mime_type: 'application/json',
@@ -454,6 +546,13 @@ The images above are chronological keyframes extracted from a collector's video 
         interaction = await runInteraction(BULK_SCAN_PRIMARY_MODEL);
       } catch (primaryErr) {
         if (!isQuotaError(primaryErr)) throw primaryErr;
+        console.warn('[Intake Scan] /api/intake/bulk-scan quota fallback triggered', {
+          from: BULK_SCAN_PRIMARY_MODEL,
+          to: BULK_SCAN_FALLBACK_MODEL,
+          mode,
+          frameCount: frames.length,
+          reason: primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
+        });
         await sleep(800);
         interaction = await runInteraction(BULK_SCAN_FALLBACK_MODEL);
       }
@@ -468,7 +567,9 @@ The images above are chronological keyframes extracted from a collector's video 
       res.json({ cards });
     } catch (err) {
       const { status, message } = formatApiError(err);
-      res.status(status).json({ error: message });
+      sendScanError(res, '/api/intake/bulk-scan', status, message, err, {
+        uid: req.authUid,
+      });
     }
   });
 

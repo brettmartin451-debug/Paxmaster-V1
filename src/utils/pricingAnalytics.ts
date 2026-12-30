@@ -25,7 +25,7 @@ export interface MarketComparison {
 
 export interface MarginMetrics {
   basisPrice: number | null;
-  basisKind: 'sold' | 'asking' | 'none';
+  basisKind: 'sold' | 'asking' | 'market' | 'none';
   costBasis: number | null;
   profit: number | null;
   /** Gross margin % = (price - cost) / price * 100. Directly represents max discount % before loss. */
@@ -152,8 +152,27 @@ export function getCardMarginMetrics(
   overridePrice?: number | null
 ): MarginMetrics {
   const primary = getPrimaryDisplayPrice(card);
-  const basisPrice = isValidNumber(overridePrice) ? overridePrice : primary.value;
-  const basisKind = isValidNumber(overridePrice) ? 'asking' : primary.kind;
+  const marketFallback =
+    card.status !== 'sold' && isValidNumber(card.market) && card.market > 0
+      ? card.market
+      : null;
+
+  let basisPrice: number | null;
+  let basisKind: 'sold' | 'asking' | 'market' | 'none';
+  if (isValidNumber(overridePrice)) {
+    basisPrice = overridePrice;
+    basisKind = 'asking';
+  } else if (primary.value !== null) {
+    basisPrice = primary.value;
+    basisKind = primary.kind;
+  } else if (marketFallback !== null) {
+    basisPrice = marketFallback;
+    basisKind = 'market';
+  } else {
+    basisPrice = null;
+    basisKind = 'none';
+  }
+
   const costBasis = isValidNumber(card.cost_basis) ? card.cost_basis : null;
 
   if (basisPrice === null || costBasis === null) {
@@ -246,7 +265,10 @@ export function formatSignedPercent(value: number | null | undefined, decimals =
   return `${sign}${Math.abs(value).toFixed(decimals)}%`;
 }
 
-export function formatMarginLabel(health: MarginHealth): string {
+export function formatMarginLabel(
+  health: MarginHealth,
+  metrics?: Pick<MarginMetrics, 'costBasis' | 'basisPrice'>
+): string {
   switch (health) {
     case 'high':
       return 'High margin';
@@ -257,6 +279,9 @@ export function formatMarginLabel(health: MarginHealth): string {
     case 'loss':
       return 'Below cost';
     default:
+      if (metrics && metrics.costBasis !== null && metrics.basisPrice === null) {
+        return 'Asking price not set';
+      }
       return 'Cost not set';
   }
 }

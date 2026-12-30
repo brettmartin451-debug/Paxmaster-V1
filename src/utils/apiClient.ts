@@ -14,16 +14,18 @@ export class ApiClientError extends Error {
   httpStatus: number;
   retryAfterSeconds?: number;
   code?: string;
+  errorRef?: string;
 
   constructor(
     message: string,
-    options: { httpStatus: number; retryAfterSeconds?: number; code?: string }
+    options: { httpStatus: number; retryAfterSeconds?: number; code?: string; errorRef?: string }
   ) {
     super(message);
     this.name = 'ApiClientError';
     this.httpStatus = options.httpStatus;
     this.retryAfterSeconds = options.retryAfterSeconds;
     this.code = options.code;
+    this.errorRef = options.errorRef;
   }
 }
 
@@ -90,6 +92,7 @@ export async function authedApiFetch(
     const retryAfterSeconds = retryHeader ? Number(retryHeader) : undefined;
     let rawErrorText = '';
     let errorCode: string | undefined;
+    let errorRef: string | undefined;
     try {
       const body = (await res.clone().json()) as Record<string, unknown>;
       if (typeof body?.error === 'string') {
@@ -97,6 +100,9 @@ export async function authedApiFetch(
       }
       if (typeof body?.code === 'string') {
         errorCode = body.code;
+      }
+      if (typeof body?.errorRef === 'string' && body.errorRef.trim()) {
+        errorRef = body.errorRef.trim();
       }
     } catch {
       rawErrorText = await res.clone().text().catch(() => '');
@@ -108,6 +114,7 @@ export async function authedApiFetch(
         httpStatus: res.status,
         code: errorCode || `http-${res.status}`,
         message: rawErrorText,
+        errorRef,
         retryAfterSeconds: Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : undefined,
       },
       {
@@ -119,6 +126,7 @@ export async function authedApiFetch(
       httpStatus: res.status,
       retryAfterSeconds: Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : undefined,
       code: errorCode,
+      errorRef,
     });
   }
 

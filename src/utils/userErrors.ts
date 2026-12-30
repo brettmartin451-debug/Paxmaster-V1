@@ -14,6 +14,20 @@ interface ParsedErrorEnvelope {
   message: string;
   httpStatus?: number;
   retryAfterSeconds?: number;
+  errorRef?: string;
+}
+
+const ERROR_REF_RE = /\(Ref:\s*([A-Z0-9][A-Z0-9_-]{3,31})\)/i;
+
+function extractInlineErrorRef(text: string): string | undefined {
+  const m = text.match(ERROR_REF_RE);
+  return m ? m[1] : undefined;
+}
+
+function appendErrorRef(message: string, errorRef?: string): string {
+  if (!errorRef) return message;
+  if (message.includes(errorRef)) return message;
+  return `${message} (Ref: ${errorRef})`;
 }
 
 function tryExtractFromJsonString(raw: string): ParsedErrorEnvelope | null {
@@ -80,8 +94,14 @@ export function extractErrorEnvelope(error: unknown): ParsedErrorEnvelope {
 
   if (typeof error === 'string') {
     const parsed = tryExtractFromJsonString(error);
-    if (parsed) return parsed;
-    return { code: '', message: stripInlineJsonBlobs(error) };
+    if (parsed) {
+      return {
+        ...parsed,
+        errorRef: parsed.errorRef || extractInlineErrorRef(parsed.message),
+      };
+    }
+    const cleanedMsg = stripInlineJsonBlobs(error);
+    return { code: '', message: cleanedMsg, errorRef: extractInlineErrorRef(cleanedMsg) };
   }
 
   if (typeof error === 'object') {
@@ -100,6 +120,8 @@ export function extractErrorEnvelope(error: unknown): ParsedErrorEnvelope {
         : undefined;
     const retryAfterSeconds =
       typeof e.retryAfterSeconds === 'number' ? e.retryAfterSeconds : undefined;
+    const explicitRef =
+      typeof e.errorRef === 'string' && e.errorRef.trim() ? e.errorRef.trim() : undefined;
 
     const rawMessage =
       typeof e.firestoreMessage === 'string' && e.firestoreMessage
@@ -110,19 +132,23 @@ export function extractErrorEnvelope(error: unknown): ParsedErrorEnvelope {
 
     const parsedFromMsg = rawMessage ? tryExtractFromJsonString(rawMessage) : null;
     if (parsedFromMsg) {
+      const cleanedMsg = stripInlineJsonBlobs(parsedFromMsg.message);
       return {
         code: rawCode || parsedFromMsg.code,
-        message: stripInlineJsonBlobs(parsedFromMsg.message),
+        message: cleanedMsg,
         httpStatus: httpStatus ?? parsedFromMsg.httpStatus,
         retryAfterSeconds,
+        errorRef: explicitRef || parsedFromMsg.errorRef || extractInlineErrorRef(cleanedMsg),
       };
     }
 
+    const cleanedMsg = stripInlineJsonBlobs(rawMessage);
     return {
       code: rawCode,
-      message: stripInlineJsonBlobs(rawMessage),
+      message: cleanedMsg,
       httpStatus,
       retryAfterSeconds,
+      errorRef: explicitRef || extractInlineErrorRef(cleanedMsg),
     };
   }
 
@@ -138,9 +164,17 @@ export function formatUserFriendlyError(
   error: unknown,
   context?: FriendlyErrorContext
 ): string {
+  const env = extractErrorEnvelope(error);
+  const rawFriendly = formatUserFriendlyErrorCore(env, context);
+  return appendErrorRef(rawFriendly, env.errorRef);
+}
+
+function formatUserFriendlyErrorCore(
+  env: ParsedErrorEnvelope,
+  context?: FriendlyErrorContext
+): string {
   const action = context?.action || 'That action';
   const dataSafe = context?.dataSafeHint || 'Your saved catalog data is safe.';
-  const env = extractErrorEnvelope(error);
   const combined = `${env.code} ${env.message}`.toLowerCase();
 
   // 1. Browser storage / IndexedDB quota (check BEFORE cloud resource-exhausted so local quota never reports cloud billing limits)

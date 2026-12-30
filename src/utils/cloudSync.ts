@@ -49,6 +49,7 @@ import { getAuthAndAppCheckHeaders } from './apiClient';
 import { markFirestoreCacheObserved } from './localCatalogCache';
 import { recordFirestoreUsage } from './usageTracker';
 import { formatUserFriendlyError } from './userErrors';
+import { ASSUMED_ZERO_COST_BASIS_NOTE } from './catalogUtils';
 
 const SAFE_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const SAFE_DATA_URL_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
@@ -1595,9 +1596,9 @@ function buildAssistantCreateCardFields(card: CardRecord): Record<string, unknow
   const fields = buildCardFields(card);
   return {
     ...fields,
-    // Rule 2: cost_basis is never null; assistant-created cards carry 0 until owner sets allocated basis
+    // Assistant-created cards store cost_basis: 0 and preserve basis_note (defaulting to assumed-zero note)
     cost_basis: 0,
-    basis_note: null,
+    basis_note: optStr(card.basis_note, 1000) ?? ASSUMED_ZERO_COST_BASIS_NOTE,
   };
 }
 
