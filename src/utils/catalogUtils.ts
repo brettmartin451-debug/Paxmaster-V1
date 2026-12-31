@@ -6,9 +6,6 @@ import type {
   PriceHistoryEntry,
 } from '../types/catalog';
 
-export const SAMPLE_CATALOG_URL =
-  '/assets/aistudio/CardPax_catalog_sample___real_data_for_Gemini_337dd477.json';
-
 export const LOCAL_STORAGE_KEY = 'cardpax_catalog_v2_data';
 
 export const STANDARD_CONDITIONS = ['NM', 'LP', 'MP', 'HP', 'DMG'] as const;
