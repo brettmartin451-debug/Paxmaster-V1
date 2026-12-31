@@ -235,18 +235,78 @@ export function counterKeyToPrefix(
   return 'CPX';
 }
 
+const SERIES_ID_RE = /^(CPX|BIN|SLB)-(\d+)$/i;
+
+/**
+ * Ensures `card_seq` (CPX), `bin_seq` (BIN), and `slab_seq` (SLB) are each at least
+ * as high as the highest existing card ID of their series in `cards` (including sold,
+ * on_hold, and unlocated cards). Counters that are already at or above the highest
+ * existing ID are left untouched, and all extra counter fields (including `txn_date`
+ * and `txn_seq`) are preserved verbatim.
+ */
+export function reconcileCountersWithCards(
+  counters: CatalogCounters,
+  cards: readonly CardRecord[]
+): CatalogCounters {
+  let maxCardSeq =
+    typeof counters.card_seq === 'number' && Number.isFinite(counters.card_seq)
+      ? Math.max(0, Math.floor(counters.card_seq))
+      : 0;
+  let maxBinSeq =
+    typeof counters.bin_seq === 'number' && Number.isFinite(counters.bin_seq)
+      ? Math.max(0, Math.floor(counters.bin_seq))
+      : 0;
+  let maxSlabSeq =
+    typeof counters.slab_seq === 'number' && Number.isFinite(counters.slab_seq)
+      ? Math.max(0, Math.floor(counters.slab_seq))
+      : 0;
+
+  for (const card of cards) {
+    if (typeof card.id !== 'string') continue;
+    const match = card.id.trim().match(SERIES_ID_RE);
+    if (!match) continue;
+    const prefix = match[1].toUpperCase();
+    const seq = parseInt(match[2], 10);
+    if (!Number.isFinite(seq) || seq < 0) continue;
+    if (prefix === 'CPX' && seq > maxCardSeq) {
+      maxCardSeq = seq;
+    } else if (prefix === 'BIN' && seq > maxBinSeq) {
+      maxBinSeq = seq;
+    } else if (prefix === 'SLB' && seq > maxSlabSeq) {
+      maxSlabSeq = seq;
+    }
+  }
+
+  if (
+    maxCardSeq === counters.card_seq &&
+    maxBinSeq === counters.bin_seq &&
+    maxSlabSeq === counters.slab_seq
+  ) {
+    return counters;
+  }
+
+  return {
+    ...counters,
+    card_seq: maxCardSeq,
+    bin_seq: maxBinSeq,
+    slab_seq: maxSlabSeq,
+  };
+}
+
 /**
  * Mints unique, collision-free card IDs for a batch of cards from live catalog
- * counters and live cards. Any ID already present in `existingCards` (or earlier
- * in the same batch) is skipped while advancing the counter so counters stay
- * consistent with the highest assigned sequence.
+ * counters and live cards. First raises any stale counter to at least the highest
+ * existing card ID of its series, and skips any ID already present in `existingCards`
+ * (or earlier in the same batch) while advancing counters cleanly.
  */
 export function assignLiveBatchCardIds(
   items: LiveBatchCardInput[],
   liveCounters: CatalogCounters,
   existingCards: CardRecord[]
 ): { cards: CardRecord[]; counters: CatalogCounters } {
-  const nextCounters: CatalogCounters = { ...liveCounters };
+  const nextCounters: CatalogCounters = {
+    ...reconcileCountersWithCards(liveCounters, existingCards),
+  };
   const usedIds = new Set<string>();
   for (const card of existingCards) {
     if (typeof card.id === 'string' && card.id) {

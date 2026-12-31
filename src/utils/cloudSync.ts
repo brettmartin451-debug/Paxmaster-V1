@@ -7,6 +7,7 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  getDocsFromServer,
   limit,
   onSnapshot,
   query,
@@ -50,7 +51,11 @@ import { getAuthAndAppCheckHeaders } from './apiClient';
 import { markFirestoreCacheObserved } from './localCatalogCache';
 import { recordFirestoreUsage } from './usageTracker';
 import { formatUserFriendlyError } from './userErrors';
-import { ASSUMED_ZERO_COST_BASIS_NOTE, formatTxnId } from './catalogUtils';
+import {
+  ASSUMED_ZERO_COST_BASIS_NOTE,
+  formatTxnId,
+  reconcileCountersWithCards,
+} from './catalogUtils';
 
 const SAFE_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const COMPACT_TXN_DATE_RE = /^\d{8}$/;
@@ -76,6 +81,7 @@ const VALID_WALLPAPERS = new Set<WallpaperId>([
 ]);
 
 export interface CloudWorkspaceProfile {
+  source?: 'shared_meta' | 'owner_profile';
   schema: string;
   counters: CatalogCounters;
   workspaceName?: string | null;
@@ -913,11 +919,29 @@ function docToSetMapping(raw: Record<string, unknown>): SetGroupMapping {
   return entry;
 }
 
-interface BatchWriteItem {
+export interface BatchWriteItem {
   kind: 'set' | 'update' | 'delete';
   ref: ReturnType<typeof doc>;
   docId?: string;
   data?: Record<string, unknown>;
+  /**
+   * Optional update-safe payload (omitting immutable `ownerId`, `id`, and `createdAt`)
+   * used ONLY when server read-back confirms a `set` target already exists on Firestore
+   * (e.g. concurrent create or a batch that committed on server before a client stream error).
+   */
+  updateFallbackData?: Record<string, unknown>;
+}
+
+export function toUpdateFallbackItem(item: BatchWriteItem): BatchWriteItem {
+  if (item.kind !== 'set' || !item.updateFallbackData) {
+    return item;
+  }
+  return {
+    kind: 'update',
+    ref: item.ref,
+    docId: item.docId,
+    data: item.updateFallbackData,
+  };
 }
 
 interface ChunkCommitOptions {
@@ -1218,6 +1242,8 @@ async function executeSingleItemWithRetry(item: BatchWriteItem): Promise<void> {
  * before parallel waves, and tracks exact server-acknowledged writes (never inferred).
  */
 const MAX_FIRESTORE_BATCH_OPS = 500;
+const REPLACE_WRITE_BATCH_OPS = 100;
+const REPLACE_DELETE_BATCH_OPS = 250;
 const MAX_FIRESTORE_BATCH_BYTES = 4_500_000; // Safe headroom below Firestore's 10 MiB request cap
 
 function estimateBatchItemBytes(item: BatchWriteItem): number {
@@ -1301,6 +1327,9 @@ async function commitInChunks(
 
   let committedItems = 0;
   let committedChunks = 0;
+  // Adaptive ceiling learned if Firestore rules / payload limits reject oversized batches:
+  // prevents repeating the same binary-split failures on every subsequent chunk.
+  let learnedMaxBatchSize = chunkSize;
 
   const commitBatchRaw = async (chunk: BatchWriteItem[]): Promise<void> => {
     if (chunk.length === 1) {
@@ -1323,13 +1352,56 @@ async function commitInChunks(
   };
 
   /**
-   * Commits a chunk; on transient errors retries once; if a multi-op batch fails due to a
-   * payload/expression ceiling or single bad doc, recursively splits in half so valid halves
-   * succeed cleanly and any bad doc is isolated with exact diagnostics.
+   * If a multi-op `set` batch encounters a transient error (where Firestore may have
+   * committed the atomic batch on the server before the client saw the error), probe
+   * the first `set` item on the server. If it already exists, convert `set` items with
+   * `updateFallbackData` to idempotent `update` items so retries never collide with
+   * `createdAt` immutability.
+   */
+  const convertSetsIfAlreadyCommitted = async (
+    chunk: BatchWriteItem[]
+  ): Promise<BatchWriteItem[]> => {
+    const firstSetWithFallback = chunk.find(
+      (it) => it.kind === 'set' && Boolean(it.updateFallbackData)
+    );
+    if (!firstSetWithFallback) return chunk;
+    try {
+      const snap = await getDocFromServer(firstSetWithFallback.ref);
+      if (snap.exists()) {
+        return chunk.map((it) => toUpdateFallbackItem(it));
+      }
+    } catch {
+      // Fall back to existing chunk if probe fails
+    }
+    return chunk;
+  };
+
+  /**
+   * Commits a chunk; respects `learnedMaxBatchSize`, handles transient errors safely
+   * (converting already-committed `set` batches to idempotent `update`s), and if a
+   * multi-op batch fails due to a rule/payload ceiling or single bad doc, recursively
+   * splits in half while remembering the working batch ceiling for later chunks.
    */
   const commitChunkAdaptive = async (
     chunk: BatchWriteItem[]
   ): Promise<{ failedItem?: BatchWriteItem; error?: unknown; committedCount: number }> => {
+    if (chunk.length > learnedMaxBatchSize) {
+      let totalCommitted = 0;
+      for (let offset = 0; offset < chunk.length; offset += learnedMaxBatchSize) {
+        const sub = chunk.slice(offset, offset + learnedMaxBatchSize);
+        const subRes = await commitChunkAdaptive(sub);
+        totalCommitted += subRes.committedCount;
+        if (subRes.error) {
+          return {
+            failedItem: subRes.failedItem,
+            error: subRes.error,
+            committedCount: totalCommitted,
+          };
+        }
+      }
+      return { committedCount: totalCommitted };
+    }
+
     try {
       await commitBatchRaw(chunk);
       return { committedCount: chunk.length };
@@ -1343,28 +1415,69 @@ async function commitInChunks(
 
       if (transient) {
         await new Promise((resolve) => setTimeout(resolve, 400));
+        const retryChunk = await convertSetsIfAlreadyCommitted(chunk);
         try {
-          await commitBatchRaw(chunk);
-          return { committedCount: chunk.length };
+          await commitBatchRaw(retryChunk);
+          return { committedCount: retryChunk.length };
         } catch (retryErr) {
-          if (chunk.length === 1) {
-            return { failedItem: chunk[0], error: retryErr, committedCount: 0 };
+          if (retryChunk.length === 1) {
+            // If a single-doc `set` collided with an already-existing doc on server, recover cleanly
+            const single = retryChunk[0];
+            if (
+              extractFirestoreErrorDetails(retryErr).code === 'permission-denied' &&
+              single.kind === 'set' &&
+              single.updateFallbackData
+            ) {
+              try {
+                const snap = await getDocFromServer(single.ref);
+                if (snap.exists()) {
+                  await executeSingleItemWithRetry(toUpdateFallbackItem(single));
+                  recordBatchItemsUsage([single], workspaceOwnerId);
+                  return { committedCount: 1 };
+                }
+              } catch {
+                // Keep original error if fallback fails
+              }
+            }
+            return { failedItem: single, error: retryErr, committedCount: 0 };
           }
-          // Fall through to split below if batch size contributed to failure
+          // Fall through to split below using retryChunk
+          chunk = retryChunk;
         }
       }
 
       if (chunk.length === 1) {
-        return { failedItem: chunk[0], error: err, committedCount: 0 };
+        const single = chunk[0];
+        if (code === 'permission-denied' && single.kind === 'set' && single.updateFallbackData) {
+          try {
+            const snap = await getDocFromServer(single.ref);
+            if (snap.exists()) {
+              await executeSingleItemWithRetry(toUpdateFallbackItem(single));
+              recordBatchItemsUsage([single], workspaceOwnerId);
+              return { committedCount: 1 };
+            }
+          } catch (fallbackErr) {
+            return { failedItem: single, error: fallbackErr, committedCount: 0 };
+          }
+        }
+        return { failedItem: single, error: err, committedCount: 0 };
       }
 
-      // Split batch in half and commit left then right to recover from size limits or isolate exact failing doc
+      // Split batch in half and commit left then right to recover from rule/size limits
+      // or isolate any single bad document.
       const mid = Math.ceil(chunk.length / 2);
-      const leftRes = await commitChunkAdaptive(chunk.slice(0, mid));
+      const leftSlice = chunk.slice(0, mid);
+      const rightSlice = chunk.slice(mid);
+      const leftRes = await commitChunkAdaptive(leftSlice);
       if (leftRes.error) {
         return leftRes;
       }
-      const rightRes = await commitChunkAdaptive(chunk.slice(mid));
+      // Left half succeeded after the full chunk failed -> lower learned ceiling so remaining
+      // chunks skip doomed oversized batches.
+      if (leftSlice.length < learnedMaxBatchSize) {
+        learnedMaxBatchSize = leftSlice.length;
+      }
+      const rightRes = await commitChunkAdaptive(rightSlice);
       if (rightRes.error) {
         return {
           failedItem: rightRes.failedItem,
@@ -2005,6 +2118,7 @@ export function subscribeToCloudWorkspace(
         knownDocs.sharedMetaExists = true;
         const data = snap.data();
         callbacks.onProfile({
+          source: 'shared_meta',
           schema: typeof data.schema === 'string' ? data.schema : 'cardpax-inventory-v1',
           counters: sanitizeCounters(data.counters as Partial<CatalogCounters>),
           workspaceName: typeof data.workspaceName === 'string' ? data.workspaceName : null,
@@ -2044,6 +2158,7 @@ export function subscribeToCloudWorkspace(
             ? (data.themeWallpaper as WallpaperId)
             : null;
           callbacks.onProfile({
+            source: 'owner_profile',
             schema: typeof data.schema === 'string' ? data.schema : 'cardpax-inventory-v1',
             counters: sanitizeCounters(data.counters as Partial<CatalogCounters>),
             themeScheme,
@@ -3092,8 +3207,9 @@ export async function fetchWorkspaceVerificationResetAt(
 }
 
 /**
- * Fetches EVERY existing document ID in an owner-scoped subcollection using cursor pagination
- * (`startAfter`) so catalogs larger than 1,000 cards never truncate or misclassify existing docs.
+ * Fetches EVERY existing document ID in an owner-scoped subcollection directly from the
+ * Firestore server using cursor pagination (`startAfter`), bypassing `persistentLocalCache`
+ * so replace imports never misclassify already-existing docs as `set` creates.
  */
 async function fetchAllOwnerDocIds(
   workspaceOwnerId: string,
@@ -3105,7 +3221,7 @@ async function fetchAllOwnerDocIds(
   let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
   const PAGE_SIZE = 1000;
 
-  for (let page = 0; page < 25; page += 1) {
+  for (let page = 0; page < 200; page += 1) {
     try {
       const pageQuery: Query<DocumentData> = lastDoc
         ? query(
@@ -3115,7 +3231,7 @@ async function fetchAllOwnerDocIds(
             limit(PAGE_SIZE)
           )
         : query(colRef, where('ownerId', '==', workspaceOwnerId), limit(PAGE_SIZE));
-      const snap: QuerySnapshot<DocumentData> = await getDocs(pageQuery);
+      const snap: QuerySnapshot<DocumentData> = await getDocsFromServer(pageQuery);
       snap.docs.forEach((docSnap: QueryDocumentSnapshot<DocumentData>) => {
         ids.add(docSnap.id);
       });
@@ -3165,32 +3281,19 @@ export async function replaceCloudCatalog(
   const startedAt = Date.now();
   ensureKnownUid(workspaceOwnerId);
 
-  const writeConcurrency = 10;
-  const deleteConcurrency = 12;
+  const writeConcurrency = 3;
+  const deleteConcurrency = 3;
 
-  // Phase 1: Reuse server-confirmed live-subscribed document IDs when available;
-  // fall back to paginated getDocs only when no live subscription state exists.
+  // Phase 1: ALWAYS fetch authoritative existing document IDs directly from the Firestore
+  // server (`getDocsFromServer`). Never trust potentially stale `knownDocs` on full-replace
+  // imports or retries — an out-of-date set causes `set()` collisions against `createdAt`
+  // immutability and can miss stale docs during Phase 5 cleanup.
   options?.onProgress?.({ phase: 'fetch_existing', done: 0, total: 3 });
-  const { ids: remoteCardIds } = await resolveExistingCollectionIds({
-    uidMatch: knownDocs.uid === workspaceOwnerId,
-    liveSynced: knownDocs.cardsLiveSynced,
-    liveIds: knownDocs.cards,
-    fetchFallback: () => fetchAllOwnerDocIds(workspaceOwnerId, 'cards'),
-  });
+  const remoteCardIds = await fetchAllOwnerDocIds(workspaceOwnerId, 'cards');
   options?.onProgress?.({ phase: 'fetch_existing', done: 1, total: 3 });
-  const { ids: remoteBoxIds } = await resolveExistingCollectionIds({
-    uidMatch: knownDocs.uid === workspaceOwnerId,
-    liveSynced: knownDocs.bulkBoxesLiveSynced,
-    liveIds: knownDocs.bulkBoxes,
-    fetchFallback: () => fetchAllOwnerDocIds(workspaceOwnerId, 'bulkBoxes'),
-  });
+  const remoteBoxIds = await fetchAllOwnerDocIds(workspaceOwnerId, 'bulkBoxes');
   options?.onProgress?.({ phase: 'fetch_existing', done: 2, total: 3 });
-  const { ids: remoteVerificationIds } = await resolveExistingCollectionIds({
-    uidMatch: knownDocs.uid === workspaceOwnerId,
-    liveSynced: knownDocs.verificationsLiveSynced,
-    liveIds: knownDocs.verifications,
-    fetchFallback: () => fetchAllOwnerDocIds(workspaceOwnerId, 'verifications'),
-  });
+  const remoteVerificationIds = await fetchAllOwnerDocIds(workspaceOwnerId, 'verifications');
   options?.onProgress?.({ phase: 'fetch_existing', done: 3, total: 3 });
 
   // Deduplicate incoming cards (last-write-wins) so duplicate IDs in a file never collide set vs update
@@ -3227,12 +3330,13 @@ export async function replaceCloudCatalog(
   for (const card of dedupedCards.values()) {
     nextCardIds.add(card.id);
     const ref = doc(db, 'users', workspaceOwnerId, 'cards', card.id);
+    const updatePayload = { ...buildCardFields(card), updatedAt: serverTimestamp() };
     if (remoteCardIds.has(card.id)) {
       cardWriteItems.push({
         kind: 'update',
         ref,
         docId: card.id,
-        data: { ...buildCardFields(card), updatedAt: serverTimestamp() },
+        data: updatePayload,
       });
     } else {
       cardWriteItems.push({
@@ -3246,6 +3350,7 @@ export async function replaceCloudCatalog(
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         },
+        updateFallbackData: updatePayload,
       });
     }
   }
@@ -3253,12 +3358,13 @@ export async function replaceCloudCatalog(
   for (const box of dedupedBoxes.values()) {
     nextBoxIds.add(box.id);
     const ref = doc(db, 'users', workspaceOwnerId, 'bulkBoxes', box.id);
+    const updatePayload = { ...buildBulkBoxFields(box), updatedAt: serverTimestamp() };
     if (remoteBoxIds.has(box.id)) {
       boxWriteItems.push({
         kind: 'update',
         ref,
         docId: box.id,
-        data: { ...buildBulkBoxFields(box), updatedAt: serverTimestamp() },
+        data: updatePayload,
       });
     } else {
       boxWriteItems.push({
@@ -3272,6 +3378,7 @@ export async function replaceCloudCatalog(
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         },
+        updateFallbackData: updatePayload,
       });
     }
   }
@@ -3302,43 +3409,60 @@ export async function replaceCloudCatalog(
 
   let chunksCommitted = 0;
 
-  // Phase 2: Commit ALL card writes FIRST in batched writeBatch commits up to 500 ops (Task 6)
+  // Phase 2: Commit ALL card writes FIRST in rule-budget-safe adaptive batches.
   // Abort before any deletes if any batch fails.
   options?.onProgress?.({ phase: 'write_cards', done: 0, total: cardWriteItems.length });
-  const cardCommit = await commitInChunks(cardWriteItems, `users/${workspaceOwnerId}/cards`, {
-    chunkSize: MAX_FIRESTORE_BATCH_OPS,
-    concurrency: Math.min(writeConcurrency, 4),
-    phase: 'write_cards',
-    workspaceOwnerId,
-    abortedBeforeDeletes: true,
-    isolateOnFailure: true,
-    onProgress: (done, total) => options?.onProgress?.({ phase: 'write_cards', done, total }),
-  });
+  let cardCommit: ChunkCommitResult;
+  try {
+    cardCommit = await commitInChunks(cardWriteItems, `users/${workspaceOwnerId}/cards`, {
+      chunkSize: REPLACE_WRITE_BATCH_OPS,
+      concurrency: writeConcurrency,
+      phase: 'write_cards',
+      workspaceOwnerId,
+      abortedBeforeDeletes: true,
+      isolateOnFailure: true,
+      onProgress: (done, total) => options?.onProgress?.({ phase: 'write_cards', done, total }),
+    });
+  } catch (err) {
+    knownDocs.cardsLiveSynced = false;
+    throw err;
+  }
   chunksCommitted += cardCommit.committedChunks;
 
-  // Phase 3: Commit ALL bulk box writes BEFORE any deletes (batched up to 500 ops)
+  // Phase 3: Commit ALL bulk box writes BEFORE any deletes
   options?.onProgress?.({ phase: 'write_boxes', done: 0, total: boxWriteItems.length });
-  const boxCommit = await commitInChunks(boxWriteItems, `users/${workspaceOwnerId}/bulkBoxes`, {
-    chunkSize: MAX_FIRESTORE_BATCH_OPS,
-    concurrency: Math.min(writeConcurrency, 4),
-    phase: 'write_boxes',
-    workspaceOwnerId,
-    abortedBeforeDeletes: true,
-    isolateOnFailure: true,
-    priorWrittenCards: cardCommit.committedItems,
-    onProgress: (done, total) => options?.onProgress?.({ phase: 'write_boxes', done, total }),
-  });
+  let boxCommit: ChunkCommitResult;
+  try {
+    boxCommit = await commitInChunks(boxWriteItems, `users/${workspaceOwnerId}/bulkBoxes`, {
+      chunkSize: REPLACE_WRITE_BATCH_OPS,
+      concurrency: writeConcurrency,
+      phase: 'write_boxes',
+      workspaceOwnerId,
+      abortedBeforeDeletes: true,
+      isolateOnFailure: true,
+      priorWrittenCards: cardCommit.committedItems,
+      onProgress: (done, total) => options?.onProgress?.({ phase: 'write_boxes', done, total }),
+    });
+  } catch (err) {
+    knownDocs.bulkBoxesLiveSynced = false;
+    throw err;
+  }
   chunksCommitted += boxCommit.committedChunks;
 
-  // Phase 4: Update counters, schema, and lossless catalog metadata ONLY after all writes succeeded
+  // Phase 4: Update counters (always floored to at least the highest existing card ID of each
+  // series), schema, and lossless catalog metadata ONLY after all writes succeeded
+  const reconciledCounters = reconcileCountersWithCards(
+    catalog.counters,
+    Array.from(dedupedCards.values())
+  );
   options?.onProgress?.({ phase: 'update_meta', done: 0, total: 1 });
   try {
     await syncWorkspaceMeta(
       workspaceOwnerId,
       {
-        counters: catalog.counters,
+        counters: reconciledCounters,
         schema: catalog.schema,
-        extraCounters: extractExtraCounters(catalog.counters),
+        extraCounters: extractExtraCounters(reconciledCounters),
         extraMeta: extractExtraCatalogMeta(catalog),
       },
       options
@@ -3494,8 +3618,8 @@ export async function replaceCloudCatalog(
       staleDeleteItems,
       `users/${workspaceOwnerId}/cleanup`,
       {
-        chunkSize: MAX_FIRESTORE_BATCH_OPS,
-        concurrency: Math.min(deleteConcurrency, 4),
+        chunkSize: REPLACE_DELETE_BATCH_OPS,
+        concurrency: deleteConcurrency,
         phase: 'delete_stale',
         workspaceOwnerId,
         abortedBeforeDeletes: false,

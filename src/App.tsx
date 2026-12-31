@@ -50,6 +50,7 @@ import {
   syncWorkspaceTheme,
   verifyMembershipStatus,
   wipeOwnerCloudWorkspace,
+  type CardsSnapshotMeta,
   type CloudBatchSyncErrorDetails,
   type CloudSyncProgress,
   type ReplaceCloudCatalogResult,
@@ -126,6 +127,7 @@ import {
   hasMarketPriceChanged,
   isLocatedCard,
   mergeMonotonicTxnCounters,
+  reconcileCountersWithCards,
   todayCompactDate,
   todayISO,
   triggerCatalogDownload,
@@ -546,6 +548,11 @@ export default function App() {
   const pendingPersistRef = useRef<CardPaxCatalog | null>(null);
   const auditRunningRef = useRef(false);
   const autoAuditTriggeredRef = useRef(false);
+  const bulkReplaceActiveRef = useRef(false);
+  const deferredRemoteCardsRef = useRef<{ cards: CardRecord[]; meta: CardsSnapshotMeta } | null>(
+    null
+  );
+  const sharedMetaDeliveredRef = useRef(false);
 
   // Proposal approval in-flight tracking & failure reporting (Task 3)
   const [approvingCardIds, setApprovingCardIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -1229,10 +1236,14 @@ export default function App() {
           }
         }
 
+        sharedMetaDeliveredRef.current = false;
         unsubscribeWorkspace = subscribeToCloudWorkspace(
           targetWorkspaceUid,
           {
             onProfile: (profile) => {
+              if (profile.source === 'shared_meta') {
+                sharedMetaDeliveredRef.current = true;
+              }
               if (profile.ownerLabel) {
                 setWorkspaceOwnerLabel(profile.ownerLabel);
                 if (sharedConnection && sharedConnection.ownerLabel !== profile.ownerLabel) {
@@ -1253,10 +1264,34 @@ export default function App() {
                   bulk_boxes: [],
                 };
                 const restoredMeta = profile.extraMeta ?? {};
-                const restoredCounters = mergeMonotonicTxnCounters(prev?.counters, {
-                  ...(profile.extraCounters ?? {}),
-                  ...profile.counters,
-                });
+                // `users/{uid}/meta/workspace` (`shared_meta`) is updated by all roles
+                // (Owner, Co-Owner, Assistant), while `users/{uid}` (`owner_profile`) is only
+                // updated by the Owner and can lag behind member card creations. Once
+                // `shared_meta` has delivered, never allow `owner_profile` to rewind sequence counters.
+                const isLaggingOwnerProfile =
+                  profile.source === 'owner_profile' &&
+                  sharedMetaDeliveredRef.current &&
+                  Boolean(prev?.counters);
+                const incomingCounters = isLaggingOwnerProfile && prev
+                  ? {
+                      ...(profile.extraCounters ?? {}),
+                      ...profile.counters,
+                      card_seq: Math.max(prev.counters.card_seq, profile.counters.card_seq),
+                      bin_seq: Math.max(prev.counters.bin_seq, profile.counters.bin_seq),
+                      slab_seq: Math.max(prev.counters.slab_seq, profile.counters.slab_seq),
+                    }
+                  : {
+                      ...(profile.extraCounters ?? {}),
+                      ...profile.counters,
+                    };
+                const mergedTxnCounters = mergeMonotonicTxnCounters(
+                  prev?.counters,
+                  incomingCounters
+                );
+                const restoredCounters = reconcileCountersWithCards(
+                  mergedTxnCounters,
+                  base.cards
+                );
                 const next: CardPaxCatalog = {
                   ...restoredMeta,
                   ...base,
@@ -1311,6 +1346,13 @@ export default function App() {
               }
             },
             onCards: (remoteCards, meta) => {
+              // During an active full-catalog replace, defer intermediate live-listener echoes
+              // so hundreds of 5,000-card React re-renders and IndexedDB writes do not compete
+              // with Firestore's write stream and persistentLocalCache.
+              if (bulkReplaceActiveRef.current) {
+                deferredRemoteCardsRef.current = { cards: remoteCards, meta };
+                return;
+              }
               // Task 3: Never wipe a hydrated cached catalog with an empty initial cache snapshot while
               // waiting for Firestore server confirmation.
               const hasCachedCards = (catalogRef.current?.cards.length ?? 0) > 0;
@@ -1345,6 +1387,7 @@ export default function App() {
                 };
                 const next: CardPaxCatalog = {
                   ...base,
+                  counters: reconcileCountersWithCards(base.counters, remoteCards),
                   cards: remoteCards,
                 };
                 // Immediately save non-empty catalogs (or server-confirmed empty catalogs) to IndexedDB
@@ -1629,21 +1672,60 @@ export default function App() {
     });
   }, []);
 
+  const flushDeferredRemoteCards = useCallback(() => {
+    const deferred = deferredRemoteCardsRef.current;
+    deferredRemoteCardsRef.current = null;
+    if (!deferred) return;
+    const { cards: remoteCards, meta } = deferred;
+    if (meta.fromCache && remoteCards.length === 0 && (catalogRef.current?.cards.length ?? 0) > 0) {
+      return;
+    }
+    setCatalog((prev) => {
+      const base: CardPaxCatalog = prev ?? {
+        schema: 'cardpax-inventory-v1',
+        counters: { card_seq: 1, bin_seq: 1, slab_seq: 1 },
+        cards: [],
+        bulk_boxes: [],
+      };
+      const next: CardPaxCatalog = {
+        ...base,
+        counters: reconcileCountersWithCards(base.counters, remoteCards),
+        cards: remoteCards,
+      };
+      if (remoteCards.length > 0 || !meta.fromCache) {
+        persistCatalog(next, { immediate: true });
+      }
+      return next;
+    });
+  }, [persistCatalog]);
+
   const handlePushLocalToCloud = useCallback(async () => {
     const uid = cloudUidRef.current;
     if (!uid || !catalog || !permissions.canImportReplaceDatabase) return;
+    const reconciledCatalog: CardPaxCatalog = {
+      ...catalog,
+      counters: reconcileCountersWithCards(catalog.counters, catalog.cards),
+    };
     setCloudSyncing(true);
     setCloudSyncProgress(null);
     setCloudSyncError(null);
-    const metrics = computeCatalogVerificationMetrics(catalog);
+    const metrics = computeCatalogVerificationMetrics(reconciledCatalog);
     const workspaceIdentity = buildWorkspaceIdentitySummary();
+    bulkReplaceActiveRef.current = true;
+    deferredRemoteCardsRef.current = null;
+    let succeeded = false;
     try {
-      const result: ReplaceCloudCatalogResult = await replaceCloudCatalog(uid, catalog, {
+      const result: ReplaceCloudCatalogResult = await replaceCloudCatalog(uid, reconciledCatalog, {
         isSelfOwner: isSelfOwnerRef.current,
         role: activeRoleRef.current,
         onProgress: setCloudSyncProgress,
       });
-      pruneOrphanedCardAuxState(catalog.cards);
+      succeeded = true;
+      deferredRemoteCardsRef.current = null;
+      catalogRef.current = reconciledCatalog;
+      setCatalog(reconciledCatalog);
+      persistCatalog(reconciledCatalog, { immediate: true });
+      pruneOrphanedCardAuxState(reconciledCatalog.cards);
       setCloudSyncError(null);
       setPendingRetryCatalog(null);
       setImportReport({
@@ -1665,7 +1747,7 @@ export default function App() {
         dataSafeHint: 'Your existing cloud inventory was left untouched.',
       });
       setCloudSyncError(friendly);
-      setPendingRetryCatalog({ catalog, filename: 'Cloud Re-Sync (Current Catalog)' });
+      setPendingRetryCatalog({ catalog: reconciledCatalog, filename: 'Cloud Re-Sync (Current Catalog)' });
       setImportReport({
         filename: 'Cloud Re-Sync (Current Catalog)',
         importedAt: new Date().toISOString(),
@@ -1676,14 +1758,20 @@ export default function App() {
       });
       showToast(friendly, 'error');
     } finally {
+      bulkReplaceActiveRef.current = false;
+      if (!succeeded) {
+        flushDeferredRemoteCards();
+      }
       setCloudSyncProgress(null);
       setCloudSyncing(false);
     }
   }, [
     buildWorkspaceIdentitySummary,
     catalog,
+    flushDeferredRemoteCards,
     formatCloudSyncError,
     permissions.canImportReplaceDatabase,
+    persistCatalog,
     pruneOrphanedCardAuxState,
     showToast,
   ]);
@@ -1777,8 +1865,12 @@ export default function App() {
         return { ok: false, message: validated.error };
       }
 
-      const metrics = computeCatalogVerificationMetrics(validated.catalog);
-      const count = validated.catalog.cards.length;
+      const importedCatalog: CardPaxCatalog = {
+        ...validated.catalog,
+        counters: reconcileCountersWithCards(validated.catalog.counters, validated.catalog.cards),
+      };
+      const metrics = computeCatalogVerificationMetrics(importedCatalog);
+      const count = importedCatalog.cards.length;
       // Report #9 Task 6: If the user is signed in and workspace bootstrap is still finishing,
       // wait briefly for cloudReadyRef so the import wizard never contradicts itself by falling
       // back to "not signed in to cloud sync" while the user is actively signed in.
@@ -1800,15 +1892,21 @@ export default function App() {
         setCloudSyncing(true);
         setCloudSyncProgress(null);
         setCloudSyncError(null);
+        bulkReplaceActiveRef.current = true;
+        deferredRemoteCardsRef.current = null;
+        let succeeded = false;
         try {
-          const cloudResult = await replaceCloudCatalog(targetUid, validated.catalog, {
+          const cloudResult = await replaceCloudCatalog(targetUid, importedCatalog, {
             isSelfOwner: isSelfOwnerRef.current,
             role: activeRoleRef.current,
             onProgress: setCloudSyncProgress,
           });
-          setCatalog(validated.catalog);
-          persistCatalog(validated.catalog);
-          pruneOrphanedCardAuxState(validated.catalog.cards);
+          succeeded = true;
+          deferredRemoteCardsRef.current = null;
+          catalogRef.current = importedCatalog;
+          setCatalog(importedCatalog);
+          persistCatalog(importedCatalog, { immediate: true });
+          pruneOrphanedCardAuxState(importedCatalog.cards);
           setSourceFilename(`Cloud Sync (${file.name})`);
           setSelectedCardId(null);
           setSessionSales([]);
@@ -1839,7 +1937,7 @@ export default function App() {
             dataSafeHint: 'Existing cloud inventory was NOT deleted.',
           });
           setCloudSyncError(friendly);
-          setPendingRetryCatalog({ catalog: validated.catalog, filename: file.name });
+          setPendingRetryCatalog({ catalog: importedCatalog, filename: file.name });
           setImportReport({
             filename: file.name,
             importedAt: new Date().toISOString(),
@@ -1857,15 +1955,20 @@ export default function App() {
           });
           return { ok: false, message: friendly, count };
         } finally {
+          bulkReplaceActiveRef.current = false;
+          if (!succeeded) {
+            flushDeferredRemoteCards();
+          }
           setCloudSyncProgress(null);
           setCloudSyncing(false);
         }
       }
 
       // Offline / local-only session
-      setCatalog(validated.catalog);
-      persistCatalog(validated.catalog);
-      pruneOrphanedCardAuxState(validated.catalog.cards);
+      catalogRef.current = importedCatalog;
+      setCatalog(importedCatalog);
+      persistCatalog(importedCatalog, { immediate: true });
+      pruneOrphanedCardAuxState(importedCatalog.cards);
       setSourceFilename(file.name);
       setSelectedCardId(null);
       setSessionSales([]);
@@ -1889,6 +1992,7 @@ export default function App() {
     },
     [
       buildWorkspaceIdentitySummary,
+      flushDeferredRemoteCards,
       formatCloudSyncError,
       permissions.canImportReplaceDatabase,
       persistCatalog,
@@ -1901,20 +2005,30 @@ export default function App() {
   const handleRetryPendingCloudImport = useCallback(async () => {
     const uid = cloudUidRef.current;
     if (!uid || !cloudReadyRef.current || !pendingRetryCatalog) return;
-    const { catalog: pendingCat, filename } = pendingRetryCatalog;
+    const { catalog: rawPendingCat, filename } = pendingRetryCatalog;
+    const pendingCat: CardPaxCatalog = {
+      ...rawPendingCat,
+      counters: reconcileCountersWithCards(rawPendingCat.counters, rawPendingCat.cards),
+    };
     const metrics = computeCatalogVerificationMetrics(pendingCat);
     const workspaceIdentity = buildWorkspaceIdentitySummary();
     setCloudSyncing(true);
     setCloudSyncProgress(null);
     setCloudSyncError(null);
+    bulkReplaceActiveRef.current = true;
+    deferredRemoteCardsRef.current = null;
+    let succeeded = false;
     try {
       const cloudResult = await replaceCloudCatalog(uid, pendingCat, {
         isSelfOwner: isSelfOwnerRef.current,
         role: activeRoleRef.current,
         onProgress: setCloudSyncProgress,
       });
+      succeeded = true;
+      deferredRemoteCardsRef.current = null;
+      catalogRef.current = pendingCat;
       setCatalog(pendingCat);
-      persistCatalog(pendingCat);
+      persistCatalog(pendingCat, { immediate: true });
       pruneOrphanedCardAuxState(pendingCat.cards);
       setSourceFilename(`Cloud Sync (${filename})`);
       setSelectedCardId(null);
@@ -1950,11 +2064,16 @@ export default function App() {
       });
       showToast(friendly, 'error');
     } finally {
+      bulkReplaceActiveRef.current = false;
+      if (!succeeded) {
+        flushDeferredRemoteCards();
+      }
       setCloudSyncProgress(null);
       setCloudSyncing(false);
     }
   }, [
     buildWorkspaceIdentitySummary,
+    flushDeferredRemoteCards,
     formatCloudSyncError,
     pendingRetryCatalog,
     persistCatalog,
@@ -2198,37 +2317,45 @@ export default function App() {
   }, []);
 
   const handleCreateCard = useCallback(
-    (rawCard: CardRecord, counterKey: 'card_seq' | 'bin_seq' | 'slab_seq') => {
-      const newCard: CardRecord =
-        activeRole === 'assistant'
-          ? {
-              ...rawCard,
-              cost_basis: 0,
-              basis_note: rawCard.basis_note?.trim() || ASSUMED_ZERO_COST_BASIS_NOTE,
-            }
-          : rawCard;
+    (rawCard: CardRecord, counterKey: 'card_seq' | 'bin_seq' | 'slab_seq'): CardRecord => {
       const current = catalogRef.current;
-      const nextCounters = current
-        ? {
-            ...current.counters,
-            [counterKey]: current.counters[counterKey] + 1,
-          }
-        : null;
-      updateCatalog((prev) => ({
-        ...prev,
-        counters: {
-          ...prev.counters,
-          [counterKey]: prev.counters[counterKey] + 1,
-        },
-        cards: [newCard, ...prev.cards],
-      }));
+      const baseCounters = current?.counters ?? { card_seq: 0, bin_seq: 0, slab_seq: 0 };
+      const baseCards = current?.cards ?? [];
+      const { cards: idAssignedCards, counters: nextCounters } = assignLiveBatchCardIds(
+        [{ card: rawCard, counterKey }],
+        baseCounters,
+        baseCards
+      );
+      const newCard = applyRoleCostBasisPolicy(idAssignedCards[0], activeRole, false);
+
+      if (current) {
+        // Advance catalogRef synchronously so back-to-back calls before React commits cannot collide
+        catalogRef.current = {
+          ...current,
+          counters: nextCounters,
+          cards: [newCard, ...current.cards],
+        };
+      }
+
+      updateCatalog((prev) => {
+        const exists = prev.cards.some((c) => c.id === newCard.id);
+        return {
+          ...prev,
+          counters: {
+            ...prev.counters,
+            card_seq: Math.max(prev.counters.card_seq, nextCounters.card_seq),
+            bin_seq: Math.max(prev.counters.bin_seq, nextCounters.bin_seq),
+            slab_seq: Math.max(prev.counters.slab_seq, nextCounters.slab_seq),
+          },
+          cards: exists ? prev.cards : [newCard, ...prev.cards],
+        };
+      });
       runCloudWrite(async (uid, role, selfOwner) => {
         await syncUpsertCard(uid, newCard, role);
-        if (nextCounters) {
-          await syncWorkspaceMeta(uid, { counters: nextCounters }, { isSelfOwner: selfOwner, role });
-        }
+        await syncWorkspaceMeta(uid, { counters: nextCounters }, { isSelfOwner: selfOwner, role });
       });
       showToast(`Created ${newCard.id} — ${newCard.name}`);
+      return newCard;
     },
     [activeRole, updateCatalog, showToast, runCloudWrite]
   );
