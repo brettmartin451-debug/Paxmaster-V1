@@ -1,5 +1,15 @@
-import { useMemo, useState } from 'react';
-import { ArrowRight, Clock, Download, PlayCircle, Tag, Archive } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Archive,
+  ArrowRight,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Download,
+  PlayCircle,
+  Tag,
+} from 'lucide-react';
 import type { BulkBoxRecord, CardRecord } from '../types/catalog';
 import {
   formatCurrency,
@@ -7,7 +17,6 @@ import {
   isLocatedCard,
   todayISO,
 } from '../utils/catalogUtils';
-import { daysBetweenISO } from '../utils/workbenchAnalytics';
 import { exportActiveInventoryCsv, exportSoldLedgerCsv } from '../utils/csvExport';
 import {
   formatSignedCurrency,
@@ -17,6 +26,14 @@ import {
   getMarketComparison,
   getMarketDeltaTextClass,
 } from '../utils/pricingAnalytics';
+import {
+  VALID_AGING_THRESHOLDS,
+  computeAgingReport,
+  computePlacementStats,
+  computeSoldReport,
+  loadReportsPreferences,
+  saveReportsPreferences,
+} from '../utils/reportsAnalytics';
 
 interface ReportsViewProps {
   cards: CardRecord[];
@@ -37,134 +54,60 @@ export default function ReportsView({
   onOpenLabels,
   onOpenBulkBoxes,
 }: ReportsViewProps) {
-  const [startDate, setStartDate] = useState<string>('2026-10-01');
-  const [endDate, setEndDate] = useState<string>(todayISO());
-  const [agingThresholdDays, setAgingThresholdDays] = useState<number>(60);
-  const [agingHighMarginOnly, setAgingHighMarginOnly] = useState<boolean>(false);
+  // Default Sold range to All Time (no hardcoded user-specific calendar date)
+  const [startDate, setStartDate] = useState<string>('');
+  const [endDate, setEndDate] = useState<string>('');
 
-  const locatedCards = useMemo(() => cards.filter(isLocatedCard), [cards]);
+  // Persist Aging view preferences across tab switches and page reloads
+  const [initialPrefs] = useState(() => loadReportsPreferences());
+  const [agingThresholdDays, setAgingThresholdDays] = useState<number>(
+    initialPrefs.agingThresholdDays
+  );
+  const [agingHighMarginOnly, setAgingHighMarginOnly] = useState<boolean>(
+    initialPrefs.agingHighMarginOnly
+  );
+  const [showUnlocatedPlacementList, setShowUnlocatedPlacementList] = useState<boolean>(false);
+  const [showDatelessAgingList, setShowDatelessAgingList] = useState<boolean>(false);
+  const [showAllDatelessAging, setShowAllDatelessAging] = useState<boolean>(false);
 
-  // 1. Value by Placement (in-stock located cards)
-  const placementStats = useMemo(() => {
-    const groups = new Map<
-      string,
-      {
-        placement: string;
-        count: number;
-        market: number;
-        asking: number;
-        cost: number;
-        knownCostCount: number;
-        knownCostAsking: number;
-      }
-    >();
+  useEffect(() => {
+    saveReportsPreferences({
+      agingThresholdDays,
+      agingHighMarginOnly,
+    });
+  }, [agingThresholdDays, agingHighMarginOnly]);
 
-    // Ensure standard placements always appear
-    for (const p of ['display_case', 'binder', 'bulk_bin']) {
-      groups.set(p, {
-        placement: p,
-        count: 0,
-        market: 0,
-        asking: 0,
-        cost: 0,
-        knownCostCount: 0,
-        knownCostAsking: 0,
-      });
-    }
+  // 1. Value by Placement (located in-stock cards + explicit disclosure of unlocated in-stock)
+  const placementStats = useMemo(() => computePlacementStats(cards), [cards]);
 
-    let grandMarket = 0;
+  // 2. Sold Cards in Date Range (includes unlocated sold cards; discloses dateless sales when range-filtered)
+  const soldReport = useMemo(
+    () => computeSoldReport(cards, startDate, endDate),
+    [cards, startDate, endDate]
+  );
+  const {
+    soldInRange,
+    excludedDatelessSoldCards,
+    excludedDatelessRevenue,
+    unlocatedIncludedCount: unlocatedSoldCount,
+    totals: soldTotals,
+  } = soldReport;
 
-    for (const card of locatedCards) {
-      if (card.status !== 'in_stock') continue;
-      const key = card.placement || 'unassigned';
-      const entry = groups.get(key) ?? {
-        placement: key,
-        count: 0,
-        market: 0,
-        asking: 0,
-        cost: 0,
-        knownCostCount: 0,
-        knownCostAsking: 0,
-      };
-      entry.count += 1;
-      entry.market += card.market ?? 0;
-      const ask = typeof card.asking_price === 'number' && Number.isFinite(card.asking_price) ? card.asking_price : 0;
-      entry.asking += ask;
-      if (typeof card.cost_basis === 'number' && Number.isFinite(card.cost_basis)) {
-        entry.cost += card.cost_basis;
-        entry.knownCostCount += 1;
-        entry.knownCostAsking += ask > 0 ? ask : card.market ?? 0;
-      }
-      groups.set(key, entry);
-      grandMarket += card.market ?? 0;
-    }
-
-    return {
-      rows: Array.from(groups.values()),
-      grandMarket,
-    };
-  }, [locatedCards]);
-
-  // 2. Sold Cards in Date Range
-  const soldInRange = useMemo(() => {
-    return locatedCards
-      .filter((c) => {
-        if (c.status !== 'sold') return false;
-        const d = c.sold_date || '';
-        if (startDate && d && d < startDate) return false;
-        if (endDate && d && d > endDate) return false;
-        if ((startDate || endDate) && !d) return false;
-        return true;
-      })
-      .sort((a, b) => (b.sold_date || '').localeCompare(a.sold_date || ''));
-  }, [locatedCards, startDate, endDate]);
-
-  const soldTotals = useMemo(() => {
-    let revenue = 0;
-    let marketAtSale = 0;
-    let costBasis = 0;
-    let revenueWithKnownCost = 0;
-    let knownCostCount = 0;
-
-    for (const c of soldInRange) {
-      const sp = typeof c.sold_price === 'number' && Number.isFinite(c.sold_price) ? c.sold_price : 0;
-      revenue += sp;
-      marketAtSale += c.market_at_sale ?? c.market ?? 0;
-      if (typeof c.cost_basis === 'number' && Number.isFinite(c.cost_basis)) {
-        costBasis += c.cost_basis;
-        revenueWithKnownCost += sp;
-        knownCostCount += 1;
-      }
-    }
-    const realizedProfit = knownCostCount > 0 ? revenueWithKnownCost - costBasis : null;
-    const realizedMarginPct =
-      realizedProfit !== null && revenueWithKnownCost > 0
-        ? (realizedProfit / revenueWithKnownCost) * 100
-        : null;
-    const vsMarketPct =
-      marketAtSale > 0 ? ((revenue - marketAtSale) / marketAtSale) * 100 : null;
-
-    return {
-      revenue,
-      marketAtSale,
-      costBasis,
-      knownCostCount,
-      realizedProfit,
-      realizedMarginPct,
-      vsMarketPct,
-    };
-  }, [soldInRange]);
-
-  // 3. Current Holds
-  const holdCards = useMemo(
-    () => locatedCards.filter((c) => c.status === 'on_hold'),
-    [locatedCards]
+  // 3. Current Holds (includes unlocated holds)
+  const holdCards = useMemo(() => cards.filter((c) => c.status === 'on_hold'), [cards]);
+  const unlocatedHoldCount = useMemo(
+    () => holdCards.filter((c) => !isLocatedCard(c)).length,
+    [holdCards]
   );
 
-  // 4. Pending Labels
+  // 4. Pending Labels (includes unlocated pending labels)
   const pendingLabelCards = useMemo(
-    () => locatedCards.filter((c) => c.label_status === 'pending'),
-    [locatedCards]
+    () => cards.filter((c) => c.label_status === 'pending'),
+    [cards]
+  );
+  const unlocatedPendingLabelCount = useMemo(
+    () => pendingLabelCards.filter((c) => !isLocatedCard(c)).length,
+    [pendingLabelCards]
   );
 
   const totalBulkEst = useMemo(
@@ -172,71 +115,37 @@ export default function ReportsView({
     [bulkBoxes]
   );
 
-  // 5. Aging / Slow-Mover Inventory
-  const agingInventory = useMemo(() => {
-    const today = todayISO();
-    const items: Array<{
-      card: CardRecord;
-      daysInStock: number;
-      suggestedDiscountPrice: number;
-      marginPct: number | null;
-      profit: number | null;
-      discountedMarginPct: number | null;
-      isHighMargin: boolean;
-    }> = [];
-    let capitalTiedUp = 0;
-    let marketTiedUp = 0;
-    let highMarginCount = 0;
+  // 5. Aging / Slow-Mover Inventory (includes unlocated in-stock; surfaces dateless in-stock blind spot)
+  const agingInventory = useMemo(
+    () => computeAgingReport(cards, agingThresholdDays, agingHighMarginOnly),
+    [cards, agingThresholdDays, agingHighMarginOnly]
+  );
 
-    for (const card of locatedCards) {
-      if (card.status !== 'in_stock') continue;
-      const days = daysBetweenISO(card.date_added, today);
-      if (days === null || days < agingThresholdDays) continue;
-      const currentAsk = card.asking_price ?? card.market ?? 0;
-      const isBin = card.id.startsWith('BIN-') || (card.market > 0 && card.market < 1);
-      const suggestedDiscountPrice = isBin
-        ? 0.5
-        : Math.max(1, Math.round(currentAsk * 0.9));
-
-      const margin = getCardMarginMetrics(card);
-      const discountedMargin = getCardMarginMetrics(card, suggestedDiscountPrice);
-      const isHighMargin = margin.marginPct !== null && margin.marginPct >= 35;
-      if (isHighMargin) highMarginCount += 1;
-
-      if (agingHighMarginOnly && !isHighMargin) continue;
-
-      items.push({
-        card,
-        daysInStock: days,
-        suggestedDiscountPrice,
-        marginPct: margin.marginPct,
-        profit: margin.profit,
-        discountedMarginPct: discountedMargin.marginPct,
-        isHighMargin,
-      });
-      marketTiedUp += card.market ?? 0;
-      if (typeof card.cost_basis === 'number' && Number.isFinite(card.cost_basis)) {
-        capitalTiedUp += card.cost_basis;
-      }
-    }
-    items.sort((a, b) => b.daysInStock - a.daysInStock || (b.card.market ?? 0) - (a.card.market ?? 0));
-    return { items, capitalTiedUp, marketTiedUp, highMarginCount };
-  }, [locatedCards, agingThresholdDays, agingHighMarginOnly]);
-
-  const applyRangePreset = (days: number | 'all') => {
-    const end = todayISO();
-    setEndDate(end);
-    if (days === 'all') {
-      setStartDate('');
-      setEndDate('');
-      return;
-    }
+  const computeRelativeStartISO = (days: number): string => {
     const d = new Date();
     d.setDate(d.getDate() - days);
     const y = d.getFullYear();
     const m = String(d.getMonth() + 1).padStart(2, '0');
     const day = String(d.getDate()).padStart(2, '0');
-    setStartDate(`${y}-${m}-${day}`);
+    return `${y}-${m}-${day}`;
+  };
+
+  const activeRangePreset = useMemo<'all' | 7 | 30 | 'custom'>(() => {
+    if (!startDate && !endDate) return 'all';
+    const today = todayISO();
+    if (endDate === today && startDate === computeRelativeStartISO(7)) return 7;
+    if (endDate === today && startDate === computeRelativeStartISO(30)) return 30;
+    return 'custom';
+  }, [startDate, endDate]);
+
+  const applyRangePreset = (days: number | 'all') => {
+    if (days === 'all') {
+      setStartDate('');
+      setEndDate('');
+      return;
+    }
+    setEndDate(todayISO());
+    setStartDate(computeRelativeStartISO(days));
   };
 
   return (
@@ -376,6 +285,79 @@ export default function ReportsView({
             </tbody>
           </table>
         </div>
+
+        {/* Unlocated In-Stock Exclusion Disclosure (Report #20 Task 3) */}
+        {placementStats.unlocatedInStockCards.length > 0 && (
+          <div className="border-t border-[var(--pm-border-subtle)] bg-amber-50/75 dark:bg-amber-950/25">
+            <div className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              <div className="flex items-start gap-2 text-amber-950 dark:text-amber-200">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  Placement table excludes{' '}
+                  <strong className="font-mono">
+                    {placementStats.unlocatedInStockCards.length}
+                  </strong>{' '}
+                  unlocated in-stock{' '}
+                  {placementStats.unlocatedInStockCards.length === 1 ? 'card' : 'cards'} (
+                  <strong className="font-mono">
+                    {formatCurrency(placementStats.unlocatedMarketTotal)}
+                  </strong>{' '}
+                  market
+                  {placementStats.unlocatedAskingTotal > 0
+                    ? ` · ${formatCurrency(placementStats.unlocatedAskingTotal)} asking`
+                    : ''}
+                  ). Unlocated stock is included and marked &quot;Unlocated&quot; in the Active
+                  Inventory CSV.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowUnlocatedPlacementList((v) => !v)}
+                className="self-start sm:self-center min-h-[32px] px-3 rounded-lg border border-amber-300 dark:border-amber-700/70 bg-[var(--pm-surface)] hover:bg-amber-100/70 dark:hover:bg-amber-900/40 text-amber-900 dark:text-amber-200 font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                {showUnlocatedPlacementList ? (
+                  <>
+                    Hide list
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  </>
+                ) : (
+                  <>
+                    View {placementStats.unlocatedInStockCards.length} unlocated
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  </>
+                )}
+              </button>
+            </div>
+            {showUnlocatedPlacementList && (
+              <div className="border-t border-amber-200/70 dark:border-amber-800/50 divide-y divide-amber-200/50 dark:divide-amber-900/40 max-h-64 overflow-y-auto bg-[var(--pm-surface)]">
+                {placementStats.unlocatedInStockCards.map((card) => (
+                  <button
+                    key={card.id}
+                    type="button"
+                    onClick={() => onSelectCard(card.id)}
+                    className="w-full px-5 py-2.5 text-left hover:bg-[var(--pm-surface-hover)] flex items-center justify-between gap-3 text-xs transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono font-bold text-[var(--pm-ink-muted)] mr-2">
+                        {card.id}
+                      </span>
+                      <span className="font-semibold text-[var(--pm-ink)]">{card.name}</span>
+                      <span className="text-[var(--pm-ink-muted)] ml-1.5">
+                        · {card.set} · {card.condition} ·{' '}
+                        <span className="font-semibold text-amber-700 dark:text-amber-400">
+                          Unlocated
+                        </span>
+                      </span>
+                    </div>
+                    <span className="font-mono font-semibold text-[var(--pm-ink)] tabular-nums shrink-0">
+                      {formatCurrency(card.market)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       {/* 2. Sold Cards in Date Range */}
@@ -388,6 +370,16 @@ export default function ReportsView({
               </h2>
               <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
                 Filter realized sales and compare collected price against market at sale.
+                {unlocatedSoldCount > 0 && (
+                  <>
+                    {' '}
+                    Includes{' '}
+                    <span className="font-mono font-semibold text-[var(--pm-ink)]">
+                      {unlocatedSoldCount}
+                    </span>{' '}
+                    unlocated {unlocatedSoldCount === 1 ? 'sale' : 'sales'}.
+                  </>
+                )}
               </p>
             </div>
 
@@ -395,21 +387,36 @@ export default function ReportsView({
               <button
                 type="button"
                 onClick={() => applyRangePreset(7)}
-                className="min-h-[38px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] text-xs font-semibold text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)]"
+                aria-pressed={activeRangePreset === 7}
+                className={`min-h-[38px] px-3 rounded-xl border text-xs font-semibold transition-colors ${
+                  activeRangePreset === 7
+                    ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)] border-transparent'
+                    : 'bg-[var(--pm-surface-muted)] border-[var(--pm-border)] text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)]'
+                }`}
               >
                 Last 7d
               </button>
               <button
                 type="button"
                 onClick={() => applyRangePreset(30)}
-                className="min-h-[38px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] text-xs font-semibold text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)]"
+                aria-pressed={activeRangePreset === 30}
+                className={`min-h-[38px] px-3 rounded-xl border text-xs font-semibold transition-colors ${
+                  activeRangePreset === 30
+                    ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)] border-transparent'
+                    : 'bg-[var(--pm-surface-muted)] border-[var(--pm-border)] text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)]'
+                }`}
               >
                 Last 30d
               </button>
               <button
                 type="button"
                 onClick={() => applyRangePreset('all')}
-                className="min-h-[38px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] text-xs font-semibold text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)]"
+                aria-pressed={activeRangePreset === 'all'}
+                className={`min-h-[38px] px-3 rounded-xl border text-xs font-semibold transition-colors ${
+                  activeRangePreset === 'all'
+                    ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)] border-transparent'
+                    : 'bg-[var(--pm-surface-muted)] border-[var(--pm-border)] text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)]'
+                }`}
               >
                 All Time
               </button>
@@ -444,6 +451,33 @@ export default function ReportsView({
               </button>
             </div>
           </div>
+
+          {/* Dateless Sold Cards Exclusion Disclosure (Report #20 Task 1) */}
+          {excludedDatelessSoldCards.length > 0 && (
+            <div
+              role="status"
+              className="rounded-xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/90 dark:bg-amber-950/30 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-950 dark:text-amber-200"
+            >
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  <strong className="font-mono">{excludedDatelessSoldCards.length}</strong> sold{' '}
+                  {excludedDatelessSoldCards.length === 1 ? 'card' : 'cards'} with no sale date{' '}
+                  {excludedDatelessSoldCards.length === 1 ? 'is' : 'are'} not included in this
+                  range (
+                  <strong className="font-mono">{formatCurrency(excludedDatelessRevenue)}</strong>
+                  ).
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => applyRangePreset('all')}
+                className="self-start sm:self-center min-h-[30px] px-3 rounded-lg border border-amber-300 dark:border-amber-700/70 bg-[var(--pm-surface)] hover:bg-amber-100/80 dark:hover:bg-amber-900/40 text-amber-900 dark:text-amber-200 font-semibold whitespace-nowrap shrink-0"
+              >
+                Show All Time
+              </button>
+            </div>
+          )}
 
           {/* Sold Totals Row */}
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 pt-2">
@@ -546,7 +580,14 @@ export default function ReportsView({
                       <span className="text-xs text-[var(--pm-ink-muted)]">· {card.set}</span>
                     </div>
                     <div className="mt-0.5 text-xs text-[var(--pm-ink-subtle)] flex flex-wrap items-center gap-x-2">
-                      <span className="font-mono">{card.sold_date}</span>
+                      <span className="font-mono">
+                        {card.sold_date ? card.sold_date : 'No sale date'}
+                      </span>
+                      {!isLocatedCard(card) && (
+                        <span className="font-semibold text-amber-700 dark:text-amber-400">
+                          · Unlocated
+                        </span>
+                      )}
                       {card.sold_txn && <span className="font-mono">· {card.sold_txn}</span>}
                       {card.sold_note && (
                         <span className="truncate max-w-md">· {card.sold_note}</span>
@@ -591,6 +632,16 @@ export default function ReportsView({
               </h2>
               <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
                 Cards blocked from Sell Mode until released.
+                {unlocatedHoldCount > 0 && (
+                  <>
+                    {' '}
+                    Includes{' '}
+                    <span className="font-mono font-semibold text-[var(--pm-ink)]">
+                      {unlocatedHoldCount}
+                    </span>{' '}
+                    unlocated.
+                  </>
+                )}
               </p>
             </div>
           </div>
@@ -616,6 +667,11 @@ export default function ReportsView({
                         {card.id}
                       </span>
                       {card.name}
+                      {!isLocatedCard(card) && (
+                        <span className="ml-2 text-xs font-semibold text-amber-700 dark:text-amber-400">
+                          · Unlocated
+                        </span>
+                      )}
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--pm-ink-muted)] truncate">
                       {[
@@ -650,6 +706,16 @@ export default function ReportsView({
               </h2>
               <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
                 Cards whose label_status is &quot;pending&quot;.
+                {unlocatedPendingLabelCount > 0 && (
+                  <>
+                    {' '}
+                    Includes{' '}
+                    <span className="font-mono font-semibold text-[var(--pm-ink)]">
+                      {unlocatedPendingLabelCount}
+                    </span>{' '}
+                    unlocated.
+                  </>
+                )}
               </p>
             </div>
             <button
@@ -683,7 +749,15 @@ export default function ReportsView({
                       {card.name}
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--pm-ink-muted)] truncate">
-                      {card.set} · {card.condition} · {formatPlacement(card.placement)}
+                      {card.set} · {card.condition} ·{' '}
+                      {isLocatedCard(card) ? (
+                        formatPlacement(card.placement)
+                      ) : (
+                        <span className="font-semibold text-amber-700 dark:text-amber-400">
+                          Unlocated
+                          {card.placement ? ` (${formatPlacement(card.placement)})` : ''}
+                        </span>
+                      )}
                     </p>
                   </div>
                   <span className="font-mono text-sm font-bold text-[var(--pm-ink)] tabular-nums shrink-0">
@@ -739,7 +813,7 @@ export default function ReportsView({
               High Margin 35%+ ({agingInventory.highMarginCount})
             </button>
             <div className="flex items-center gap-1 p-1 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border-subtle)]">
-              {[30, 60, 90].map((d) => (
+              {VALID_AGING_THRESHOLDS.map((d) => (
                 <button
                   key={d}
                   type="button"
@@ -757,11 +831,130 @@ export default function ReportsView({
           </div>
         </div>
 
+        {/* Dateless In-Stock Blind Spot Disclosure & Viewable List (Report #20 Task 2) */}
+        {agingInventory.datelessInStockCards.length > 0 && (
+          <div className="border-b border-[var(--pm-border-subtle)] bg-amber-50/75 dark:bg-amber-950/25">
+            <div className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              <div className="flex items-start gap-2 text-amber-950 dark:text-amber-200">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  <strong className="font-mono">
+                    {agingInventory.datelessInStockCards.length}
+                  </strong>{' '}
+                  in-stock{' '}
+                  {agingInventory.datelessInStockCards.length === 1 ? 'card has' : 'cards have'} no
+                  date added and can&apos;t be aged (
+                  <strong className="font-mono">
+                    {formatCurrency(agingInventory.datelessMarketTotal)}
+                  </strong>{' '}
+                  market value).
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDatelessAgingList((v) => !v)}
+                className="self-start sm:self-center min-h-[32px] px-3 rounded-lg border border-amber-300 dark:border-amber-700/70 bg-[var(--pm-surface)] hover:bg-amber-100/70 dark:hover:bg-amber-900/40 text-amber-900 dark:text-amber-200 font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                {showDatelessAgingList ? (
+                  <>
+                    Hide dateless cards
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  </>
+                ) : (
+                  <>
+                    View {agingInventory.datelessInStockCards.length} dateless{' '}
+                    {agingInventory.datelessInStockCards.length === 1 ? 'card' : 'cards'}
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  </>
+                )}
+              </button>
+            </div>
+
+            {showDatelessAgingList && (() => {
+              const datelessList = agingInventory.datelessInStockCards;
+              const visibleDateless = showAllDatelessAging
+                ? datelessList
+                : datelessList.slice(0, 50);
+              return (
+                <div className="border-t border-amber-200/70 dark:border-amber-800/50 bg-[var(--pm-surface)]">
+                  <div className="px-5 py-2 text-[11px] text-[var(--pm-ink-muted)] bg-[var(--pm-surface-muted)]/50 border-b border-[var(--pm-border-subtle)] flex items-center justify-between gap-2">
+                    <span>
+                      Click any card to inspect or set its Date Added. Existing dates are never
+                      fabricated automatically.
+                    </span>
+                    <span className="font-mono shrink-0">
+                      Showing {visibleDateless.length} of {datelessList.length}
+                    </span>
+                  </div>
+                  <div className="divide-y divide-[var(--pm-border-subtle)] max-h-80 overflow-y-auto">
+                    {visibleDateless.map((card) => (
+                      <button
+                        key={card.id}
+                        type="button"
+                        onClick={() => onSelectCard(card.id)}
+                        className="w-full px-5 py-2.5 text-left hover:bg-[var(--pm-surface-hover)] flex items-center justify-between gap-3 text-xs transition-colors"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-mono font-bold text-[var(--pm-ink-muted)] mr-2">
+                            {card.id}
+                          </span>
+                          <span className="font-semibold text-[var(--pm-ink)]">{card.name}</span>
+                          <span className="text-[var(--pm-ink-muted)] ml-1.5">
+                            · {card.set} · {card.condition} ·{' '}
+                            {isLocatedCard(card) ? (
+                              formatPlacement(card.placement)
+                            ) : (
+                              <span className="font-semibold text-amber-700 dark:text-amber-400">
+                                Unlocated
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                        <div className="text-right font-mono tabular-nums shrink-0">
+                          <span className="font-semibold text-[var(--pm-ink)]">
+                            {formatCurrency(card.asking_price)}
+                          </span>
+                          <span className="text-[11px] text-[var(--pm-ink-subtle)] ml-1.5">
+                            (Mkt {formatCurrency(card.market)})
+                          </span>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                  {datelessList.length > 50 && !showAllDatelessAging && (
+                    <div className="px-5 py-2.5 border-t border-[var(--pm-border-subtle)] bg-[var(--pm-surface-muted)]/40 text-center">
+                      <button
+                        type="button"
+                        onClick={() => setShowAllDatelessAging(true)}
+                        className="text-xs font-semibold text-[var(--pm-accent)] hover:underline"
+                      >
+                        Show all {datelessList.length} dateless in-stock cards
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+          </div>
+        )}
+
         {agingInventory.items.length === 0 ? (
           <div className="p-8 text-center text-sm text-[var(--pm-ink-muted)]">
             {agingHighMarginOnly
-              ? `No high-margin (35%+) cards have sat for ${agingThresholdDays}+ days.`
-              : `No in-stock cards have sat for ${agingThresholdDays}+ days. Inventory turnover looks healthy.`}
+              ? `No high-margin (35%+) dated cards have sat for ${agingThresholdDays}+ days.${
+                  agingInventory.datelessInStockCards.length > 0
+                    ? ` (${agingInventory.datelessInStockCards.length} in-stock ${
+                        agingInventory.datelessInStockCards.length === 1 ? 'card has' : 'cards have'
+                      } no date added.)`
+                    : ''
+                }`
+              : agingInventory.datelessInStockCards.length > 0
+                ? `No dated in-stock cards have sat for ${agingThresholdDays}+ days, but ${
+                    agingInventory.datelessInStockCards.length
+                  } in-stock ${
+                    agingInventory.datelessInStockCards.length === 1 ? 'card has' : 'cards have'
+                  } no date added and couldn't be aged.`
+                : `No in-stock cards have sat for ${agingThresholdDays}+ days. Inventory turnover looks healthy.`}
           </div>
         ) : (
           <div className="divide-y divide-[var(--pm-border-subtle)]">
@@ -802,6 +995,11 @@ export default function ReportsView({
                           <span className="font-mono text-xs font-bold text-amber-600 dark:text-amber-400">
                             {daysInStock}d in stock
                           </span>
+                          {!isLocatedCard(card) && (
+                            <span className="text-xs font-semibold text-amber-700 dark:text-amber-400">
+                              · Unlocated
+                            </span>
+                          )}
                           {isHighMargin && marginPct !== null && (
                             <span className="font-mono text-xs font-semibold text-[#15803D] dark:text-[#4ADE80]">
                               · {marginPct.toFixed(0)}% mgn (discount room)
@@ -809,7 +1007,11 @@ export default function ReportsView({
                           )}
                         </div>
                         <p className="text-xs text-[var(--pm-ink-muted)] mt-0.5">
-                          {card.set} · {card.condition} · {formatPlacement(card.placement)} · Ask{' '}
+                          {card.set} · {card.condition} ·{' '}
+                          {isLocatedCard(card)
+                            ? formatPlacement(card.placement)
+                            : `Unlocated${card.placement ? ` (${formatPlacement(card.placement)})` : ''}`}{' '}
+                          · Ask{' '}
                           <span className="font-mono text-[var(--pm-ink)]">
                             {formatCurrency(card.asking_price)}
                           </span>{' '}

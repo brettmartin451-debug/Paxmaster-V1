@@ -104,9 +104,19 @@ export function exportSoldLedgerCsv(soldCards: CardRecord[], rangeLabel?: string
   return soldCards.length;
 }
 
-export function exportActiveInventoryCsv(cards: CardRecord[]): number {
+export function formatActiveInventoryCsvPlacement(card: CardRecord): string {
+  if (!isLocatedCard(card)) {
+    return card.placement ? `Unlocated (${formatPlacement(card.placement)})` : 'Unlocated';
+  }
+  return formatPlacement(card.placement);
+}
+
+export function buildActiveInventoryCsv(cards: readonly CardRecord[]): {
+  csv: string;
+  count: number;
+} {
   const active = cards
-    .filter((c) => isLocatedCard(c) && (c.status === 'in_stock' || c.status === 'on_hold'))
+    .filter((c) => c.status === 'in_stock' || c.status === 'on_hold')
     .sort((a, b) => a.id.localeCompare(b.id));
 
   const headers = [
@@ -151,7 +161,7 @@ export function exportActiveInventoryCsv(cards: CardRecord[]): number {
       card.variant || '',
       card.condition,
       formatStatus(card.status),
-      formatPlacement(card.placement),
+      formatActiveInventoryCsvPlacement(card),
       market.toFixed(2),
       asking !== null ? asking.toFixed(2) : '',
       cost !== null ? cost.toFixed(2) : '',
@@ -164,7 +174,14 @@ export function exportActiveInventoryCsv(cards: CardRecord[]): number {
     ];
   });
 
-  const csv = buildCsvContent(headers, rows);
+  return {
+    csv: buildCsvContent(headers, rows),
+    count: active.length,
+  };
+}
+
+export function exportActiveInventoryCsv(cards: CardRecord[]): number {
+  const { csv, count } = buildActiveInventoryCsv(cards);
   triggerCsvDownload(csv, `CardPax_Active_Inventory_${todayISO()}.csv`);
-  return active.length;
+  return count;
 }
