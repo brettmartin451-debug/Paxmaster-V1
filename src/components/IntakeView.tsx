@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Database,
   Grid3X3,
@@ -8,6 +9,7 @@ import {
   PlusCircle,
   Search,
 } from 'lucide-react';
+import type { PendingCardSyncStatus } from '../utils/pendingCardSync';
 import type { CardRecord, CatalogCounters } from '../types/catalog';
 import {
   STANDARD_CONDITIONS,
@@ -46,6 +48,8 @@ interface IntakeViewProps {
   counters: CatalogCounters;
   setMappings: SetMappingMap;
   pricingRules: PricingRules;
+  pendingSyncByCardId?: Record<string, PendingCardSyncStatus>;
+  createdCardIdRedirects?: Record<string, string>;
   onSaveSetMappings: (next: SetMappingMap) => void;
   onCreateCard: (
     newCard: CardRecord,
@@ -61,6 +65,8 @@ export default function IntakeView({
   counters,
   setMappings,
   pricingRules,
+  pendingSyncByCardId = {},
+  createdCardIdRedirects = {},
   onSaveSetMappings,
   onCreateCard,
   onCreateCardsBatch,
@@ -732,42 +738,94 @@ export default function IntakeView({
           {/* Camera Vision Scanner (pure vision identification) */}
           <CardVisionScanner onScanComplete={handleVisionResult} />
 
-      {/* Confirmation Banner */}
-      {lastCreated && (
-        <div className="bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800/70 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <CheckCircle2 className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
-            <div className="text-sm">
-              <p className="font-semibold text-emerald-900 dark:text-emerald-200">
-                {lastCreatedSummary && lastCreatedSummary.count > 1 ? (
-                  <>
-                    Added {lastCreatedSummary.count} copies (
-                    <span className="font-mono">
-                      {lastCreated.id} → {lastCreatedSummary.endId}
-                    </span>
-                    ) — {lastCreated.name}
-                  </>
-                ) : (
-                  <>
-                    Added <span className="font-mono">{lastCreated.id}</span> — {lastCreated.name}
-                  </>
-                )}
-              </p>
-              <p className="text-xs text-emerald-800 dark:text-emerald-300 mt-0.5 tabular-nums">
-                Asking {formatCurrency(lastCreated.asking_price)} · Market{' '}
-                {formatCurrency(lastCreated.market)} · Label queued as pending
-              </p>
+      {/* Confirmation Banner (Report #19 Task 2: reflects live cloud server confirmation vs pending/failed sync) */}
+      {lastCreated && (() => {
+        const resolvedStartId = createdCardIdRedirects[lastCreated.id] ?? lastCreated.id;
+        const resolvedEndId = lastCreatedSummary
+          ? createdCardIdRedirects[lastCreatedSummary.endId] ?? lastCreatedSummary.endId
+          : resolvedStartId;
+        const syncState =
+          pendingSyncByCardId[resolvedStartId] ??
+          pendingSyncByCardId[resolvedEndId] ??
+          null;
+        const isPending = syncState === 'pending';
+        const isFailed = syncState === 'failed';
+
+        const containerClass = isFailed
+          ? 'bg-rose-50 dark:bg-rose-950/35 border-rose-200 dark:border-rose-800/70'
+          : isPending
+            ? 'bg-amber-50 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800/70'
+            : 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800/70';
+
+        const headingClass = isFailed
+          ? 'text-rose-900 dark:text-rose-200'
+          : isPending
+            ? 'text-amber-900 dark:text-amber-200'
+            : 'text-emerald-900 dark:text-emerald-200';
+
+        const subClass = isFailed
+          ? 'text-rose-800 dark:text-rose-300'
+          : isPending
+            ? 'text-amber-800 dark:text-amber-300'
+            : 'text-emerald-800 dark:text-emerald-300';
+
+        const buttonClass = isFailed
+          ? 'border-rose-300 dark:border-rose-700 text-rose-800 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/40'
+          : isPending
+            ? 'border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40'
+            : 'border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/40';
+
+        const verb = isFailed
+          ? 'Saved locally (cloud sync failed)'
+          : isPending
+            ? 'Saving to cloud'
+            : 'Added';
+
+        return (
+          <div className={`${containerClass} border rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3`}>
+            <div className="flex items-start gap-3">
+              {isFailed ? (
+                <AlertTriangle className="w-5 h-5 text-rose-700 dark:text-rose-400 shrink-0 mt-0.5" />
+              ) : isPending ? (
+                <Loader2 className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5 animate-spin" />
+              ) : (
+                <CheckCircle2 className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
+              )}
+              <div className="text-sm">
+                <p className={`font-semibold ${headingClass}`}>
+                  {lastCreatedSummary && lastCreatedSummary.count > 1 ? (
+                    <>
+                      {verb} — {lastCreatedSummary.count} copies (
+                      <span className="font-mono">
+                        {resolvedStartId} → {resolvedEndId}
+                      </span>
+                      ) — {lastCreated.name}
+                    </>
+                  ) : (
+                    <>
+                      {verb}: <span className="font-mono">{resolvedStartId}</span> — {lastCreated.name}
+                    </>
+                  )}
+                </p>
+                <p className={`text-xs ${subClass} mt-0.5 tabular-nums`}>
+                  {isFailed
+                    ? 'Kept in your local catalog. Use Retry Sync in the banner above once connection is restored.'
+                    : isPending
+                      ? `Waiting for Firestore server confirmation · Asking ${formatCurrency(lastCreated.asking_price)} · Market ${formatCurrency(lastCreated.market)}`
+                      : `Asking ${formatCurrency(lastCreated.asking_price)} · Market ${formatCurrency(lastCreated.market)} · Label queued as pending`}
+                </p>
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={() => onSelectCard(resolvedStartId)}
+              className={`min-h-[40px] px-4 rounded-xl bg-[var(--pm-surface)] border text-xs font-semibold whitespace-nowrap shrink-0 ${buttonClass}`}
+            >
+              Inspect {resolvedStartId}
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => onSelectCard(lastCreated.id)}
-            className="min-h-[40px] px-4 rounded-xl bg-[var(--pm-surface)] border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 text-xs font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-900/40 whitespace-nowrap shrink-0"
-          >
-            Inspect {lastCreated.id}
-          </button>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Intake Form */}
       <form

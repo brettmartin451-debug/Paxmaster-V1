@@ -50,6 +50,8 @@ import {
   getPrimaryDisplayPrice,
 } from '../utils/pricingAnalytics';
 
+import type { PendingCardSyncStatus } from '../utils/pendingCardSync';
+
 interface CatalogViewProps {
   cards: CardRecord[];
   bulkBoxes?: BulkBoxRecord[];
@@ -60,6 +62,7 @@ interface CatalogViewProps {
   serverCatalogConfirmed?: boolean;
   cloudSyncing?: boolean;
   cachedCopySavedAt?: string | null;
+  pendingSyncByCardId?: Record<string, PendingCardSyncStatus>;
   pricingRules: PricingRules;
   canViewCostBasis?: boolean;
   onSelectCard: (cardId: string) => void;
@@ -121,6 +124,7 @@ export default function CatalogView({
   serverCatalogConfirmed = true,
   cloudSyncing = false,
   cachedCopySavedAt = null,
+  pendingSyncByCardId = {},
   pricingRules,
   canViewCostBasis = true,
   onSelectCard,
@@ -1615,6 +1619,27 @@ export default function CatalogView({
                                 <span className="truncate max-w-[240px]">{card.variant}</span>
                               </>
                             )}
+                            {pendingSyncByCardId[card.id] === 'failed' ? (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span
+                                  title="Cloud sync failed — kept locally so you can retry"
+                                  className="font-semibold text-rose-700 dark:text-rose-400"
+                                >
+                                  Sync failed
+                                </span>
+                              </>
+                            ) : pendingSyncByCardId[card.id] === 'pending' ? (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span
+                                  title="Saved locally — waiting for Firestore server confirmation"
+                                  className="font-semibold text-amber-700 dark:text-amber-400"
+                                >
+                                  Pending sync
+                                </span>
+                              </>
+                            ) : null}
                             {reviewQueueCardIds.has(card.id) ? (
                               <>
                                 <span aria-hidden="true">·</span>
@@ -1812,6 +1837,21 @@ export default function CatalogView({
                         <span className={statusTextClass(card.status)}>
                           {formatStatus(card.status)}
                         </span>
+                        {pendingSyncByCardId[card.id] === 'failed' ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-semibold text-rose-700 dark:text-rose-400">
+                              Sync failed
+                            </span>
+                          </>
+                        ) : pendingSyncByCardId[card.id] === 'pending' ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-semibold text-amber-700 dark:text-amber-400">
+                              Pending sync
+                            </span>
+                          </>
+                        ) : null}
                         {reviewQueueCardIds.has(card.id) ? (
                           <>
                             <span aria-hidden="true">·</span>

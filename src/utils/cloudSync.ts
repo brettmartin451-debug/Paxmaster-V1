@@ -56,6 +56,7 @@ import {
   formatTxnId,
   reconcileCountersWithCards,
 } from './catalogUtils';
+import { isSameCreatedCardContent } from './pendingCardSync';
 
 const SAFE_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const COMPACT_TXN_DATE_RE = /^\d{8}$/;
@@ -218,6 +219,7 @@ export interface WorkspaceMemberRecord {
 export interface CardsSnapshotMeta {
   fromCache: boolean;
   hasPendingWrites: boolean;
+  pendingWriteIds: ReadonlySet<string>;
 }
 
 export interface CloudSyncCallbacks {
@@ -2186,6 +2188,7 @@ export function subscribeToCloudWorkspace(
   const LIVE_CARDS_LIMIT = 10000;
   const cardsPath = `users/${workspaceOwnerId}/cards`;
   let deliveredCardsInitial = false;
+  let lastHasPendingWrites = false;
   unsubs.push(
     onSnapshot(
       query(
@@ -2197,6 +2200,7 @@ export function subscribeToCloudWorkspace(
       (snap) => {
         const fromCache = snap.metadata.fromCache;
         const hasPendingWrites = snap.metadata.hasPendingWrites;
+        const pendingWritesTransitioned = hasPendingWrites !== lastHasPendingWrites;
         if (fromCache && snap.size > 0) {
           markFirestoreCacheObserved(true);
         }
@@ -2211,8 +2215,13 @@ export function subscribeToCloudWorkspace(
           }
         }
         // Still notify callback when transitioning from cached snapshot -> server-confirmed snapshot
-        // even if docChanges().length === 0, so Task 3 clears the syncing state cleanly.
-        if (deliveredCardsInitial && snap.docChanges().length === 0 && (fromCache || wasLiveSynced)) {
+        // OR when pending writes transition to server-acknowledged, even if docChanges().length === 0.
+        if (
+          deliveredCardsInitial &&
+          snap.docChanges().length === 0 &&
+          !pendingWritesTransitioned &&
+          (fromCache || wasLiveSynced)
+        ) {
           if (isServerSyncedComplete) {
             knownDocs.cardsLiveSynced = true;
           } else if (snap.size >= LIVE_CARDS_LIMIT) {
@@ -2221,11 +2230,16 @@ export function subscribeToCloudWorkspace(
           return;
         }
         deliveredCardsInitial = true;
+        lastHasPendingWrites = hasPendingWrites;
         const nextIds = new Set<string>();
+        const pendingWriteIds = new Set<string>();
         const nextSnapshots = new Map<string, Record<string, unknown>>();
         const cards: CardRecord[] = [];
         snap.forEach((docSnap) => {
           nextIds.add(docSnap.id);
+          if (docSnap.metadata.hasPendingWrites) {
+            pendingWriteIds.add(docSnap.id);
+          }
           const raw = docSnap.data();
           nextSnapshots.set(docSnap.id, raw);
           cards.push(docToCardRecord(raw));
@@ -2240,7 +2254,7 @@ export function subscribeToCloudWorkspace(
         cards.sort(
           (a, b) => (b.date_added || '').localeCompare(a.date_added || '') || b.id.localeCompare(a.id)
         );
-        callbacks.onCards(cards, { fromCache, hasPendingWrites });
+        callbacks.onCards(cards, { fromCache, hasPendingWrites, pendingWriteIds });
       },
       (error) => {
         try {
@@ -2561,6 +2575,187 @@ export async function syncUpsertCardsBatch(
   });
   for (const id of newlyCreated) {
     knownDocs.cards.add(id);
+  }
+}
+
+export class CloudCardIdCollisionError extends Error {
+  readonly code = 'card-id-collision';
+  readonly collidingIds: string[];
+  readonly serverCounters: CatalogCounters | null;
+
+  constructor(collidingIds: string[], serverCounters: CatalogCounters | null) {
+    super(`Card ID collision detected on server for: ${collidingIds.join(', ')}`);
+    this.name = 'CloudCardIdCollisionError';
+    this.collidingIds = collidingIds;
+    this.serverCounters = serverCounters;
+  }
+}
+
+/**
+ * Checks Firestore directly (bypassing local cache) whether a card document already
+ * exists on the server, and whether it matches the local card's content.
+ */
+export async function checkCardOnServer(
+  workspaceOwnerId: string,
+  card: CardRecord
+): Promise<{ exists: boolean; sameContent: boolean }> {
+  ensureKnownUid(workspaceOwnerId);
+  if (!isValidFirestoreDocId(card.id, 64)) {
+    return { exists: false, sameContent: false };
+  }
+  const snap = await getDocFromServer(doc(db, 'users', workspaceOwnerId, 'cards', card.id));
+  if (!snap.exists()) {
+    return { exists: false, sameContent: false };
+  }
+  const remoteCard = docToCardRecord(snap.data());
+  return {
+    exists: true,
+    sameContent: isSameCreatedCardContent(remoteCard, card),
+  };
+}
+
+/**
+ * Atomically creates one or more new cards AND advances the workspace sequence counters
+ * in a single Firestore `writeBatch` (for batches up to 40 cards), guaranteeing the counter
+ * can never advance on Firestore without the card document(s) landing too.
+ *
+ * - On `permission-denied`, probes the server for each target card ID:
+ *   - If every card already exists with the same content (e.g. a retried create that actually
+ *     landed earlier), confirms it idempotently without re-creating or renumbering.
+ *   - If another session claimed one of the IDs with a DIFFERENT card concurrently, throws
+ *     `CloudCardIdCollisionError` along with fresh server counters so the caller can re-mint
+ *     without losing either session's card.
+ *   - Otherwise rethrows the real Firestore error so the UI surfaces the failure explicitly.
+ */
+export async function syncCreateCardsWithCountersAtomic(
+  workspaceOwnerId: string,
+  cards: CardRecord[],
+  counters: CatalogCounters,
+  options?: {
+    isSelfOwner?: boolean;
+    role?: UserAccessRole;
+    preserveComputedBasisIds?: ReadonlySet<string>;
+  }
+): Promise<{ alreadyExisted: boolean }> {
+  ensureKnownUid(workspaceOwnerId);
+  const validCards = cards.filter((c) => isValidFirestoreDocId(c.id, 64));
+  if (validCards.length === 0) return { alreadyExisted: false };
+
+  const isSelfOwner = options?.isSelfOwner !== false;
+  const role: UserAccessRole = options?.role ?? 'owner';
+  const cleanCounters = sanitizeCounters(reconcileCountersWithCards(counters, validCards));
+  const path =
+    validCards.length === 1
+      ? `users/${workspaceOwnerId}/cards/${validCards[0].id}`
+      : `users/${workspaceOwnerId}/cards`;
+
+  const buildCreatePayload = (card: CardRecord): Record<string, unknown> => {
+    const preserveBasis = Boolean(options?.preserveComputedBasisIds?.has(card.id));
+    const fields =
+      role === 'assistant'
+        ? omitNullFields(buildAssistantCreateCardFields(card, preserveBasis))
+        : buildCardCreateFields(card);
+    return {
+      ownerId: workspaceOwnerId,
+      id: card.id,
+      ...fields,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+  };
+
+  try {
+    if (validCards.length <= 40) {
+      const batch = writeBatch(db);
+      for (const card of validCards) {
+        batch.set(doc(db, 'users', workspaceOwnerId, 'cards', card.id), buildCreatePayload(card));
+      }
+      if (knownDocs.sharedMetaExists || !isSelfOwner) {
+        batch.update(doc(db, 'users', workspaceOwnerId, 'meta', 'workspace'), {
+          counters: cleanCounters,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (isSelfOwner && knownDocs.profileExists) {
+        batch.update(doc(db, 'users', workspaceOwnerId), {
+          counters: cleanCounters,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      recordFirestoreUsage(
+        { writes: validCards.length + (knownDocs.sharedMetaExists || !isSelfOwner ? 1 : 0) },
+        workspaceOwnerId
+      );
+    } else {
+      await syncUpsertCardsBatch(workspaceOwnerId, validCards, role, {
+        preserveComputedBasisIds: options?.preserveComputedBasisIds,
+      });
+      await syncWorkspaceMeta(
+        workspaceOwnerId,
+        { counters: cleanCounters },
+        { isSelfOwner, role }
+      );
+    }
+
+    for (const card of validCards) {
+      knownDocs.cards.add(card.id);
+    }
+    return { alreadyExisted: false };
+  } catch (error) {
+    const parsed = extractFirestoreErrorDetails(error);
+    if (parsed.code === 'permission-denied') {
+      try {
+        const checks = await Promise.all(
+          validCards.map(async (card) => ({
+            card,
+            status: await checkCardOnServer(workspaceOwnerId, card),
+          }))
+        );
+        const allAlreadyMine = checks.every((c) => c.status.exists && c.status.sameContent);
+        if (allAlreadyMine) {
+          for (const card of validCards) {
+            knownDocs.cards.add(card.id);
+          }
+          try {
+            await syncWorkspaceMeta(
+              workspaceOwnerId,
+              { counters: cleanCounters },
+              { isSelfOwner, role }
+            );
+          } catch {
+            // Card is already safely persisted on server
+          }
+          return { alreadyExisted: true };
+        }
+
+        const collidingIds = checks
+          .filter((c) => c.status.exists && !c.status.sameContent)
+          .map((c) => c.card.id);
+        if (collidingIds.length > 0) {
+          let serverCounters: CatalogCounters | null = null;
+          try {
+            const metaSnap = await getDocFromServer(
+              doc(db, 'users', workspaceOwnerId, 'meta', 'workspace')
+            );
+            if (metaSnap.exists()) {
+              serverCounters = sanitizeCounters(
+                metaSnap.data().counters as Partial<CatalogCounters>
+              );
+            }
+          } catch {
+            // Fall back to null if meta read fails
+          }
+          throw new CloudCardIdCollisionError(collidingIds, serverCounters);
+        }
+      } catch (probeError) {
+        if (probeError instanceof CloudCardIdCollisionError) {
+          throw probeError;
+        }
+        // Fall through to report the original Firestore error
+      }
+    }
+    handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
 

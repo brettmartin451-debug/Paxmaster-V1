@@ -9,11 +9,13 @@ import {
   Download,
   HelpCircle,
   LayoutGrid,
+  Loader2,
   LogIn,
   Palette,
   PlusCircle,
   Printer,
   QrCode,
+  RefreshCw,
   Shield,
   Upload,
   Wrench,
@@ -28,7 +30,9 @@ import {
 } from './firebase';
 import {
   CloudBatchSyncError,
+  CloudCardIdCollisionError,
   areVerificationsContentEqual,
+  checkCardOnServer,
   clearWorkspaceVerifications,
   ensureUserWorkspaceAndMigrate,
   fetchWorkspaceVerificationResetAt,
@@ -40,6 +44,7 @@ import {
   saveUserActiveSharedWorkspace,
   subscribeToCloudWorkspace,
   syncApprovePriceProposalsAtomic,
+  syncCreateCardsWithCountersAtomic,
   syncCustomPhoto,
   syncSetMappings,
   syncUpsertBulkBox,
@@ -56,6 +61,17 @@ import {
   type ReplaceCloudCatalogResult,
   type ResetVerificationProgress,
 } from './utils/cloudSync';
+import {
+  clearAllPendingCardMutations,
+  clearPendingCardMutations,
+  clearPendingCardMutationsForOtherUsers,
+  loadPendingCardMutations,
+  mergeRemoteCardsWithPending,
+  savePendingCardMutations,
+  type PendingCardMutation,
+  type PendingCardMutationMap,
+  type PendingCardSyncStatus,
+} from './utils/pendingCardSync';
 import { ApiClientError } from './utils/apiClient';
 import {
   clearAllCachedCatalogs,
@@ -111,6 +127,7 @@ import type {
   BulkBoxRecord,
   CardPaxCatalog,
   CardRecord,
+  CatalogCounters,
   PaymentMethod,
   SessionSale,
   SessionSaleItem,
@@ -269,7 +286,7 @@ function createBlankCatalog(): CardPaxCatalog {
 }
 
 interface ToastState {
-  type: 'success' | 'error';
+  type: 'success' | 'error' | 'warning';
   message: string;
   persistent?: boolean;
 }
@@ -554,6 +571,14 @@ export default function App() {
   );
   const sharedMetaDeliveredRef = useRef(false);
 
+  // Durable pending local creates/edits awaiting Firestore server confirmation (Report #19)
+  const [pendingCardMutations, setPendingCardMutations] = useState<PendingCardMutationMap>({});
+  const pendingCardMutationsRef = useRef<PendingCardMutationMap>({});
+  const [retryingPendingSync, setRetryingPendingSync] = useState(false);
+  const retryingPendingRef = useRef(false);
+  const confirmedCreateToastedRef = useRef<Set<string>>(new Set());
+  const [createdCardIdRedirects, setCreatedCardIdRedirects] = useState<Record<string, string>>({});
+
   // Proposal approval in-flight tracking & failure reporting (Task 3)
   const [approvingCardIds, setApprovingCardIds] = useState<ReadonlySet<string>>(() => new Set());
   const approvingCardIdsRef = useRef<Set<string>>(new Set());
@@ -695,7 +720,7 @@ export default function App() {
   const showToast = useCallback(
     (
       message: string,
-      type: 'success' | 'error' = 'success',
+      type: 'success' | 'error' | 'warning' = 'success',
       options?: { persistent?: boolean }
     ) => {
       // Report #9 Task 10: Keep multi-line or long completion summaries visible until explicitly dismissed
@@ -716,6 +741,39 @@ export default function App() {
     },
     []
   );
+
+  const updatePendingCardMutations = useCallback(
+    (
+      updater: (prev: PendingCardMutationMap) => PendingCardMutationMap,
+      scopeOverride?: { viewerUid?: string | null; workspaceOwnerId?: string | null }
+    ) => {
+      const prev = pendingCardMutationsRef.current;
+      const next = updater(prev);
+      if (next === prev) return;
+      pendingCardMutationsRef.current = next;
+      setPendingCardMutations(next);
+      const viewerUid =
+        scopeOverride && 'viewerUid' in scopeOverride
+          ? scopeOverride.viewerUid
+          : activeViewerUidRef.current;
+      const workspaceOwnerId =
+        scopeOverride && 'workspaceOwnerId' in scopeOverride
+          ? scopeOverride.workspaceOwnerId
+          : cloudUidRef.current;
+      if (viewerUid && workspaceOwnerId) {
+        savePendingCardMutations(viewerUid, workspaceOwnerId, next);
+      }
+    },
+    []
+  );
+
+  const pendingSyncByCardId = useMemo<Record<string, PendingCardSyncStatus>>(() => {
+    const out: Record<string, PendingCardSyncStatus> = {};
+    for (const [cardId, entry] of Object.entries(pendingCardMutations)) {
+      out[cardId] = entry.status;
+    }
+    return out;
+  }, [pendingCardMutations]);
 
   // Debounce localStorage + user/workspace-scoped IndexedDB serialization (Tasks 3 & 7).
   // Never overwrites a non-empty cloud catalog cache with `cards: []` before the server confirms 0 cards.
@@ -798,6 +856,11 @@ export default function App() {
     } catch {
       // ignore
     }
+    pendingCardMutationsRef.current = {};
+    setPendingCardMutations({});
+    setCreatedCardIdRedirects({});
+    confirmedCreateToastedRef.current.clear();
+    clearAllPendingCardMutations();
     try {
       saveSharedWorkspaceConnection(null);
       saveCardVerifications({});
@@ -1043,26 +1106,45 @@ export default function App() {
         deferredOtherUsersCleanupTimer = window.setTimeout(() => {
           deferredOtherUsersCleanupTimer = null;
           void clearCachedCatalogsForOtherUsers(viewerUid);
+          clearPendingCardMutationsForOtherUsers(viewerUid);
         }, 1500);
       };
+
+      const restoredPending = loadPendingCardMutations(viewerUid, targetWorkspaceUid);
+      pendingCardMutationsRef.current = restoredPending;
+      setPendingCardMutations(restoredPending);
+      setCreatedCardIdRedirects({});
+      const hasRestoredPending = Object.keys(restoredPending).length > 0;
 
       try {
         let cachedForWorkspace: CardPaxCatalog | null = null;
 
-        // Report #8 Task 1 + Report #7 Task 7:
+        // Report #8 Task 1 + Report #7 Task 7 + Report #19 Task 1:
         // For the owner's own workspace, hydrate the user+workspace scoped IndexedDB copy FIRST
-        // (before any Firestore calls or background cache cleanup) and release the boot skeleton
-        // immediately so the saved catalog paints without ever flashing 0 cards / $0.00.
+        // (merging any durable unacknowledged local creates/edits so offline cards survive reload)
+        // and release the boot skeleton immediately so the saved catalog paints without flashing 0 cards.
         // For shared workspaces, membership MUST be verified as active FIRST before hydrating.
         if (connectingAsSelfOwner) {
           const cachedEntry = await loadCachedWorkspaceCatalog(viewerUid, targetWorkspaceUid);
           if (cancelled) return;
-          if (cachedEntry && cachedEntry.catalog.cards.length > 0) {
-            cachedForWorkspace = cachedEntry.catalog;
+          if ((cachedEntry && cachedEntry.catalog.cards.length > 0) || hasRestoredPending) {
+            const baseCatalog = cachedEntry?.catalog ?? createBlankCatalog();
+            const mergedInit = hasRestoredPending
+              ? mergeRemoteCardsWithPending(baseCatalog.cards, restoredPending, {
+                  fromCache: true,
+                  hasPendingWrites: true,
+                })
+              : { cards: baseCatalog.cards };
+            const hydratedCatalog: CardPaxCatalog = {
+              ...baseCatalog,
+              counters: reconcileCountersWithCards(baseCatalog.counters, mergedInit.cards),
+              cards: mergedInit.cards,
+            };
+            cachedForWorkspace = hydratedCatalog;
             localDataOwnerRef.current = targetWorkspaceUid;
-            catalogRef.current = cachedEntry.catalog;
-            setCatalog(cachedEntry.catalog);
-            setCachedCopySavedAt(cachedEntry.savedAt);
+            catalogRef.current = hydratedCatalog;
+            setCatalog(hydratedCatalog);
+            setCachedCopySavedAt(cachedEntry?.savedAt ?? null);
             setSourceFilename('Saved Local Copy (Syncing...)');
           } else {
             setCachedCopySavedAt(null);
@@ -1133,18 +1215,33 @@ export default function App() {
           }
 
           // Membership confirmed active — now safely hydrate user+workspace scoped cached catalog
-          // and release the boot skeleton immediately!
+          // (merging any durable unacknowledged local creates/edits) and release the boot skeleton immediately!
           const sharedCachedEntry = await loadCachedWorkspaceCatalog(
             viewerUid,
             sharedConnection.workspaceOwnerId
           );
           if (cancelled) return;
-          if (sharedCachedEntry && sharedCachedEntry.catalog.cards.length > 0) {
-            cachedForWorkspace = sharedCachedEntry.catalog;
+          if (
+            (sharedCachedEntry && sharedCachedEntry.catalog.cards.length > 0) ||
+            hasRestoredPending
+          ) {
+            const baseCatalog = sharedCachedEntry?.catalog ?? createBlankCatalog();
+            const mergedInit = hasRestoredPending
+              ? mergeRemoteCardsWithPending(baseCatalog.cards, restoredPending, {
+                  fromCache: true,
+                  hasPendingWrites: true,
+                })
+              : { cards: baseCatalog.cards };
+            const hydratedCatalog: CardPaxCatalog = {
+              ...baseCatalog,
+              counters: reconcileCountersWithCards(baseCatalog.counters, mergedInit.cards),
+              cards: mergedInit.cards,
+            };
+            cachedForWorkspace = hydratedCatalog;
             localDataOwnerRef.current = targetWorkspaceUid;
-            catalogRef.current = sharedCachedEntry.catalog;
-            setCatalog(sharedCachedEntry.catalog);
-            setCachedCopySavedAt(sharedCachedEntry.savedAt);
+            catalogRef.current = hydratedCatalog;
+            setCatalog(hydratedCatalog);
+            setCachedCopySavedAt(sharedCachedEntry?.savedAt ?? null);
           } else {
             setCachedCopySavedAt(null);
             const blank = createBlankCatalog();
@@ -1378,6 +1475,49 @@ export default function App() {
                 setLocalCacheChecked(true);
                 setLoading(false);
               }
+
+              // Report #19 Task 1: Merge incoming snapshots by card ID with our durable local
+              // pending outbox so unacknowledged local creates/edits are NEVER silently dropped
+              // when another session's snapshot arrives, and server cards are NEVER deleted.
+              const pendingSnapshot = pendingCardMutationsRef.current;
+              const merged = mergeRemoteCardsWithPending(remoteCards, pendingSnapshot, meta);
+              if (merged.confirmedIds.length > 0) {
+                updatePendingCardMutations((prev) => {
+                  let changed = false;
+                  const next = { ...prev };
+                  for (const id of merged.confirmedIds) {
+                    if (next[id]) {
+                      delete next[id];
+                      changed = true;
+                    }
+                  }
+                  return changed ? next : prev;
+                });
+                const newlyConfirmedCreates = merged.confirmedIds
+                  .map((id) => pendingSnapshot[id])
+                  .filter(
+                    (entry): entry is PendingCardMutation =>
+                      Boolean(
+                        entry &&
+                          entry.kind === 'create' &&
+                          !confirmedCreateToastedRef.current.has(entry.cardId)
+                      )
+                  );
+                if (newlyConfirmedCreates.length > 0) {
+                  for (const entry of newlyConfirmedCreates) {
+                    confirmedCreateToastedRef.current.add(entry.cardId);
+                  }
+                  if (newlyConfirmedCreates.length === 1) {
+                    const c = newlyConfirmedCreates[0].card;
+                    showToast(`Created ${c.id} — ${c.name}`);
+                  } else {
+                    showToast(
+                      `Synced ${newlyConfirmedCreates.length} created cards to cloud`
+                    );
+                  }
+                }
+              }
+
               setCatalog((prev) => {
                 const base: CardPaxCatalog = prev ?? {
                   schema: 'cardpax-inventory-v1',
@@ -1387,11 +1527,12 @@ export default function App() {
                 };
                 const next: CardPaxCatalog = {
                   ...base,
-                  counters: reconcileCountersWithCards(base.counters, remoteCards),
-                  cards: remoteCards,
+                  counters: reconcileCountersWithCards(base.counters, merged.cards),
+                  cards: merged.cards,
                 };
+                catalogRef.current = next;
                 // Immediately save non-empty catalogs (or server-confirmed empty catalogs) to IndexedDB
-                if (remoteCards.length > 0 || !meta.fromCache) {
+                if (merged.cards.length > 0 || !meta.fromCache) {
                   persistCatalog(next, { immediate: true });
                 }
                 return next;
@@ -1471,7 +1612,15 @@ export default function App() {
         unsubscribeWorkspace();
       }
     };
-  }, [authReady, cloudUser, sharedConnection, persistCatalog, showToast, updateOnboarding]);
+  }, [
+    authReady,
+    cloudUser,
+    sharedConnection,
+    persistCatalog,
+    showToast,
+    updateOnboarding,
+    updatePendingCardMutations,
+  ]);
 
   const handleCloudSignIn = useCallback(async () => {
     try {
@@ -1680,6 +1829,20 @@ export default function App() {
     if (meta.fromCache && remoteCards.length === 0 && (catalogRef.current?.cards.length ?? 0) > 0) {
       return;
     }
+    const merged = mergeRemoteCardsWithPending(remoteCards, pendingCardMutationsRef.current, meta);
+    if (merged.confirmedIds.length > 0) {
+      updatePendingCardMutations((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of merged.confirmedIds) {
+          if (next[id]) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
     setCatalog((prev) => {
       const base: CardPaxCatalog = prev ?? {
         schema: 'cardpax-inventory-v1',
@@ -1689,15 +1852,16 @@ export default function App() {
       };
       const next: CardPaxCatalog = {
         ...base,
-        counters: reconcileCountersWithCards(base.counters, remoteCards),
-        cards: remoteCards,
+        counters: reconcileCountersWithCards(base.counters, merged.cards),
+        cards: merged.cards,
       };
-      if (remoteCards.length > 0 || !meta.fromCache) {
+      catalogRef.current = next;
+      if (merged.cards.length > 0 || !meta.fromCache) {
         persistCatalog(next, { immediate: true });
       }
       return next;
     });
-  }, [persistCatalog]);
+  }, [persistCatalog, updatePendingCardMutations]);
 
   const handlePushLocalToCloud = useCallback(async () => {
     const uid = cloudUidRef.current;
@@ -1722,6 +1886,8 @@ export default function App() {
       });
       succeeded = true;
       deferredRemoteCardsRef.current = null;
+      updatePendingCardMutations(() => ({}));
+      clearPendingCardMutations(activeViewerUidRef.current, uid);
       catalogRef.current = reconciledCatalog;
       setCatalog(reconciledCatalog);
       persistCatalog(reconciledCatalog, { immediate: true });
@@ -1774,19 +1940,537 @@ export default function App() {
     persistCatalog,
     pruneOrphanedCardAuxState,
     showToast,
+    updatePendingCardMutations,
   ]);
 
   const updateCatalog = useCallback(
-    (updater: (prev: CardPaxCatalog) => CardPaxCatalog) => {
+    (updater: (prev: CardPaxCatalog) => CardPaxCatalog, options?: { immediate?: boolean }) => {
       setCatalog((prev) => {
         if (!prev) return prev;
         const next = updater(prev);
-        persistCatalog(next);
+        catalogRef.current = next;
+        persistCatalog(next, options);
         return next;
       });
     },
     [persistCatalog]
   );
+
+  // Report #19 Task 2: Atomic, server-confirmed create commit with collision-safe retry
+  // and durable local fallback if offline or Firestore rejects the write.
+  const commitPendingCreatesToCloud = useCallback(
+    async (
+      uid: string,
+      role: UserAccessRole,
+      selfOwner: boolean,
+      cardsToCreate: CardRecord[],
+      countersSnapshot: CatalogCounters,
+      options?: {
+        counterKeysByCardId?: Record<string, 'card_seq' | 'bin_seq' | 'slab_seq'>;
+        preserveComputedBasisIds?: ReadonlySet<string>;
+        isRetry?: boolean;
+        collisionRetryDone?: boolean;
+      }
+    ): Promise<boolean> => {
+      if (cardsToCreate.length === 0) return true;
+      const ids = cardsToCreate.map((c) => c.id);
+      const isSingle = cardsToCreate.length === 1;
+      const label = isSingle
+        ? `${cardsToCreate[0].id} — ${cardsToCreate[0].name}`
+        : `${cardsToCreate.length} cards`;
+
+      const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+      if (isOfflineNow && !options?.isRetry) {
+        showToast(
+          isSingle
+            ? `Saved ${cardsToCreate[0].id} locally — offline. Will sync automatically when reconnected.`
+            : `Saved ${cardsToCreate.length} cards locally — offline. Will sync automatically when reconnected.`,
+          'warning'
+        );
+      }
+
+      let slowSyncTimer: number | null = null;
+      if (!isOfflineNow && !options?.isRetry) {
+        slowSyncTimer = window.setTimeout(() => {
+          const stillPending = ids.some((id) => Boolean(pendingCardMutationsRef.current[id]));
+          if (stillPending) {
+            showToast(
+              `Waiting for cloud confirmation on ${label} — kept safely in your local catalog until sync completes.`,
+              'warning'
+            );
+          }
+        }, 10000);
+      }
+
+      try {
+        const latestCounters = reconcileCountersWithCards(
+          catalogRef.current?.counters ?? countersSnapshot,
+          [...(catalogRef.current?.cards ?? []), ...cardsToCreate]
+        );
+        await syncCreateCardsWithCountersAtomic(uid, cardsToCreate, latestCounters, {
+          isSelfOwner: selfOwner,
+          role,
+          preserveComputedBasisIds: options?.preserveComputedBasisIds,
+        });
+
+        if (slowSyncTimer !== null) {
+          window.clearTimeout(slowSyncTimer);
+          slowSyncTimer = null;
+        }
+
+        // Server ACK received — retire from pending outbox and confirm to user once!
+        updatePendingCardMutations((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const id of ids) {
+            if (next[id]) {
+              delete next[id];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+        setCloudSyncError(null);
+
+        const unToasted = cardsToCreate.filter(
+          (c) => !confirmedCreateToastedRef.current.has(c.id)
+        );
+        for (const c of unToasted) {
+          confirmedCreateToastedRef.current.add(c.id);
+        }
+        if (unToasted.length > 0) {
+          if (unToasted.length === 1) {
+            showToast(`Created ${unToasted[0].id} — ${unToasted[0].name}`);
+          } else {
+            showToast(
+              `Added ${unToasted.length} ${unToasted.length === 1 ? 'card' : 'cards'} to inventory`
+            );
+          }
+        }
+        return true;
+      } catch (err) {
+        if (slowSyncTimer !== null) {
+          window.clearTimeout(slowSyncTimer);
+          slowSyncTimer = null;
+        }
+
+        // Genuine simultaneous cross-profile ID clash: another session wrote a DIFFERENT card
+        // under one of these IDs in the same millisecond. Re-mint ONLY the colliding cards using
+        // the unchanged assignLiveBatchCardIds logic against fresh server counters, keeping both
+        // sessions' cards intact!
+        if (err instanceof CloudCardIdCollisionError && !options?.collisionRetryDone) {
+          const collidingSet = new Set(err.collidingIds);
+          const currentCat = catalogRef.current;
+          const currentCards = currentCat?.cards ?? [];
+          const currentCounters = currentCat?.counters ?? countersSnapshot;
+          const mergedCounters = err.serverCounters
+            ? {
+                ...currentCounters,
+                card_seq: Math.max(currentCounters.card_seq, err.serverCounters.card_seq),
+                bin_seq: Math.max(currentCounters.bin_seq, err.serverCounters.bin_seq),
+                slab_seq: Math.max(currentCounters.slab_seq, err.serverCounters.slab_seq),
+              }
+            : currentCounters;
+          // Ensure counters stay strictly at or above every known local + colliding ID
+          const safeBaseCounters = reconcileCountersWithCards(mergedCounters, [
+            ...currentCards,
+            ...cardsToCreate,
+          ]);
+          const collidingCards = cardsToCreate.filter((c) => collidingSet.has(c.id));
+          const nonCollidingCards = cardsToCreate.filter((c) => !collidingSet.has(c.id));
+          const remintInputs = collidingCards.map((c) => ({
+            card: c,
+            counterKey:
+              options?.counterKeysByCardId?.[c.id] ??
+              pendingCardMutationsRef.current[c.id]?.counterKey ??
+              (c.id.startsWith('SLB-')
+                ? ('slab_seq' as const)
+                : c.id.startsWith('BIN-')
+                  ? ('bin_seq' as const)
+                  : ('card_seq' as const)),
+          }));
+          const { cards: remintedCards, counters: remintedCounters } = assignLiveBatchCardIds(
+            remintInputs,
+            safeBaseCounters,
+            currentCards
+          );
+
+          const oldToNewId = new Map<string, string>();
+          const nextCounterKeysByCardId: Record<string, 'card_seq' | 'bin_seq' | 'slab_seq'> = {
+            ...(options?.counterKeysByCardId ?? {}),
+          };
+          const nextPreserveBasis = new Set<string>(options?.preserveComputedBasisIds ?? []);
+          remintedCards.forEach((freshCard, idx) => {
+            const oldCard = collidingCards[idx];
+            oldToNewId.set(oldCard.id, freshCard.id);
+            nextCounterKeysByCardId[freshCard.id] = remintInputs[idx].counterKey;
+            if (options?.preserveComputedBasisIds?.has(oldCard.id)) {
+              nextPreserveBasis.add(freshCard.id);
+            }
+          });
+
+          const nowIso = new Date().toISOString();
+          updatePendingCardMutations((prev) => {
+            const next = { ...prev };
+            remintedCards.forEach((freshCard, idx) => {
+              const oldId = collidingCards[idx].id;
+              const prevEntry = next[oldId];
+              delete next[oldId];
+              next[freshCard.id] = {
+                cardId: freshCard.id,
+                kind: 'create',
+                card: freshCard,
+                counterKey: remintInputs[idx].counterKey,
+                countersSnapshot: remintedCounters,
+                preserveComputedTradeInBasis: prevEntry?.preserveComputedTradeInBasis ?? false,
+                status: 'pending',
+                errorMessage: null,
+                createdAt: prevEntry?.createdAt ?? nowIso,
+                updatedAt: nowIso,
+                attempts: (prevEntry?.attempts ?? 1) + 1,
+              };
+            });
+            return next;
+          });
+
+          setCreatedCardIdRedirects((prev) => {
+            const next = { ...prev };
+            for (const [oldId, newId] of oldToNewId.entries()) {
+              next[oldId] = newId;
+            }
+            return next;
+          });
+
+          updateCatalog(
+            (prev) => {
+              // Remove our local colliding placeholder copies (server listener will deliver the
+              // other session's card at oldId) and insert our freshly minted cards.
+              const filtered = prev.cards.filter((c) => !oldToNewId.has(c.id));
+              return {
+                ...prev,
+                counters: reconcileCountersWithCards(remintedCounters, [
+                  ...remintedCards,
+                  ...filtered,
+                ]),
+                cards: [...remintedCards.slice().reverse(), ...filtered],
+              };
+            },
+            { immediate: true }
+          );
+
+          const nextBatch = [...nonCollidingCards, ...remintedCards];
+          return commitPendingCreatesToCloud(uid, role, selfOwner, nextBatch, remintedCounters, {
+            counterKeysByCardId: nextCounterKeysByCardId,
+            preserveComputedBasisIds: nextPreserveBasis,
+            isRetry: options?.isRetry,
+            collisionRetryDone: true,
+          });
+        }
+
+        console.error('Cloud create sync error:', err);
+        const friendly = formatUserFriendlyError(err, {
+          action: isSingle
+            ? `Saving ${cardsToCreate[0].id} to cloud`
+            : `Saving ${cardsToCreate.length} new cards to cloud`,
+          dataSafeHint: 'Kept safely in your local catalog so you can retry sync.',
+        });
+        const nowIso = new Date().toISOString();
+        updatePendingCardMutations((prev) => {
+          const next = { ...prev };
+          for (const card of cardsToCreate) {
+            const existing = next[card.id];
+            next[card.id] = {
+              cardId: card.id,
+              kind: 'create',
+              card,
+              counterKey:
+                options?.counterKeysByCardId?.[card.id] ?? existing?.counterKey,
+              countersSnapshot: existing?.countersSnapshot ?? countersSnapshot,
+              preserveComputedTradeInBasis:
+                options?.preserveComputedBasisIds?.has(card.id) ??
+                existing?.preserveComputedTradeInBasis ??
+                false,
+              status: 'failed',
+              errorMessage: friendly,
+              createdAt: existing?.createdAt ?? nowIso,
+              updatedAt: nowIso,
+              attempts: (existing?.attempts ?? 0) + 1,
+            };
+          }
+          return next;
+        });
+        setCloudSyncError(friendly);
+        showToast(
+          isSingle
+            ? `Could not sync ${cardsToCreate[0].id} to cloud — saved locally so nothing was lost. Use Retry Sync when ready.`
+            : `Could not sync ${cardsToCreate.length} new cards to cloud — saved locally so nothing was lost. Use Retry Sync when ready.`,
+          'error'
+        );
+        return false;
+      }
+    },
+    [showToast, updateCatalog, updatePendingCardMutations]
+  );
+
+  // Report #19 Task 1: Track unacknowledged local edits so incoming remote snapshots
+  // cannot revert them before Firestore server acknowledges the write.
+  const syncCardUpdatesWithPending = useCallback(
+    (
+      updatedCards: CardRecord[],
+      extraAfterWrite?: (
+        workspaceOwnerId: string,
+        role: UserAccessRole,
+        selfOwner: boolean
+      ) => Promise<void>
+    ) => {
+      const uid = cloudUidRef.current;
+      if (!uid || !cloudReadyRef.current || updatedCards.length === 0) return;
+
+      const role = activeRoleRef.current;
+      const selfOwner = isSelfOwnerRef.current;
+      const stamp = new Date().toISOString();
+
+      updatePendingCardMutations((prev) => {
+        const next = { ...prev };
+        for (const card of updatedCards) {
+          const existing = next[card.id];
+          next[card.id] = {
+            cardId: card.id,
+            kind: existing?.kind === 'create' ? 'create' : 'update',
+            card,
+            counterKey: existing?.counterKey,
+            countersSnapshot: existing?.countersSnapshot,
+            preserveComputedTradeInBasis: existing?.preserveComputedTradeInBasis,
+            status: 'pending',
+            errorMessage: null,
+            createdAt: existing?.createdAt ?? stamp,
+            updatedAt: stamp,
+            attempts: (existing?.attempts ?? 0) + 1,
+          };
+        }
+        return next;
+      });
+
+      const writePromise = (async () => {
+        if (updatedCards.length === 1) {
+          await syncUpsertCard(uid, updatedCards[0], role);
+        } else {
+          await syncUpsertCardsBatch(uid, updatedCards, role);
+        }
+        if (extraAfterWrite) {
+          await extraAfterWrite(uid, role, selfOwner);
+        }
+      })();
+
+      writePromise
+        .then(() => {
+          setCloudSyncError(null);
+          updatePendingCardMutations((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const card of updatedCards) {
+              const entry = next[card.id];
+              if (entry && entry.kind === 'update' && entry.updatedAt === stamp) {
+                delete next[card.id];
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+        })
+        .catch((err) => {
+          console.error('Cloud card update sync error:', err);
+          const friendly = formatUserFriendlyError(err, {
+            action: 'Saving card updates to cloud',
+            dataSafeHint: 'Your changes remain saved locally so you can retry sync.',
+          });
+          setCloudSyncError(friendly);
+          const failIso = new Date().toISOString();
+          updatePendingCardMutations((prev) => {
+            const next = { ...prev };
+            for (const card of updatedCards) {
+              const existing = next[card.id];
+              if (!existing) continue;
+              next[card.id] = {
+                ...existing,
+                card,
+                status: 'failed',
+                errorMessage: friendly,
+                updatedAt: failIso,
+              };
+            }
+            return next;
+          });
+        });
+    },
+    [updatePendingCardMutations]
+  );
+
+  // Automatic & manual retry for any pending or failed local creates/edits.
+  // Never re-creates or renumbers a card that is already on the server or whose ID is still free.
+  const retryPendingCardMutations = useCallback(
+    async (options?: { manual?: boolean }) => {
+      const uid = cloudUidRef.current;
+      if (!uid || !cloudReadyRef.current) return;
+      if (retryingPendingRef.current) return;
+      const entries = Object.values(pendingCardMutationsRef.current);
+      if (entries.length === 0) return;
+
+      retryingPendingRef.current = true;
+      setRetryingPendingSync(true);
+      const role = activeRoleRef.current;
+      const selfOwner = isSelfOwnerRef.current;
+
+      try {
+        const createEntries = entries.filter((e) => e.kind === 'create');
+        const updateEntries = entries.filter((e) => e.kind === 'update');
+
+        // 1. Reconcile / commit pending creates without duplicating or renumbering
+        const toCommitCreates: PendingCardMutation[] = [];
+        for (const entry of createEntries) {
+          try {
+            const probe = await checkCardOnServer(uid, entry.card);
+            if (probe.exists && probe.sameContent) {
+              // Already confirmed on Firestore server — clear from pending outbox directly!
+              updatePendingCardMutations((prev) => {
+                if (!prev[entry.cardId]) return prev;
+                const next = { ...prev };
+                delete next[entry.cardId];
+                return next;
+              });
+              if (!confirmedCreateToastedRef.current.has(entry.cardId)) {
+                confirmedCreateToastedRef.current.add(entry.cardId);
+                showToast(`Created ${entry.card.id} — ${entry.card.name}`);
+              }
+              continue;
+            }
+          } catch {
+            // Probe failed (e.g. still offline); fall through to atomic commit attempt
+          }
+          toCommitCreates.push(entry);
+        }
+
+        if (toCommitCreates.length > 0) {
+          const nowIso = new Date().toISOString();
+          updatePendingCardMutations((prev) => {
+            const next = { ...prev };
+            for (const entry of toCommitCreates) {
+              if (next[entry.cardId]) {
+                next[entry.cardId] = {
+                  ...next[entry.cardId],
+                  status: 'pending',
+                  errorMessage: null,
+                  updatedAt: nowIso,
+                };
+              }
+            }
+            return next;
+          });
+
+          const counterKeysByCardId: Record<string, 'card_seq' | 'bin_seq' | 'slab_seq'> = {};
+          const preserveBasisIds = new Set<string>();
+          for (const entry of toCommitCreates) {
+            if (entry.counterKey) counterKeysByCardId[entry.cardId] = entry.counterKey;
+            if (entry.preserveComputedTradeInBasis) preserveBasisIds.add(entry.cardId);
+          }
+
+          const baseCounters =
+            catalogRef.current?.counters ??
+            toCommitCreates[0].countersSnapshot ?? { card_seq: 1, bin_seq: 1, slab_seq: 1 };
+          await commitPendingCreatesToCloud(
+            uid,
+            role,
+            selfOwner,
+            toCommitCreates.map((e) => e.card),
+            baseCounters,
+            {
+              counterKeysByCardId,
+              preserveComputedBasisIds: preserveBasisIds,
+              isRetry: true,
+            }
+          );
+        }
+
+        // 2. Commit pending updates
+        if (updateEntries.length > 0) {
+          const updateCards = updateEntries.map((e) => e.card);
+          try {
+            if (updateCards.length === 1) {
+              await syncUpsertCard(uid, updateCards[0], role);
+            } else {
+              await syncUpsertCardsBatch(uid, updateCards, role);
+            }
+            updatePendingCardMutations((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              for (const entry of updateEntries) {
+                if (next[entry.cardId] && next[entry.cardId].kind === 'update') {
+                  delete next[entry.cardId];
+                  changed = true;
+                }
+              }
+              return changed ? next : prev;
+            });
+            setCloudSyncError(null);
+            if (options?.manual && toCommitCreates.length === 0) {
+              showToast(
+                `Synced ${updateCards.length} pending ${updateCards.length === 1 ? 'update' : 'updates'} to cloud`
+              );
+            }
+          } catch (err) {
+            const friendly = formatUserFriendlyError(err, {
+              action: 'Retrying pending card updates',
+              dataSafeHint: 'Changes remain saved locally.',
+            });
+            setCloudSyncError(friendly);
+            const failIso = new Date().toISOString();
+            updatePendingCardMutations((prev) => {
+              const next = { ...prev };
+              for (const entry of updateEntries) {
+                if (next[entry.cardId]) {
+                  next[entry.cardId] = {
+                    ...next[entry.cardId],
+                    status: 'failed',
+                    errorMessage: friendly,
+                    updatedAt: failIso,
+                  };
+                }
+              }
+              return next;
+            });
+            if (options?.manual) {
+              showToast(friendly, 'error');
+            }
+          }
+        }
+      } finally {
+        retryingPendingRef.current = false;
+        setRetryingPendingSync(false);
+      }
+    },
+    [commitPendingCreatesToCloud, showToast, updatePendingCardMutations]
+  );
+
+  // Auto-retry any pending/failed local mutations when browser comes back online
+  useEffect(() => {
+    const handleOnline = () => {
+      if (Object.keys(pendingCardMutationsRef.current).length > 0) {
+        void retryPendingCardMutations();
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [retryPendingCardMutations]);
+
+  // Auto-retry durable pending mutations restored after reload once the workspace reconnects to server
+  useEffect(() => {
+    if (!cloudWorkspaceReady || !cardsServerConfirmed) return;
+    if (Object.keys(pendingCardMutationsRef.current).length === 0) return;
+    const timer = window.setTimeout(() => {
+      void retryPendingCardMutations();
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [cloudWorkspaceReady, cardsServerConfirmed, retryPendingCardMutations]);
 
   const pushNotification = useCallback(
     (input: {
@@ -1903,6 +2587,8 @@ export default function App() {
           });
           succeeded = true;
           deferredRemoteCardsRef.current = null;
+          updatePendingCardMutations(() => ({}));
+          clearPendingCardMutations(activeViewerUidRef.current, targetUid);
           catalogRef.current = importedCatalog;
           setCatalog(importedCatalog);
           persistCatalog(importedCatalog, { immediate: true });
@@ -1999,6 +2685,7 @@ export default function App() {
       pruneOrphanedCardAuxState,
       pushNotification,
       showToast,
+      updatePendingCardMutations,
     ]
   );
 
@@ -2026,6 +2713,8 @@ export default function App() {
       });
       succeeded = true;
       deferredRemoteCardsRef.current = null;
+      updatePendingCardMutations(() => ({}));
+      clearPendingCardMutations(activeViewerUidRef.current, uid);
       catalogRef.current = pendingCat;
       setCatalog(pendingCat);
       persistCatalog(pendingCat, { immediate: true });
@@ -2079,6 +2768,7 @@ export default function App() {
     persistCatalog,
     pruneOrphanedCardAuxState,
     showToast,
+    updatePendingCardMutations,
   ]);
 
   const handleStartBlankDatabase = useCallback(async () => {
@@ -2111,8 +2801,11 @@ export default function App() {
       }
     }
 
+    updatePendingCardMutations(() => ({}));
+    clearPendingCardMutations(activeViewerUidRef.current, cloudUser?.uid || 'offline_user');
+    setCreatedCardIdRedirects({});
     setCatalog(blank);
-    persistCatalog(blank);
+    persistCatalog(blank, { immediate: true });
     setCardVerifications({});
     saveCardVerifications({});
     setCustomCardPhotos({});
@@ -2131,7 +2824,14 @@ export default function App() {
     clearMediaStagingSession(cloudUser?.uid || 'offline_user');
     setSourceFilename(cloudUser ? 'Cloud Sync (Clean Database)' : 'New Database');
     showToast('Your database is wiped clean and ready for upload (starting at CPX-0001).');
-  }, [cloudUser, permissions.canImportReplaceDatabase, persistCatalog, sharedConnection, showToast]);
+  }, [
+    cloudUser,
+    permissions.canImportReplaceDatabase,
+    persistCatalog,
+    sharedConnection,
+    showToast,
+    updatePendingCardMutations,
+  ]);
 
   // Import JSON handler — strictly lossless
   const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2202,11 +2902,14 @@ export default function App() {
   const handleUpdateCard = useCallback(
     (updated: CardRecord, toastMessage?: string) => {
       const existing = catalogRef.current?.cards.find((c) => c.id === updated.id);
-      updateCatalog((prev) => ({
-        ...prev,
-        cards: prev.cards.map((c) => (c.id === updated.id ? updated : c)),
-      }));
-      runCloudWrite((uid, role) => syncUpsertCard(uid, updated, role));
+      updateCatalog(
+        (prev) => ({
+          ...prev,
+          cards: prev.cards.map((c) => (c.id === updated.id ? updated : c)),
+        }),
+        { immediate: true }
+      );
+      syncCardUpdatesWithPending([updated]);
       retireProposalsForIneligibleCards([updated]);
       if (existing && hasMarketPriceChanged(existing.market, updated.market)) {
         const suggestedAsking = computeCardRuleAsking(updated, pricingRulesRef.current);
@@ -2227,7 +2930,13 @@ export default function App() {
         showToast(toastMessage);
       }
     },
-    [updateCatalog, updatePriceNotices, retireProposalsForIneligibleCards, showToast, runCloudWrite]
+    [
+      updateCatalog,
+      updatePriceNotices,
+      retireProposalsForIneligibleCards,
+      showToast,
+      syncCardUpdatesWithPending,
+    ]
   );
 
   const handleBatchUpdateCards = useCallback(
@@ -2235,11 +2944,14 @@ export default function App() {
       if (updatedCards.length === 0) return;
       const prevById = new Map((catalogRef.current?.cards ?? []).map((c) => [c.id, c]));
       const byId = new Map(updatedCards.map((c) => [c.id, c]));
-      updateCatalog((prev) => ({
-        ...prev,
-        cards: prev.cards.map((c) => byId.get(c.id) ?? c),
-      }));
-      runCloudWrite((uid, role) => syncUpsertCardsBatch(uid, updatedCards, role));
+      updateCatalog(
+        (prev) => ({
+          ...prev,
+          cards: prev.cards.map((c) => byId.get(c.id) ?? c),
+        }),
+        { immediate: true }
+      );
+      syncCardUpdatesWithPending(updatedCards);
       retireProposalsForIneligibleCards(updatedCards);
 
       // Track market shifts so Workbench immediately flags stale stickers & label updates
@@ -2270,7 +2982,13 @@ export default function App() {
         showToast(toastMessage);
       }
     },
-    [updateCatalog, updatePriceNotices, retireProposalsForIneligibleCards, showToast, runCloudWrite]
+    [
+      updateCatalog,
+      updatePriceNotices,
+      retireProposalsForIneligibleCards,
+      showToast,
+      syncCardUpdatesWithPending,
+    ]
   );
 
   const handleUpdatePricingRules = useCallback(
@@ -2327,6 +3045,28 @@ export default function App() {
         baseCards
       );
       const newCard = applyRoleCostBasisPolicy(idAssignedCards[0], activeRole, false);
+      const uid = cloudUidRef.current;
+      const isCloudActive = Boolean(uid && cloudReadyRef.current);
+
+      if (isCloudActive && uid) {
+        const nowIso = new Date().toISOString();
+        updatePendingCardMutations((prev) => ({
+          ...prev,
+          [newCard.id]: {
+            cardId: newCard.id,
+            kind: 'create',
+            card: newCard,
+            counterKey,
+            countersSnapshot: nextCounters,
+            preserveComputedTradeInBasis: false,
+            status: 'pending',
+            errorMessage: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            attempts: 1,
+          },
+        }));
+      }
 
       if (current) {
         // Advance catalogRef synchronously so back-to-back calls before React commits cannot collide
@@ -2337,27 +3077,46 @@ export default function App() {
         };
       }
 
-      updateCatalog((prev) => {
-        const exists = prev.cards.some((c) => c.id === newCard.id);
-        return {
-          ...prev,
-          counters: {
-            ...prev.counters,
-            card_seq: Math.max(prev.counters.card_seq, nextCounters.card_seq),
-            bin_seq: Math.max(prev.counters.bin_seq, nextCounters.bin_seq),
-            slab_seq: Math.max(prev.counters.slab_seq, nextCounters.slab_seq),
-          },
-          cards: exists ? prev.cards : [newCard, ...prev.cards],
-        };
-      });
-      runCloudWrite(async (uid, role, selfOwner) => {
-        await syncUpsertCard(uid, newCard, role);
-        await syncWorkspaceMeta(uid, { counters: nextCounters }, { isSelfOwner: selfOwner, role });
-      });
-      showToast(`Created ${newCard.id} — ${newCard.name}`);
+      updateCatalog(
+        (prev) => {
+          const exists = prev.cards.some((c) => c.id === newCard.id);
+          return {
+            ...prev,
+            counters: {
+              ...prev.counters,
+              card_seq: Math.max(prev.counters.card_seq, nextCounters.card_seq),
+              bin_seq: Math.max(prev.counters.bin_seq, nextCounters.bin_seq),
+              slab_seq: Math.max(prev.counters.slab_seq, nextCounters.slab_seq),
+            },
+            cards: exists ? prev.cards : [newCard, ...prev.cards],
+          };
+        },
+        { immediate: true }
+      );
+
+      if (isCloudActive && uid) {
+        // Report #19 Task 2: Do NOT fire "Created" until Firestore server acknowledges the atomic
+        // card + counter commit. Pending status is shown immediately in Intake, Catalog, and the sync bar.
+        void commitPendingCreatesToCloud(
+          uid,
+          activeRoleRef.current,
+          isSelfOwnerRef.current,
+          [newCard],
+          nextCounters,
+          { counterKeysByCardId: { [newCard.id]: counterKey } }
+        );
+      } else {
+        showToast(`Created ${newCard.id} — ${newCard.name}`);
+      }
       return newCard;
     },
-    [activeRole, updateCatalog, showToast, runCloudWrite]
+    [
+      activeRole,
+      commitPendingCreatesToCloud,
+      showToast,
+      updateCatalog,
+      updatePendingCardMutations,
+    ]
   );
 
   const handleCreateCardsBatch = useCallback(
@@ -2373,13 +3132,41 @@ export default function App() {
       );
 
       const tradeInBasisExemptIds = new Set<string>();
+      const counterKeysByCardId: Record<string, 'card_seq' | 'bin_seq' | 'slab_seq'> = {};
       const createdCards = idAssignedCards.map((card, idx) => {
         const isComputedTradeIn = items[idx]?.computedTradeInBasis === true;
         if (isComputedTradeIn) {
           tradeInBasisExemptIds.add(card.id);
         }
+        counterKeysByCardId[card.id] = items[idx].counterKey;
         return applyRoleCostBasisPolicy(card, activeRole, isComputedTradeIn);
       });
+
+      const uid = cloudUidRef.current;
+      const isCloudActive = Boolean(uid && cloudReadyRef.current);
+
+      if (isCloudActive && uid) {
+        const nowIso = new Date().toISOString();
+        updatePendingCardMutations((prev) => {
+          const next = { ...prev };
+          for (const card of createdCards) {
+            next[card.id] = {
+              cardId: card.id,
+              kind: 'create',
+              card,
+              counterKey: counterKeysByCardId[card.id],
+              countersSnapshot: nextCounters,
+              preserveComputedTradeInBasis: tradeInBasisExemptIds.has(card.id),
+              status: 'pending',
+              errorMessage: null,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              attempts: 1,
+            };
+          }
+          return next;
+        });
+      }
 
       // Advance catalogRef synchronously so back-to-back calls before React commits cannot collide
       catalogRef.current = {
@@ -2388,37 +3175,50 @@ export default function App() {
         cards: [...createdCards.slice().reverse(), ...current.cards],
       };
 
-      updateCatalog((prev) => {
-        const existingSet = new Set(prev.cards.map((c) => c.id));
-        const freshCards = createdCards.filter((c) => !existingSet.has(c.id));
-        return {
-          ...prev,
-          counters: {
-            ...prev.counters,
-            card_seq: Math.max(prev.counters.card_seq, nextCounters.card_seq),
-            bin_seq: Math.max(prev.counters.bin_seq, nextCounters.bin_seq),
-            slab_seq: Math.max(prev.counters.slab_seq, nextCounters.slab_seq),
-          },
-          cards: [...freshCards.slice().reverse(), ...prev.cards],
-        };
-      });
-      runCloudWrite(async (uid, role, selfOwner) => {
-        await syncUpsertCardsBatch(uid, createdCards, role, {
-          preserveComputedBasisIds: tradeInBasisExemptIds,
-        });
-        const latestCounters = catalogRef.current?.counters ?? nextCounters;
-        await syncWorkspaceMeta(
-          uid,
-          { counters: latestCounters },
-          { isSelfOwner: selfOwner, role }
-        );
-      });
-      showToast(
-        `Added ${createdCards.length} ${createdCards.length === 1 ? 'card' : 'cards'} to inventory`
+      updateCatalog(
+        (prev) => {
+          const existingSet = new Set(prev.cards.map((c) => c.id));
+          const freshCards = createdCards.filter((c) => !existingSet.has(c.id));
+          return {
+            ...prev,
+            counters: {
+              ...prev.counters,
+              card_seq: Math.max(prev.counters.card_seq, nextCounters.card_seq),
+              bin_seq: Math.max(prev.counters.bin_seq, nextCounters.bin_seq),
+              slab_seq: Math.max(prev.counters.slab_seq, nextCounters.slab_seq),
+            },
+            cards: [...freshCards.slice().reverse(), ...prev.cards],
+          };
+        },
+        { immediate: true }
       );
+
+      if (isCloudActive && uid) {
+        void commitPendingCreatesToCloud(
+          uid,
+          activeRoleRef.current,
+          isSelfOwnerRef.current,
+          createdCards,
+          nextCounters,
+          {
+            counterKeysByCardId,
+            preserveComputedBasisIds: tradeInBasisExemptIds,
+          }
+        );
+      } else {
+        showToast(
+          `Added ${createdCards.length} ${createdCards.length === 1 ? 'card' : 'cards'} to inventory`
+        );
+      }
       return createdCards;
     },
-    [activeRole, updateCatalog, showToast, runCloudWrite]
+    [
+      activeRole,
+      commitPendingCreatesToCloud,
+      showToast,
+      updateCatalog,
+      updatePendingCardMutations,
+    ]
   );
 
   const handleRepriceAndQueueLabel = useCallback(
@@ -2429,11 +3229,14 @@ export default function App() {
         label_status: 'pending',
         label_batch: null,
       };
-      updateCatalog((prev) => ({
-        ...prev,
-        cards: prev.cards.map((c) => (c.id === card.id ? updated : c)),
-      }));
-      runCloudWrite((uid, role) => syncUpsertCard(uid, updated, role));
+      updateCatalog(
+        (prev) => ({
+          ...prev,
+          cards: prev.cards.map((c) => (c.id === card.id ? updated : c)),
+        }),
+        { immediate: true }
+      );
+      syncCardUpdatesWithPending([updated]);
       updatePriceNotices((prev) => ({
         ...prev,
         [card.id]: {
@@ -2456,7 +3259,7 @@ export default function App() {
         cardId: card.id,
       });
     },
-    [updateCatalog, updatePriceNotices, showToast, pushNotification, runCloudWrite]
+    [updateCatalog, updatePriceNotices, showToast, pushNotification, syncCardUpdatesWithPending]
   );
 
   const handleSyncAllPriceLabels = useCallback(
@@ -2471,21 +3274,24 @@ export default function App() {
           label_status: 'pending',
           label_batch: null,
         }));
-      updateCatalog((prev) => ({
-        ...prev,
-        cards: prev.cards.map((c) => {
-          const item = byId.get(c.id);
-          if (!item) return c;
-          return {
-            ...c,
-            asking_price: item.suggestedAsking,
-            label_status: 'pending',
-            label_batch: null,
-          };
+      updateCatalog(
+        (prev) => ({
+          ...prev,
+          cards: prev.cards.map((c) => {
+            const item = byId.get(c.id);
+            if (!item) return c;
+            return {
+              ...c,
+              asking_price: item.suggestedAsking,
+              label_status: 'pending',
+              label_batch: null,
+            };
+          }),
         }),
-      }));
+        { immediate: true }
+      );
       if (updatedCards.length > 0) {
-        runCloudWrite((uid, role) => syncUpsertCardsBatch(uid, updatedCards, role));
+        syncCardUpdatesWithPending(updatedCards);
       }
       const today = todayISO();
       updatePriceNotices((prev) => {
@@ -2512,7 +3318,7 @@ export default function App() {
         actionLabel: 'Print Pending Labels',
       });
     },
-    [updateCatalog, updatePriceNotices, showToast, pushNotification, runCloudWrite]
+    [updateCatalog, updatePriceNotices, showToast, pushNotification, syncCardUpdatesWithPending]
   );
 
   // Build CardVerificationRecord from server waterfall verification result.
@@ -3787,17 +4593,19 @@ export default function App() {
         updated.sold_note = noteParts.join(' ');
       }
 
-      updateCatalog((prev) => ({
-        ...prev,
-        counters: mergeMonotonicTxnCounters(prev.counters, {
-          ...prev.counters,
-          txn_date: txnDate,
-          txn_seq: txnSeq,
+      updateCatalog(
+        (prev) => ({
+          ...prev,
+          counters: mergeMonotonicTxnCounters(prev.counters, {
+            ...prev.counters,
+            txn_date: txnDate,
+            txn_seq: txnSeq,
+          }),
+          cards: prev.cards.map((c) => (c.id === card.id ? updated : c)),
         }),
-        cards: prev.cards.map((c) => (c.id === card.id ? updated : c)),
-      }));
-      runCloudWrite(async (uid, role, selfOwner) => {
-        await syncUpsertCard(uid, updated, role);
+        { immediate: true }
+      );
+      syncCardUpdatesWithPending([updated], async (uid, role, selfOwner) => {
         if (!persistedInCloud && catalogRef.current) {
           await syncWorkspaceMeta(
             uid,
@@ -3831,7 +4639,14 @@ export default function App() {
       });
       return saleRecord;
     },
-    [mintNextTxnId, updateCatalog, retireProposalsForIneligibleCards, showToast, pushNotification, runCloudWrite]
+    [
+      mintNextTxnId,
+      updateCatalog,
+      retireProposalsForIneligibleCards,
+      showToast,
+      pushNotification,
+      syncCardUpdatesWithPending,
+    ]
   );
 
   const handleSellBundle = useCallback(
@@ -3880,17 +4695,19 @@ export default function App() {
       totalPrice = Math.round(totalPrice * 100) / 100;
       const updatedList = Array.from(updatedById.values());
 
-      updateCatalog((prev) => ({
-        ...prev,
-        counters: mergeMonotonicTxnCounters(prev.counters, {
-          ...prev.counters,
-          txn_date: txnDate,
-          txn_seq: txnSeq,
+      updateCatalog(
+        (prev) => ({
+          ...prev,
+          counters: mergeMonotonicTxnCounters(prev.counters, {
+            ...prev.counters,
+            txn_date: txnDate,
+            txn_seq: txnSeq,
+          }),
+          cards: prev.cards.map((c) => updatedById.get(c.id) ?? c),
         }),
-        cards: prev.cards.map((c) => updatedById.get(c.id) ?? c),
-      }));
-      runCloudWrite(async (uid, role, selfOwner) => {
-        await syncUpsertCardsBatch(uid, updatedList, role);
+        { immediate: true }
+      );
+      syncCardUpdatesWithPending(updatedList, async (uid, role, selfOwner) => {
         if (!persistedInCloud && catalogRef.current) {
           await syncWorkspaceMeta(
             uid,
@@ -3930,7 +4747,14 @@ export default function App() {
       });
       return saleRecord;
     },
-    [mintNextTxnId, updateCatalog, retireProposalsForIneligibleCards, showToast, pushNotification, runCloudWrite]
+    [
+      mintNextTxnId,
+      updateCatalog,
+      retireProposalsForIneligibleCards,
+      showToast,
+      pushNotification,
+      syncCardUpdatesWithPending,
+    ]
   );
 
   const handleUndoSale = useCallback(
@@ -3951,15 +4775,14 @@ export default function App() {
       );
       const restoreList = itemsToRestore.map((item) => item.previousCardSnapshot);
 
-      updateCatalog((prev) => ({
-        ...prev,
-        cards: prev.cards.map((c) => restoreMap.get(c.id) ?? c),
-      }));
-      runCloudWrite((uid, role) =>
-        restoreList.length === 1
-          ? syncUpsertCard(uid, restoreList[0], role)
-          : syncUpsertCardsBatch(uid, restoreList, role)
+      updateCatalog(
+        (prev) => ({
+          ...prev,
+          cards: prev.cards.map((c) => restoreMap.get(c.id) ?? c),
+        }),
+        { immediate: true }
       );
+      syncCardUpdatesWithPending(restoreList);
       setSessionSales((prev) =>
         prev.filter((s) =>
           sale.txnId ? s.txnId !== sale.txnId : s.cardId !== sale.cardId
@@ -3971,7 +4794,7 @@ export default function App() {
           : `Restored ${restoreList.length} cards from ${sale.txnId || 'bundle'} to in stock`
       );
     },
-    [updateCatalog, showToast, runCloudWrite]
+    [updateCatalog, showToast, syncCardUpdatesWithPending]
   );
 
   const handleReleaseHold = useCallback(
@@ -3999,20 +4822,23 @@ export default function App() {
           label_status: labelStatus,
           label_batch: batchName ?? c.label_batch ?? null,
         }));
-      updateCatalog((prev) => ({
-        ...prev,
-        cards: prev.cards.map((c) =>
-          idSet.has(c.id)
-            ? {
-                ...c,
-                label_status: labelStatus,
-                label_batch: batchName ?? c.label_batch ?? null,
-              }
-            : c
-        ),
-      }));
+      updateCatalog(
+        (prev) => ({
+          ...prev,
+          cards: prev.cards.map((c) =>
+            idSet.has(c.id)
+              ? {
+                  ...c,
+                  label_status: labelStatus,
+                  label_batch: batchName ?? c.label_batch ?? null,
+                }
+              : c
+          ),
+        }),
+        { immediate: true }
+      );
       if (updatedCards.length > 0) {
-        runCloudWrite((uid, role) => syncUpsertCardsBatch(uid, updatedCards, role));
+        syncCardUpdatesWithPending(updatedCards);
       }
       if (labelStatus === 'batched' || labelStatus === 'printed') {
         updatePriceNotices((prev) => {
@@ -4033,7 +4859,7 @@ export default function App() {
         }`
       );
     },
-    [updateCatalog, updatePriceNotices, showToast, runCloudWrite]
+    [updateCatalog, updatePriceNotices, showToast, syncCardUpdatesWithPending]
   );
 
   const handleAddBulkBox = useCallback(
@@ -4545,6 +5371,84 @@ export default function App() {
           </div>
         )}
 
+        {/* Unacknowledged Local Card Sync Banner (Report #19 Task 2: visible pending / failed status + retry) */}
+        {!loading &&
+          Boolean(cloudUser) &&
+          Object.keys(pendingCardMutations).length > 0 && (() => {
+            const entries = Object.values(pendingCardMutations);
+            const failedEntries = entries.filter((e) => e.status === 'failed');
+            const pendingOnlyCount = entries.length - failedEntries.length;
+            const hasFailed = failedEntries.length > 0;
+            const firstError = failedEntries.find((e) => e.errorMessage)?.errorMessage;
+            const previewIds = entries.slice(0, 6);
+            return (
+              <div
+                role="alert"
+                className={`mb-4 rounded-2xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs print:hidden ${
+                  hasFailed
+                    ? 'border-rose-300 dark:border-rose-800/70 bg-rose-50/95 dark:bg-rose-950/35 text-rose-950 dark:text-rose-100'
+                    : 'border-amber-300/80 dark:border-amber-700/60 bg-amber-50/95 dark:bg-amber-950/35 text-amber-950 dark:text-amber-100'
+                }`}
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  {hasFailed ? (
+                    <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <Loader2 className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5 animate-spin" />
+                  )}
+                  <div className="min-w-0">
+                    <p className="font-bold">
+                      {hasFailed
+                        ? `${failedEntries.length} ${failedEntries.length === 1 ? 'card' : 'cards'} failed to sync to cloud${
+                            pendingOnlyCount > 0 ? ` (${pendingOnlyCount} still pending)` : ''
+                          } — kept safely in your local catalog`
+                        : `Saving ${entries.length} ${entries.length === 1 ? 'card' : 'cards'} to cloud (waiting for server confirmation)`}
+                    </p>
+                    <p className="mt-0.5 opacity-90">
+                      {firstError
+                        ? firstError
+                        : 'These cards are preserved locally and will sync automatically without renumbering once Firestore responds.'}
+                    </p>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      {previewIds.map((entry) => (
+                        <button
+                          key={entry.cardId}
+                          type="button"
+                          onClick={() => setSelectedCardId(entry.cardId)}
+                          className={`px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold border transition-colors ${
+                            entry.status === 'failed'
+                              ? 'border-rose-300 dark:border-rose-700 bg-white/80 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60'
+                              : 'border-amber-300 dark:border-amber-700 bg-white/80 dark:bg-amber-950/60 hover:bg-amber-100 dark:hover:bg-amber-900/60'
+                          }`}
+                        >
+                          {entry.cardId}
+                        </button>
+                      ))}
+                      {entries.length > previewIds.length && (
+                        <span className="text-[11px] opacity-80">
+                          +{entries.length - previewIds.length} more
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={retryingPendingSync}
+                  onClick={() => void retryPendingCardMutations({ manual: true })}
+                  className={`min-h-[36px] px-3.5 rounded-xl font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors disabled:opacity-60 ${
+                    hasFailed
+                      ? 'bg-rose-700 hover:bg-rose-800 text-white'
+                      : 'bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)]'
+                  }`}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${retryingPendingSync ? 'animate-spin' : ''}`} />
+                  {retryingPendingSync ? 'Retrying...' : 'Retry Sync Now'}
+                </button>
+              </div>
+            );
+          })()}
+
         {/* Owner / Co-Owner Daily Firestore Usage Threshold Warning Banner (Task 12) */}
         {!loading &&
           permissions.canImportReplaceDatabase &&
@@ -4641,6 +5545,7 @@ export default function App() {
                 serverCatalogConfirmed={!cloudUser || cardsServerConfirmed}
                 cloudSyncing={cloudSyncing}
                 cachedCopySavedAt={cachedCopySavedAt}
+                pendingSyncByCardId={pendingSyncByCardId}
                 pricingRules={pricingRules}
                 canViewCostBasis={permissions.canViewCostBasis}
                 onSelectCard={setSelectedCardId}
@@ -4725,6 +5630,8 @@ export default function App() {
                 counters={catalog.counters}
                 setMappings={setMappings}
                 pricingRules={pricingRules}
+                pendingSyncByCardId={pendingSyncByCardId}
+                createdCardIdRedirects={createdCardIdRedirects}
                 onSaveSetMappings={handleSaveSetMappings}
                 onCreateCard={handleCreateCard}
                 onCreateCardsBatch={handleCreateCardsBatch}
@@ -5086,12 +5993,16 @@ export default function App() {
           className={`fixed top-[max(0.75rem,env(safe-area-inset-top))] sm:top-auto sm:bottom-6 left-3 right-3 sm:left-auto sm:right-4 z-[70] sm:max-w-xl max-h-[75dvh] overflow-y-auto rounded-2xl px-4 py-3 shadow-xl border flex items-start justify-between gap-3 print:hidden ${
             toast.type === 'error'
               ? 'bg-[#991B1B] border-[#7F1D1D] text-white'
-              : 'bg-[#14213D] border-[#24365C] text-white'
+              : toast.type === 'warning'
+                ? 'bg-[#92400E] border-[#78350F] text-white'
+                : 'bg-[#14213D] border-[#24365C] text-white'
           }`}
         >
           <div className="flex items-start gap-2.5 text-xs sm:text-sm font-medium min-w-0 leading-relaxed">
             {toast.type === 'error' ? (
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            ) : toast.type === 'warning' ? (
+              <AlertTriangle className="w-4 h-4 text-amber-200 shrink-0 mt-0.5" />
             ) : (
               <CheckCircle2 className="w-4 h-4 text-[#F97316] shrink-0 mt-0.5" />
             )}
