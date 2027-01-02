@@ -437,11 +437,22 @@ export default function App() {
   const [reconnectingCloud, setReconnectingCloud] = useState(false);
   const [swUpdateReady, setSwUpdateReady] = useState(false);
   const [swUpdateDismissed, setSwUpdateDismissed] = useState(false);
+  const [swUpdateConfirmSellLoss, setSwUpdateConfirmSellLoss] = useState(false);
+  const [sellDraftCounts, setSellDraftCounts] = useState<{
+    cartCount: number;
+    tradeInCount: number;
+  }>({ cartCount: 0, tradeInCount: 0 });
   const swControllerRef = useRef<ServiceWorkerController | null>(null);
+  const cacheDropGraceTimerRef = useRef<number | null>(null);
+  const retryPendingCardMutationsRef = useRef<
+    ((options?: { manual?: boolean }) => Promise<void>) | null
+  >(null);
   const [isBrowserOnline, setIsBrowserOnline] = useState<boolean>(() =>
     typeof navigator === 'undefined' ? true : navigator.onLine !== false
   );
   const [cloudConnectionDropped, setCloudConnectionDropped] = useState(false);
+  const cloudConnectionDroppedRef = useRef(false);
+  cloudConnectionDroppedRef.current = cloudConnectionDropped;
 
   const offlineReadOnlyGate = useMemo(
     () =>
@@ -864,29 +875,54 @@ export default function App() {
     };
   }, [showToast]);
 
-  const handleApplySwUpdate = useCallback(() => {
-    const controller = swControllerRef.current;
-    if (!controller) return;
-    const workspaceKey = activeWorkspaceOwnerId || 'offline_user';
-    const result = controller.applyUpdate(() => {
-      const hasActiveCloudWrite =
+  const handleApplySwUpdate = useCallback(
+    (options?: { bypassSellDraftWarning?: boolean }) => {
+      const controller = swControllerRef.current;
+      if (!controller) return;
+
+      // Report #23 #4: Block Update ONLY while a save/sync is actively running —
+      // never block for failed or waiting pending entries.
+      const hasActiveRunningSave =
         cloudSyncing ||
         retryingPendingRef.current ||
         inFlightPendingIdsRef.current.size > 0 ||
-        (!offlineReadOnlyRef.current && Object.keys(pendingCardMutationsRef.current).length > 0);
-      const hasActiveWorkflow =
         resettingVerifications ||
-        dailyAudit.running ||
-        getUncommittedMediaStagingCount(workspaceKey) > 0;
-      return !hasActiveCloudWrite && !hasActiveWorkflow;
-    });
-    if (!result.applied && result.reason === 'write_in_progress') {
-      showToast(
-        'Finishing your current save or intake work first — please tap Update again in a moment.',
-        'warning'
-      );
-    }
-  }, [activeWorkspaceOwnerId, cloudSyncing, dailyAudit.running, resettingVerifications, showToast]);
+        dailyAudit.running;
+
+      if (hasActiveRunningSave) {
+        showToast(
+          'Finishing your active save first — please tap Update again in a moment.',
+          'warning'
+        );
+        return;
+      }
+
+      // Report #23 #5: If the Sell cart or trade-in list has unsaved items, warn before updating.
+      const hasSellDraftItems =
+        sellDraftCounts.cartCount > 0 || sellDraftCounts.tradeInCount > 0;
+      if (!options?.bypassSellDraftWarning && hasSellDraftItems) {
+        setSwUpdateConfirmSellLoss(true);
+        return;
+      }
+
+      setSwUpdateConfirmSellLoss(false);
+      const result = controller.applyUpdate(() => true);
+      if (!result.applied && result.reason === 'write_in_progress') {
+        showToast(
+          'Finishing your active save first — please tap Update again in a moment.',
+          'warning'
+        );
+      }
+    },
+    [
+      cloudSyncing,
+      dailyAudit.running,
+      resettingVerifications,
+      sellDraftCounts.cartCount,
+      sellDraftCounts.tradeInCount,
+      showToast,
+    ]
+  );
 
   // Stage 0B read-only offline gate guard checked at entry of every write handler.
   const guardWriteWhileOffline = useCallback((): boolean => {
@@ -1295,7 +1331,15 @@ export default function App() {
     const targetWorkspaceUid = sharedConnection?.workspaceOwnerId ?? cloudUser.uid;
     const connectingAsSelfOwner = !sharedConnection;
 
+    const clearCacheDropGraceTimer = () => {
+      if (cacheDropGraceTimerRef.current !== null) {
+        window.clearTimeout(cacheDropGraceTimerRef.current);
+        cacheDropGraceTimerRef.current = null;
+      }
+    };
+
     const disposeActiveWorkspaceSubscriptions = () => {
+      clearCacheDropGraceTimer();
       if (activeWorkspaceUnsubRef.current) {
         const prevUnsub = activeWorkspaceUnsubRef.current;
         activeWorkspaceUnsubRef.current = null;
@@ -1605,28 +1649,40 @@ export default function App() {
             setPriceLabelNotices({});
           }
 
-          const { migrated, migratedCardsCount } = await ensureUserWorkspaceAndMigrate(
+          const { migrated, migratedCardsCount, fromCache } = await ensureUserWorkspaceAndMigrate(
             cloudUser!,
             localSeed
           );
           if (cancelled) return;
 
           cloudUidRef.current = targetWorkspaceUid;
-          cloudReadyRef.current = true;
-          setCloudWorkspaceReady(true);
-          setCloudConnectionDropped(false);
           setMembershipUnverified(false);
           setReconnectingCloud(false);
-          needsReconnectRef.current = false;
-          reconnectAttemptRef.current = 0;
-          cancelScheduledReconnect();
           localDataOwnerRef.current = targetWorkspaceUid;
           setWorkspaceOwnerLabel(
             cloudUser!.displayName && cloudUser!.email
               ? `${cloudUser!.displayName} (${cloudUser!.email})`
               : cloudUser!.email || cloudUser!.displayName || null
           );
-          setSourceFilename(`Cloud Sync (${cloudUser!.email || 'Google'})`);
+
+          if (fromCache) {
+            // Report #23 #2: An owner startup that only read from cache must NOT count as connected.
+            // Keep the read-only gate active and still attach the live listener below so server
+            // confirmation lifts the gate automatically without a reload.
+            cloudReadyRef.current = false;
+            setCloudWorkspaceReady(false);
+            setCloudConnectionDropped(true);
+            setCloudSyncing(false);
+            setSourceFilename('Saved Local Copy (Offline)');
+          } else {
+            cloudReadyRef.current = true;
+            setCloudWorkspaceReady(true);
+            setCloudConnectionDropped(false);
+            needsReconnectRef.current = false;
+            reconnectAttemptRef.current = 0;
+            cancelScheduledReconnect();
+            setSourceFilename(`Cloud Sync (${cloudUser!.email || 'Google'})`);
+          }
 
           if (migrated && migratedCardsCount > 0) {
             showToast(
@@ -1754,13 +1810,19 @@ export default function App() {
                 deferredRemoteCardsRef.current = { cards: remoteCards, meta };
                 return;
               }
-              // Task 3: Never wipe a hydrated cached catalog with an empty initial cache snapshot while
-              // waiting for Firestore server confirmation.
-              const hasCachedCards = (catalogRef.current?.cards.length ?? 0) > 0;
-              if (meta.fromCache && remoteCards.length === 0 && hasCachedCards) {
-                return;
-              }
+              // Report #23 #2 (Dead connection detection & automatic recovery):
+              // - After the server has confirmed the cards listener, a return to cache-only data
+              //   starts a short grace timer (3.5s) before applying the read-only gate.
+              // - When the server confirms again (!meta.fromCache), cancel the grace timer, lift
+              //   the read-only gate automatically, and retry waiting changes without needing a
+              //   browser "online" event or reload.
+              const CACHE_DROP_GRACE_MS = 3_500;
               if (!meta.fromCache) {
+                clearCacheDropGraceTimer();
+                const wasUnconfirmedOrDropped =
+                  !cardsServerConfirmedRef.current ||
+                  cloudConnectionDroppedRef.current ||
+                  !cloudReadyRef.current;
                 cardsServerConfirmedRef.current = true;
                 setCardsServerConfirmed(true);
                 setCachedCopySavedAt(null);
@@ -1768,16 +1830,53 @@ export default function App() {
                 setCloudSyncError(null);
                 setLocalCacheChecked(true);
                 setLoading(false);
-              } else if (remoteCards.length > 0) {
-                // Firestore persistentLocalCache delivered cards prior to server confirmation:
-                // ensure the timestamped saved-copy badge is visible until server confirms.
-                setCachedCopySavedAt((prev) => {
-                  if (prev) return prev;
-                  const status = getLocalCatalogCacheStatus();
-                  return status.lastHydratedSavedAt || status.lastSavedAt || new Date().toISOString();
-                });
-                setLocalCacheChecked(true);
-                setLoading(false);
+                if (wasUnconfirmedOrDropped) {
+                  cloudReadyRef.current = true;
+                  setCloudWorkspaceReady(true);
+                  setCloudConnectionDropped(false);
+                  needsReconnectRef.current = false;
+                  reconnectAttemptRef.current = 0;
+                  cancelScheduledReconnect();
+                  if (connectingAsSelfOwner) {
+                    setSourceFilename(`Cloud Sync (${cloudUser!.email || 'Google'})`);
+                  }
+                  if (Object.keys(pendingCardMutationsRef.current).length > 0) {
+                    window.setTimeout(() => {
+                      void retryPendingCardMutationsRef.current?.();
+                    }, 0);
+                  }
+                }
+              } else {
+                if (cardsServerConfirmedRef.current && cacheDropGraceTimerRef.current === null) {
+                  cacheDropGraceTimerRef.current = window.setTimeout(() => {
+                    cacheDropGraceTimerRef.current = null;
+                    if (cancelled) return;
+                    cardsServerConfirmedRef.current = false;
+                    setCardsServerConfirmed(false);
+                    cloudReadyRef.current = false;
+                    setCloudWorkspaceReady(false);
+                    setCloudConnectionDropped(true);
+                  }, CACHE_DROP_GRACE_MS);
+                }
+                // Task 3: Never wipe a hydrated cached catalog with an empty initial cache snapshot while
+                // waiting for Firestore server confirmation.
+                const hasCachedCards = (catalogRef.current?.cards.length ?? 0) > 0;
+                if (remoteCards.length === 0 && hasCachedCards) {
+                  return;
+                }
+                if (remoteCards.length > 0) {
+                  // Firestore persistentLocalCache delivered cards prior to server confirmation:
+                  // ensure the timestamped saved-copy badge is visible until server confirms.
+                  setCachedCopySavedAt((prev) => {
+                    if (prev) return prev;
+                    const status = getLocalCatalogCacheStatus();
+                    return (
+                      status.lastHydratedSavedAt || status.lastSavedAt || new Date().toISOString()
+                    );
+                  });
+                  setLocalCacheChecked(true);
+                  setLoading(false);
+                }
               }
 
               // Report #19 Task 1: Merge incoming snapshots by card ID with our durable local
@@ -2954,6 +3053,11 @@ export default function App() {
     retryPendingCardMutations,
     triggerCloudReconnect,
   ]);
+
+  // Keep latest retry callback accessible from live Firestore recovery listeners
+  useEffect(() => {
+    retryPendingCardMutationsRef.current = retryPendingCardMutations;
+  }, [retryPendingCardMutations]);
 
   // Auto-retry durable pending mutations restored after reload once the workspace reconnects to server
   useEffect(() => {
@@ -6074,30 +6178,77 @@ export default function App() {
           <div
             role="status"
             data-testid="sw-update-banner"
-            className="mb-4 rounded-2xl border border-sky-300/90 dark:border-sky-700/70 bg-sky-50/95 dark:bg-sky-950/40 px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-sky-950 dark:text-sky-100 print:hidden"
+            className="mb-4 rounded-2xl border border-sky-300/90 dark:border-sky-700/70 bg-sky-50/95 dark:bg-sky-950/40 px-4 py-2.5 flex flex-col gap-2 text-xs text-sky-950 dark:text-sky-100 print:hidden"
           >
-            <div className="flex items-center gap-2 min-w-0">
-              <RefreshCw className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" />
-              <p className="font-semibold leading-snug">
-                Update ready — A newer version of PaxMaster is available.
-              </p>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <RefreshCw className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" />
+                <p className="font-semibold leading-snug">
+                  Update ready — A newer version of PaxMaster is available.
+                </p>
+              </div>
+              {!swUpdateConfirmSellLoss && (
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleApplySwUpdate()}
+                    className="min-h-[32px] px-3 rounded-xl bg-sky-700 hover:bg-sky-800 dark:bg-sky-500 dark:hover:bg-sky-400 text-white dark:text-slate-950 font-semibold whitespace-nowrap transition-colors"
+                  >
+                    Update
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSwUpdateConfirmSellLoss(false);
+                      setSwUpdateDismissed(true);
+                    }}
+                    className="min-h-[32px] px-3 rounded-xl border border-sky-300/90 dark:border-sky-700 bg-white/80 dark:bg-sky-900/40 hover:opacity-90 text-sky-950 dark:text-sky-100 font-semibold whitespace-nowrap transition-opacity"
+                  >
+                    Later
+                  </button>
+                </div>
+              )}
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={handleApplySwUpdate}
-                className="min-h-[32px] px-3 rounded-xl bg-sky-700 hover:bg-sky-800 dark:bg-sky-500 dark:hover:bg-sky-400 text-white dark:text-slate-950 font-semibold whitespace-nowrap transition-colors"
+            {swUpdateConfirmSellLoss && (
+              <div
+                data-testid="sw-update-sell-warning"
+                className="rounded-xl border border-amber-300/90 dark:border-amber-700/70 bg-amber-50/95 dark:bg-amber-950/50 px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-amber-950 dark:text-amber-100"
               >
-                Update
-              </button>
-              <button
-                type="button"
-                onClick={() => setSwUpdateDismissed(true)}
-                className="min-h-[32px] px-3 rounded-xl border border-sky-300/90 dark:border-sky-700 bg-white/80 dark:bg-sky-900/40 hover:opacity-90 text-sky-950 dark:text-sky-100 font-semibold whitespace-nowrap transition-opacity"
-              >
-                Later
-              </button>
-            </div>
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <p className="font-medium leading-snug">
+                    You have{' '}
+                    {[
+                      sellDraftCounts.cartCount > 0
+                        ? `${sellDraftCounts.cartCount} ${sellDraftCounts.cartCount === 1 ? 'card' : 'cards'} in your Sell cart`
+                        : null,
+                      sellDraftCounts.tradeInCount > 0
+                        ? `${sellDraftCounts.tradeInCount} ${sellDraftCounts.tradeInCount === 1 ? 'item' : 'items'} in your trade-in list`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' and ')}
+                    . Updating will reload the page and clear those unsaved items.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleApplySwUpdate({ bypassSellDraftWarning: true })}
+                    className="min-h-[30px] px-3 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-semibold whitespace-nowrap transition-colors"
+                  >
+                    Update Anyway
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSwUpdateConfirmSellLoss(false)}
+                    className="min-h-[30px] px-3 rounded-lg border border-amber-400/80 dark:border-amber-700 bg-white/80 dark:bg-amber-900/40 text-amber-950 dark:text-amber-100 font-semibold whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -6383,6 +6534,7 @@ export default function App() {
                 onInspectCard={setSelectedCardId}
                 onCreateCardsBatch={handleCreateCardsBatch}
                 readOnlyOffline={offlineReadOnly}
+                onUnsavedSellStateChange={setSellDraftCounts}
               />
             )}
 
@@ -6692,7 +6844,12 @@ export default function App() {
           if (forcedLogoutNotice) {
             saveForcedLogoutNotice({ ...forcedLogoutNotice, reloaded: true });
           }
-          window.location.reload();
+          // Report #23 #1: Forced sign-out reload must also apply any waiting Service Worker build.
+          if (swControllerRef.current) {
+            swControllerRef.current.applyWaitingOrReload();
+          } else {
+            window.location.reload();
+          }
         }}
         onSignInNow={async () => {
           setSigningInFromUpdate(true);

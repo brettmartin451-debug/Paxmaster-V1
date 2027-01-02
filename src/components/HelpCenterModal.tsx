@@ -33,6 +33,7 @@ import {
   listReleaseHistory,
   type AppReleaseEntry,
 } from '../utils/appReleases';
+import { getAppBuildId } from '../utils/buildInfo';
 import {
   FAQ_ITEMS,
   TRAINING_MODULES,
@@ -413,9 +414,16 @@ export default function HelpCenterModal({
           <div className="flex items-center gap-3 min-w-0">
             <BrandLogo size="sm" />
             <div className="min-w-0">
-              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--pm-accent)]">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--pm-accent)]">
                 <HelpCircle className="w-3.5 h-3.5 shrink-0" />
                 <span>Help Center &amp; Training Manual</span>
+                <span
+                  data-testid="help-build-id"
+                  className="font-mono text-[11px] normal-case tracking-normal px-2 py-0.5 rounded-md bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] text-[var(--pm-ink-muted)]"
+                  title="Active PaxMaster build identifier"
+                >
+                  Build {getAppBuildId()}
+                </span>
               </div>
               <h2 className="text-lg sm:text-xl font-bold text-[var(--pm-ink)] truncate mt-0.5">
                 How to Use PaxMaster ({permissions.shortLabel} View)

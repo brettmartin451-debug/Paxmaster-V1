@@ -1,5 +1,7 @@
 import {
   SW_DISABLED_STORAGE_KEY,
+  SW_INSTALL_RETRY_BASE_MS,
+  SW_INSTALL_RETRY_MAX_MS,
   SW_UPDATE_CHECK_INTERVAL_MS,
   isPaxMasterShellCache,
 } from './swPolicy';
@@ -20,6 +22,8 @@ export interface ApplyUpdateResult {
 
 export interface ServiceWorkerController {
   applyUpdate: (canApplyNow: () => boolean) => ApplyUpdateResult;
+  /** Applies any waiting worker immediately (for forced sign-out reload), falling back to reload(). */
+  applyWaitingOrReload: () => void;
   checkForUpdates: () => void;
   dispose: () => void;
 }
@@ -59,6 +63,11 @@ export function isSwDisabledInStorage(
   } catch {
     return false;
   }
+}
+
+export function computeSwInstallRetryDelayMs(attempt: number): number {
+  const safeAttempt = Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : 0;
+  return Math.min(SW_INSTALL_RETRY_MAX_MS, SW_INSTALL_RETRY_BASE_MS * Math.pow(2, safeAttempt));
 }
 
 function stripSwQueryParam(): void {
@@ -117,6 +126,11 @@ export async function disableServiceWorkerAndClearShellCaches(): Promise<void> {
 function createNoopController(): ServiceWorkerController {
   return {
     applyUpdate: () => ({ applied: false, reason: 'no_waiting_worker' }),
+    applyWaitingOrReload: () => {
+      if (typeof window !== 'undefined') {
+        window.location.reload();
+      }
+    },
     checkForUpdates: () => {},
     dispose: () => {},
   };
@@ -125,10 +139,11 @@ function createNoopController(): ServiceWorkerController {
 /**
  * Initializes the Stage 0C offline shell Service Worker lifecycle in production builds.
  * - Handles `?sw=off` / `?sw=on` kill switch before registration.
- * - Skips caching registration in Vite dev mode (`import.meta.env.DEV`) to prevent stale module fights.
+ * - Skips caching registration in Vite dev mode (`import.meta.env.DEV`).
  * - Registers `/sw.js` with `{ updateViaCache: 'none' }`.
- * - Never auto-reloads; reloads ONLY in the tab where the user explicitly clicked Update
- *   and only after `canApplyNow()` confirms no write or sync is in progress.
+ * - Suppresses "updated in another tab" on a first-ever install (`controller` null -> claimed).
+ * - Schedules bounded retry when a worker install fails/times out (`state === 'redundant'`).
+ * - Exposes `applyWaitingOrReload()` so forced sign-out reload also activates any waiting build.
  */
 export function initServiceWorker(
   callbacks: ServiceWorkerControllerCallbacks
@@ -173,21 +188,58 @@ export function initServiceWorker(
 
   let disposed = false;
   let activeRegistration: ServiceWorkerRegistration | null = null;
+  let hadController = Boolean(navigator.serviceWorker.controller);
   let userRequestedUpdate = false;
   let hasReloaded = false;
   let lastUpdateCheckAt = Date.now();
+  let installRetryAttempt = 0;
+  let installRetryTimer: number | null = null;
+  let forcedReloadTimer: number | null = null;
   const cleanupListeners: Array<() => void> = [];
+
+  const clearInstallRetryTimer = () => {
+    if (installRetryTimer !== null) {
+      window.clearTimeout(installRetryTimer);
+      installRetryTimer = null;
+    }
+  };
+
+  const scheduleInstallRetry = () => {
+    if (disposed || installRetryTimer !== null) return;
+    if (navigator.onLine === false) return;
+    const delayMs = computeSwInstallRetryDelayMs(installRetryAttempt);
+    installRetryAttempt += 1;
+    installRetryTimer = window.setTimeout(() => {
+      installRetryTimer = null;
+      if (disposed || navigator.onLine === false) return;
+      checkForUpdates();
+    }, delayMs);
+  };
 
   const notifyUpdateReady = () => {
     if (disposed) return;
+    installRetryAttempt = 0;
+    clearInstallRetryTimer();
     callbacks.onUpdateReady();
   };
 
   const trackInstallingWorker = (worker: ServiceWorker | null) => {
     if (!worker) return;
+    let reachedInstalled = false;
     const handleStateChange = () => {
-      if (worker.state === 'installed' && navigator.serviceWorker.controller) {
-        notifyUpdateReady();
+      if (worker.state === 'installed') {
+        reachedInstalled = true;
+        installRetryAttempt = 0;
+        clearInstallRetryTimer();
+        if (navigator.serviceWorker.controller) {
+          notifyUpdateReady();
+        }
+      } else if (worker.state === 'activated') {
+        installRetryAttempt = 0;
+        clearInstallRetryTimer();
+      } else if (worker.state === 'redundant' && !reachedInstalled) {
+        // Install failed or timed out before becoming installed — retry later with backoff.
+        scheduleInstallRetry();
       }
     };
     worker.addEventListener('statechange', handleStateChange);
@@ -196,12 +248,22 @@ export function initServiceWorker(
 
   const handleControllerChange = () => {
     if (disposed || hasReloaded) return;
+    // Report #23 #3: On a first-ever install, clients.claim() transitions controller from
+    // null -> active. Never show "updated in another tab" for that initial claim.
+    if (!hadController) {
+      hadController = true;
+      return;
+    }
     if (userRequestedUpdate) {
       hasReloaded = true;
+      if (forcedReloadTimer !== null) {
+        window.clearTimeout(forcedReloadTimer);
+        forcedReloadTimer = null;
+      }
       window.location.reload();
       return;
     }
-    // Another tab activated a new worker; do not force-reload this tab.
+    // Another tab activated a new worker while this tab already had a controller.
     callbacks.onUpdatedInOtherTab?.();
   };
 
@@ -221,11 +283,15 @@ export function initServiceWorker(
 
   const handleVisibilityChange = () => {
     if (document.visibilityState !== 'visible') return;
-    if (Date.now() - lastUpdateCheckAt < SW_UPDATE_CHECK_INTERVAL_MS) return;
+    if (Date.now() - lastUpdateCheckAt < SW_UPDATE_CHECK_INTERVAL_MS && installRetryAttempt === 0) {
+      return;
+    }
     checkForUpdates();
   };
 
   const handleOnline = () => {
+    installRetryAttempt = 0;
+    clearInstallRetryTimer();
     checkForUpdates();
   };
 
@@ -261,7 +327,8 @@ export function initServiceWorker(
         registration.removeEventListener('updatefound', handleUpdateFound)
       );
     } catch {
-      // Registration or offline check failed — never crash or surface ErrorBoundary.
+      // Registration or offline check failed — schedule retry once online; never throw into UI.
+      scheduleInstallRetry();
     }
   };
 
@@ -284,13 +351,39 @@ export function initServiceWorker(
       if (!waiting) {
         return { applied: false, reason: 'no_waiting_worker' };
       }
+      hadController = true;
       userRequestedUpdate = true;
       waiting.postMessage({ type: 'SKIP_WAITING' });
       return { applied: true };
     },
+    applyWaitingOrReload: () => {
+      const waiting = activeRegistration?.waiting;
+      if (waiting) {
+        hadController = true;
+        userRequestedUpdate = true;
+        waiting.postMessage({ type: 'SKIP_WAITING' });
+        if (forcedReloadTimer !== null) {
+          window.clearTimeout(forcedReloadTimer);
+        }
+        forcedReloadTimer = window.setTimeout(() => {
+          forcedReloadTimer = null;
+          if (!hasReloaded) {
+            hasReloaded = true;
+            window.location.reload();
+          }
+        }, 1500);
+        return;
+      }
+      window.location.reload();
+    },
     checkForUpdates,
     dispose: () => {
       disposed = true;
+      clearInstallRetryTimer();
+      if (forcedReloadTimer !== null) {
+        window.clearTimeout(forcedReloadTimer);
+        forcedReloadTimer = null;
+      }
       for (const cleanup of cleanupListeners) {
         try {
           cleanup();

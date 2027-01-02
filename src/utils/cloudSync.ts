@@ -1961,7 +1961,7 @@ async function ensureSharedWorkspaceMetaDoc(
 export async function ensureUserWorkspaceAndMigrate(
   user: User,
   localSeed: LocalWorkspaceSeed | null
-): Promise<{ migrated: boolean; migratedCardsCount: number }> {
+): Promise<{ migrated: boolean; migratedCardsCount: number; fromCache: boolean }> {
   const uid = user.uid;
   ensureKnownUid(uid);
   const profilePath = `users/${uid}`;
@@ -1974,6 +1974,8 @@ export async function ensureUserWorkspaceAndMigrate(
     handleFirestoreError(error, OperationType.GET, profilePath);
   }
 
+  const profileFromCache = Boolean(snap.metadata?.fromCache);
+
   const defaultShopName = reqStr(
     localSeed?.workspaceName || (user.displayName ? `${user.displayName}'s Shop` : 'My Card Shop'),
     120,
@@ -1983,6 +1985,10 @@ export async function ensureUserWorkspaceAndMigrate(
 
   if (snap.exists()) {
     knownDocs.profileExists = true;
+    // Report #23 #2: An owner startup that only read from local cache must NOT count as connected.
+    if (profileFromCache) {
+      return { migrated: false, migratedCardsCount: 0, fromCache: true };
+    }
     const data = snap.data();
     await ensureSharedWorkspaceMetaDoc(uid, {
       workspaceName: defaultShopName,
@@ -1991,7 +1997,15 @@ export async function ensureUserWorkspaceAndMigrate(
       counters: sanitizeCounters(data.counters as Partial<CatalogCounters>),
       lastDailyAuditAt: typeof data.lastDailyAuditAt === 'string' ? data.lastDailyAuditAt : null,
     });
-    return { migrated: false, migratedCardsCount: 0 };
+    return { migrated: false, migratedCardsCount: 0, fromCache: false };
+  }
+
+  if (profileFromCache) {
+    const offlineErr = new Error('Failed to get document because the client is offline.') as Error & {
+      code?: string;
+    };
+    offlineErr.code = 'unavailable';
+    handleFirestoreError(offlineErr, OperationType.GET, profilePath);
   }
 
   // First-time cloud workspace initialization: create profile FIRST so hasWorkspace(uid) passes for subcollections.
@@ -2030,7 +2044,7 @@ export async function ensureUserWorkspaceAndMigrate(
   });
 
   if (!localSeed) {
-    return { migrated: true, migratedCardsCount: 0 };
+    return { migrated: true, migratedCardsCount: 0, fromCache: false };
   }
 
   const batchItems: BatchWriteItem[] = [];
@@ -2142,7 +2156,7 @@ export async function ensureUserWorkspaceAndMigrate(
     });
   }
 
-  return { migrated: true, migratedCardsCount };
+  return { migrated: true, migratedCardsCount, fromCache: false };
 }
 
 /**
@@ -2239,6 +2253,7 @@ export function subscribeToCloudWorkspace(
   const cardsPath = `users/${workspaceOwnerId}/cards`;
   let deliveredCardsInitial = false;
   let lastHasPendingWrites = false;
+  let lastFromCache: boolean | null = null;
   unsubs.push(
     onSnapshot(
       query(
@@ -2251,8 +2266,12 @@ export function subscribeToCloudWorkspace(
         const fromCache = snap.metadata.fromCache;
         const hasPendingWrites = snap.metadata.hasPendingWrites;
         const pendingWritesTransitioned = hasPendingWrites !== lastHasPendingWrites;
+        const fromCacheTransitioned = lastFromCache !== null && fromCache !== lastFromCache;
         if (fromCache && snap.size > 0) {
           markFirestoreCacheObserved(true);
+        }
+        if (fromCache) {
+          knownDocs.cardsLiveSynced = false;
         }
         const isServerSyncedComplete = !fromCache && snap.size < LIVE_CARDS_LIMIT;
         const wasLiveSynced = knownDocs.cardsLiveSynced;
@@ -2264,12 +2283,14 @@ export function subscribeToCloudWorkspace(
             recordFirestoreUsage({ reads: readCount }, workspaceOwnerId);
           }
         }
-        // Still notify callback when transitioning from cached snapshot -> server-confirmed snapshot
-        // OR when pending writes transition to server-acknowledged, even if docChanges().length === 0.
+        // Still notify callback when transitioning between cache-only <-> server-confirmed
+        // (Report #23 #2: dead connection detection & recovery without reload) OR when pending
+        // writes transition to server-acknowledged, even if docChanges().length === 0.
         if (
           deliveredCardsInitial &&
           snap.docChanges().length === 0 &&
           !pendingWritesTransitioned &&
+          !fromCacheTransitioned &&
           (fromCache || wasLiveSynced)
         ) {
           if (isServerSyncedComplete) {
@@ -2281,6 +2302,7 @@ export function subscribeToCloudWorkspace(
         }
         deliveredCardsInitial = true;
         lastHasPendingWrites = hasPendingWrites;
+        lastFromCache = fromCache;
         const nextIds = new Set<string>();
         const pendingWriteIds = new Set<string>();
         const nextSnapshots = new Map<string, Record<string, unknown>>();

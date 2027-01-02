@@ -21,9 +21,11 @@ import {
   verifyAppCheckMiddleware,
   type AuthedRequest,
 } from './server/security.ts';
+import compression from 'compression';
 import fs from 'fs';
 import {
   buildSelfDestructSwSource,
+  isContentHashedAssetPath,
   isMissingStaticAssetPath,
 } from './src/utils/swPolicy.ts';
 
@@ -183,6 +185,9 @@ async function callWithQuotaFallback<T>(
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  // Report #23 #8: Compress JS/CSS/HTML/JSON responses (gzip/br) so deploys never push
+  // uncompressed multi-megabyte bundles over the wire.
+  app.use(compression());
   app.use(express.json({ limit: '25mb' }));
 
   // Per-endpoint in-memory sliding-window rate limiters (per-user AND per-instance)
@@ -940,12 +945,30 @@ The images above are chronological keyframes extracted from a collector's video 
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
+    // Report #23 #7: Use 1-year immutable caching ONLY for files with a content hash in the name.
+    // Non-hashed files under /assets (e.g. /assets/aistudio/*) use standard short caching.
     app.use(
       '/assets',
-      express.static(path.join(distPath, 'assets'), {
-        maxAge: '1y',
-        immutable: true,
-      })
+      (() => {
+        const hashedStatic = express.static(path.join(distPath, 'assets'), {
+          maxAge: '1y',
+          immutable: true,
+        });
+        const unhashedStatic = express.static(path.join(distPath, 'assets'), {
+          maxAge: '1h',
+        });
+        return (
+          req: express.Request,
+          res: express.Response,
+          next: express.NextFunction
+        ) => {
+          if (isContentHashedAssetPath(`/assets${req.path}`)) {
+            hashedStatic(req, res, next);
+            return;
+          }
+          unhashedStatic(req, res, next);
+        };
+      })()
     );
     app.use(express.static(distPath));
     // Stage 0C (Requirement #2): Missing static assets MUST return real 404 (never 200 HTML)

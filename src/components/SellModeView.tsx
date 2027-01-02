@@ -79,6 +79,7 @@ interface SellModeViewProps {
   onInspectCard: (cardId: string) => void;
   onCreateCardsBatch: (items: BatchCardCreationItem[]) => CardRecord[];
   readOnlyOffline?: boolean;
+  onUnsavedSellStateChange?: (summary: { cartCount: number; tradeInCount: number }) => void;
 }
 
 interface TradeInDraftItem {
@@ -131,6 +132,7 @@ export default function SellModeView({
   onInspectCard,
   onCreateCardsBatch,
   readOnlyOffline = false,
+  onUnsavedSellStateChange,
 }: SellModeViewProps) {
   const [subTab, setSubTab] = useState<'checkout' | 'trade_in'>('checkout');
 
@@ -171,6 +173,21 @@ export default function SellModeView({
   const [tradeLookupLoading, setTradeLookupLoading] = useState(false);
   const [tradeLookupMsg, setTradeLookupMsg] = useState<string | null>(null);
   const [tradeIntakeBanner, setTradeIntakeBanner] = useState<string | null>(null);
+
+  // Report #23 #5: Inform App when the Sell cart or trade-in list has unsaved items
+  // so applying a waiting Service Worker update warns before reloading.
+  useEffect(() => {
+    onUnsavedSellStateChange?.({
+      cartCount: cartCardIds.length,
+      tradeInCount: tradeItems.length,
+    });
+  }, [cartCardIds.length, tradeItems.length, onUnsavedSellStateChange]);
+
+  useEffect(() => {
+    return () => {
+      onUnsavedSellStateChange?.({ cartCount: 0, tradeInCount: 0 });
+    };
+  }, [onUnsavedSellStateChange]);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const tradeSettingsRef = useRef<TradeInSettings>(tradeSettings);

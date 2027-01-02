@@ -2,9 +2,9 @@
  * Stage 0C: Pure Service Worker policy helpers & build-stamped worker generator.
  *
  * Shared between:
- *  - vite.config.ts (writeBundle plugin generating dist/sw.js)
- *  - server.ts (missing static asset 404 guard & SW_DISABLED=1 cleanup worker)
- *  - src/utils/serviceWorkerRegistration.ts (cache prefix & storage key)
+ *  - vite.config.ts (build plugin generating dist/sw.js)
+ *  - server.ts (missing static asset 404 guard, hashed-only immutable caching, & SW_DISABLED=1 cleanup worker)
+ *  - src/utils/serviceWorkerRegistration.ts (cache prefix, storage key, retry backoff)
  *  - tests/stage0c-service-worker.test.ts (unit & generated-artifact tests)
  *
  * Keep this file strictly free of DOM/Firebase/Vite imports so Node `tsx --test`,
@@ -14,11 +14,29 @@
 export const SW_CACHE_PREFIX = 'paxmaster-shell-';
 export const SW_DISABLED_STORAGE_KEY = 'paxmaster_sw_disabled_v1';
 export const SW_NAV_TIMEOUT_MS = 3_000;
+export const SW_INSTALL_FILE_TIMEOUT_MS = 15_000;
+export const SW_INSTALL_RETRY_BASE_MS = 5_000;
+export const SW_INSTALL_RETRY_MAX_MS = 60_000;
 export const SW_UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1000;
 export const SW_MAX_PRECACHE_FILE_BYTES = 4 * 1024 * 1024;
 
 export const STATIC_ASSET_EXT_PATTERN =
   /\.(?:js|mjs|css|map|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|json|txt|xml)$/i;
+
+/**
+ * Matches ONLY Vite content-hashed asset filenames directly under `/assets/`
+ * (e.g., `/assets/index-D3kjK75X.js`, `/assets/index-BWqB-GS7.css`, `/assets/wallpaper_...-CVuCGfAw.jpg`).
+ * Does NOT match unhashed files such as `/assets/aistudio/IMG_9089_17de5f83.PNG`, `/favicon.ico`,
+ * or `/index.html`, so 1-year `immutable` headers are applied exclusively to content-hashed files.
+ */
+export const CONTENT_HASHED_ASSET_PATTERN =
+  /^\/assets\/[^/]+-[A-Za-z0-9_-]{8,}\.[a-zA-Z0-9]+$/;
+
+export function isContentHashedAssetPath(rawPathname: string): boolean {
+  if (!rawPathname || typeof rawPathname !== 'string') return false;
+  const clean = normalizeAssetUrlPath(rawPathname.split('?')[0]);
+  return CONTENT_HASHED_ASSET_PATTERN.test(clean);
+}
 
 export function buildShellCacheName(buildId: string): string {
   return `${SW_CACHE_PREFIX}${buildId}`;
@@ -219,11 +237,18 @@ export interface RenderServiceWorkerOptions {
   buildId: string;
   precacheUrls: string[];
   navTimeoutMs?: number;
+  installFileTimeoutMs?: number;
 }
 
 /**
  * Generates the production `dist/sw.js` with `SW_BUILD_ID` and `SW_PRECACHE_URLS`
  * stamped directly inside the worker file (Requirement #1).
+ *
+ * Report #23 updates:
+ *  - Saved build first: navigations serve this build's precached `/index.html` FIRST, falling
+ *    back to the network ONLY if `/index.html` is missing from this build's cache (never writing
+ *    network HTML back into cache). A new build loads only after the user taps Update.
+ *  - Per-file install timeout (`SW_INSTALL_FILE_TIMEOUT_MS`) with atomic cache cleanup on failure.
  */
 export function renderServiceWorkerSource(options: RenderServiceWorkerOptions): string {
   const buildId = options.buildId.trim();
@@ -242,12 +267,19 @@ export function renderServiceWorkerSource(options: RenderServiceWorkerOptions): 
     options.navTimeoutMs > 0
       ? Math.floor(options.navTimeoutMs)
       : SW_NAV_TIMEOUT_MS;
+  const installFileTimeoutMs =
+    typeof options.installFileTimeoutMs === 'number' &&
+    Number.isFinite(options.installFileTimeoutMs) &&
+    options.installFileTimeoutMs > 0
+      ? Math.floor(options.installFileTimeoutMs)
+      : SW_INSTALL_FILE_TIMEOUT_MS;
 
   return `/* PaxMaster Stage 0C Offline Shell Service Worker (auto-generated at build time) */
 const SW_BUILD_ID = ${JSON.stringify(buildId)};
 const SW_CACHE_PREFIX = ${JSON.stringify(SW_CACHE_PREFIX)};
 const SW_CACHE_NAME = SW_CACHE_PREFIX + SW_BUILD_ID;
 const SW_NAV_TIMEOUT_MS = ${navTimeoutMs};
+const SW_INSTALL_FILE_TIMEOUT_MS = ${installFileTimeoutMs};
 const SW_PRECACHE_URLS = ${JSON.stringify(uniqueUrls, null, 2)};
 const SW_PRECACHE_SET = new Set(SW_PRECACHE_URLS);
 
@@ -287,16 +319,40 @@ function isValidCacheableResponse(pathname, response) {
   return isExpectedContentType(pathname, response.headers.get('content-type'));
 }
 
+async function fetchWithTimeout(input, init, timeoutMs) {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timer = null;
+  try {
+    if (controller) {
+      timer = setTimeout(() => {
+        try {
+          controller.abort();
+        } catch {
+          // Ignore abort errors
+        }
+      }, timeoutMs);
+    }
+    return await fetch(input, {
+      ...(init || {}),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 self.addEventListener('install', (event) => {
-  // Never call self.skipWaiting() unconditionally here — waiting workers activate only
-  // when the user explicitly clicks Update (or automatically on first-ever install).
+  // Waiting workers activate only when the user explicitly taps Update
+  // (or automatically on first-ever install when no controller exists).
   event.waitUntil(
     (async () => {
       const cache = await caches.open(SW_CACHE_NAME);
       try {
         for (const urlPath of SW_PRECACHE_URLS) {
           const req = new Request(urlPath, { cache: 'reload' });
-          const res = await fetch(req);
+          const res = await fetchWithTimeout(req, undefined, SW_INSTALL_FILE_TIMEOUT_MS);
           if (!isValidCacheableResponse(urlPath, res)) {
             throw new Error(
               'Invalid precache response for ' +
@@ -348,26 +404,27 @@ self.addEventListener('activate', (event) => {
 });
 
 async function handleNavigationRequest(request) {
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  let timer = null;
+  // Report #23 #1 (Saved build first): serve this build's precached /index.html FIRST so
+  // reloading stays on the active build (even when a newer build is deployed or the network
+  // stalls large files). A new build loads only after the user taps Update.
   try {
-    if (controller) {
-      timer = setTimeout(() => {
-        try {
-          controller.abort();
-        } catch {
-          // Ignore abort errors
-        }
-      }, SW_NAV_TIMEOUT_MS);
+    const cache = await caches.open(SW_CACHE_NAME);
+    const cachedShell = await cache.match('/index.html');
+    if (cachedShell) {
+      return cachedShell;
     }
-    const networkResponse = await fetch(request, {
-      cache: 'no-cache',
-      ...(controller ? { signal: controller.signal } : {}),
-    });
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
+  } catch {
+    // Fall through to network only if cache lookup fails
+  }
+
+  // Fallback to network ONLY when this build's cached /index.html is missing (e.g. OS eviction).
+  // Never write network HTML back into SW_CACHE_NAME.
+  try {
+    const networkResponse = await fetchWithTimeout(
+      request,
+      { cache: 'no-cache' },
+      SW_NAV_TIMEOUT_MS
+    );
     if (
       networkResponse &&
       networkResponse.ok &&
@@ -375,21 +432,10 @@ async function handleNavigationRequest(request) {
       !networkResponse.redirected &&
       isExpectedContentType('/index.html', networkResponse.headers.get('content-type'))
     ) {
-      // Return fresh network HTML directly WITHOUT overwriting this build's precached /index.html
-      // so two builds' HTML and hashed JS assets can never be mixed in cache.
       return networkResponse;
     }
   } catch {
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-  }
-
-  const cache = await caches.open(SW_CACHE_NAME);
-  const cachedShell = await cache.match('/index.html');
-  if (cachedShell) {
-    return cachedShell;
+    // Offline or network timeout
   }
 
   return new Response(
