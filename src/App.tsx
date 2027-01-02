@@ -88,6 +88,10 @@ import {
   withBoundedTimeout,
   type CardMutationDecision,
 } from './utils/offlineSyncPolicy';
+import {
+  initServiceWorker,
+  type ServiceWorkerController,
+} from './utils/serviceWorkerRegistration';
 import { ApiClientError } from './utils/apiClient';
 import {
   clearAllCachedCatalogs,
@@ -431,6 +435,9 @@ export default function App() {
   const [membershipUnverified, setMembershipUnverified] = useState(false);
   const [cloudReconnectTick, setCloudReconnectTick] = useState(0);
   const [reconnectingCloud, setReconnectingCloud] = useState(false);
+  const [swUpdateReady, setSwUpdateReady] = useState(false);
+  const [swUpdateDismissed, setSwUpdateDismissed] = useState(false);
+  const swControllerRef = useRef<ServiceWorkerController | null>(null);
   const [isBrowserOnline, setIsBrowserOnline] = useState<boolean>(() =>
     typeof navigator === 'undefined' ? true : navigator.onLine !== false
   );
@@ -826,6 +833,60 @@ export default function App() {
     },
     []
   );
+
+  // Stage 0C: Register build-stamped offline shell service worker & handle ?sw=off/?sw=on kill switch
+  useEffect(() => {
+    const controller = initServiceWorker({
+      onUpdateReady: () => {
+        setSwUpdateReady(true);
+        setSwUpdateDismissed(false);
+      },
+      onUpdatedInOtherTab: () => {
+        showToast(
+          'PaxMaster was updated in another tab — refresh this tab when you are ready.',
+          'warning'
+        );
+      },
+      onKillSwitchDisabled: () => {
+        showToast(
+          'Offline app shell disabled. Your saved cards, pending changes, and settings are untouched. Reload when ready.',
+          'warning'
+        );
+      },
+      onKillSwitchEnabled: () => {
+        showToast('Offline app shell re-enabled.', 'success');
+      },
+    });
+    swControllerRef.current = controller;
+    return () => {
+      controller.dispose();
+      swControllerRef.current = null;
+    };
+  }, [showToast]);
+
+  const handleApplySwUpdate = useCallback(() => {
+    const controller = swControllerRef.current;
+    if (!controller) return;
+    const workspaceKey = activeWorkspaceOwnerId || 'offline_user';
+    const result = controller.applyUpdate(() => {
+      const hasActiveCloudWrite =
+        cloudSyncing ||
+        retryingPendingRef.current ||
+        inFlightPendingIdsRef.current.size > 0 ||
+        (!offlineReadOnlyRef.current && Object.keys(pendingCardMutationsRef.current).length > 0);
+      const hasActiveWorkflow =
+        resettingVerifications ||
+        dailyAudit.running ||
+        getUncommittedMediaStagingCount(workspaceKey) > 0;
+      return !hasActiveCloudWrite && !hasActiveWorkflow;
+    });
+    if (!result.applied && result.reason === 'write_in_progress') {
+      showToast(
+        'Finishing your current save or intake work first — please tap Update again in a moment.',
+        'warning'
+      );
+    }
+  }, [activeWorkspaceOwnerId, cloudSyncing, dailyAudit.running, resettingVerifications, showToast]);
 
   // Stage 0B read-only offline gate guard checked at entry of every write handler.
   const guardWriteWhileOffline = useCallback((): boolean => {
@@ -6005,6 +6066,38 @@ export default function App() {
             >
               Manage Live Sync &amp; Role →
             </button>
+          </div>
+        )}
+
+        {/* Stage 0C: Non-disruptive top Update ready banner (user chooses when to apply) */}
+        {!loading && swUpdateReady && !swUpdateDismissed && (
+          <div
+            role="status"
+            data-testid="sw-update-banner"
+            className="mb-4 rounded-2xl border border-sky-300/90 dark:border-sky-700/70 bg-sky-50/95 dark:bg-sky-950/40 px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-sky-950 dark:text-sky-100 print:hidden"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <RefreshCw className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" />
+              <p className="font-semibold leading-snug">
+                Update ready — A newer version of PaxMaster is available.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleApplySwUpdate}
+                className="min-h-[32px] px-3 rounded-xl bg-sky-700 hover:bg-sky-800 dark:bg-sky-500 dark:hover:bg-sky-400 text-white dark:text-slate-950 font-semibold whitespace-nowrap transition-colors"
+              >
+                Update
+              </button>
+              <button
+                type="button"
+                onClick={() => setSwUpdateDismissed(true)}
+                className="min-h-[32px] px-3 rounded-xl border border-sky-300/90 dark:border-sky-700 bg-white/80 dark:bg-sky-900/40 hover:opacity-90 text-sky-950 dark:text-sky-100 font-semibold whitespace-nowrap transition-opacity"
+              >
+                Later
+              </button>
+            </div>
           </div>
         )}
 

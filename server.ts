@@ -21,6 +21,16 @@ import {
   verifyAppCheckMiddleware,
   type AuthedRequest,
 } from './server/security.ts';
+import fs from 'fs';
+import {
+  buildSelfDestructSwSource,
+  isMissingStaticAssetPath,
+} from './src/utils/swPolicy.ts';
+
+function isSwDisabledByEnv(): boolean {
+  const raw = process.env.SW_DISABLED?.trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes';
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -891,6 +901,36 @@ The images above are chronological keyframes extracted from a collector's video 
     }
   );
 
+  // Ensure unmatched /api/* endpoints always return JSON 404 (never SPA index.html)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  // Stage 0C: Serve /sw.js with strict no-store headers; supports SW_DISABLED=1 kill switch
+  // and dev-mode cleanup so browsers always detect build updates and can disarm cleanly.
+  app.get('/sw.js', (_req, res) => {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.set('Content-Type', 'application/javascript; charset=utf-8');
+    res.set('Service-Worker-Allowed', '/');
+
+    if (isSwDisabledByEnv()) {
+      res.status(200).send(buildSelfDestructSwSource('env-disabled'));
+      return;
+    }
+
+    if (process.env.NODE_ENV !== 'production') {
+      res.status(200).send(buildSelfDestructSwSource('dev-mode'));
+      return;
+    }
+
+    const swPath = path.resolve(__dirname, 'dist', 'sw.js');
+    if (!fs.existsSync(swPath)) {
+      res.status(404).type('text/plain').send('Service worker not found.');
+      return;
+    }
+    res.sendFile(swPath);
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -908,7 +948,17 @@ The images above are chronological keyframes extracted from a collector's video 
       })
     );
     app.use(express.static(distPath));
+    // Stage 0C (Requirement #2): Missing static assets MUST return real 404 (never 200 HTML)
+    // so caches cannot be poisoned with index.html where JS/CSS/images were expected.
+    app.use((req, res, next) => {
+      if (isMissingStaticAssetPath(req.path)) {
+        res.status(404).type('text/plain').send('Not Found');
+        return;
+      }
+      next();
+    });
     app.get('*', (_req, res) => {
+      res.set('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
