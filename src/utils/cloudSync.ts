@@ -64,6 +64,12 @@ import {
   type WorkspaceSettings,
   type WorkspaceSettingsPatch,
 } from './workspaceSettings';
+import {
+  classifyMembershipError,
+  classifyMembershipSnapshot,
+  type MembershipVerificationResult,
+  type StickyWorkspaceLoadResult,
+} from './offlineSyncPolicy';
 
 const SAFE_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const COMPACT_TXN_DATE_RE = /^\d{8}$/;
@@ -1796,20 +1802,51 @@ function parseSharedWorkspaceConnection(raw: unknown): SharedWorkspaceConnection
   };
 }
 
+function withReadTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('timeout'));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 /**
  * Loads the user's sticky shared-workspace connection persisted on their private /users/{uid} doc
  * so joining a workspace via invite code survives reloads, sign-outs, and device switches.
+ * Returns a tri-state result so network errors never masquerade as "no sticky workspace".
  */
 export async function loadUserActiveSharedWorkspace(
-  uid: string
-): Promise<SharedWorkspaceConnection | null> {
-  if (!isValidFirestoreDocId(uid, 128)) return null;
+  uid: string,
+  timeoutMs = 5000
+): Promise<StickyWorkspaceLoadResult<SharedWorkspaceConnection>> {
+  if (!isValidFirestoreDocId(uid, 128)) {
+    return { status: 'none' };
+  }
   try {
-    const snap = await getDoc(doc(db, 'users', uid));
-    if (!snap.exists()) return null;
-    return parseSharedWorkspaceConnection(snap.data().activeSharedWorkspace);
-  } catch {
-    return null;
+    const snap = await withReadTimeout(getDocFromServer(doc(db, 'users', uid)), timeoutMs);
+    if (!snap.exists()) return { status: 'none' };
+    const parsed = parseSharedWorkspaceConnection(snap.data().activeSharedWorkspace);
+    return parsed ? { status: 'found', connection: parsed } : { status: 'none' };
+  } catch (error) {
+    const classified = classifyMembershipError(error);
+    return { status: 'error', reason: classified.reason };
   }
 }
 
@@ -4516,23 +4553,32 @@ export async function leaveSharedWorkspace(
   }
 }
 
+/**
+ * Verifies shared workspace membership directly against Firestore server (bypassing
+ * persistent local cache) and returns a strict tri-state result:
+ * - `'active'`: server confirmed doc exists with status === 'active'
+ * - `'revoked'`: server confirmed doc is missing or status !== 'active'
+ * - `'unverified'`: any network/offline/timeout error (MUST NEVER be treated as revocation)
+ */
 export async function verifyMembershipStatus(
   workspaceOwnerId: string,
-  memberUid: string
-): Promise<{ active: boolean; role: 'assistant' | 'co_owner' } | null> {
+  memberUid: string,
+  timeoutMs = 5000
+): Promise<MembershipVerificationResult> {
   if (!isValidFirestoreDocId(workspaceOwnerId, 128) || !isValidFirestoreDocId(memberUid, 128)) {
-    return null;
+    return { status: 'unverified', reason: 'invalid-id' };
   }
   try {
-    const snap = await getDoc(doc(db, 'users', workspaceOwnerId, 'members', memberUid));
-    if (!snap.exists()) return null;
-    const data = snap.data();
-    return {
-      active: data.status === 'active',
-      role: data.role === 'co_owner' ? 'co_owner' : 'assistant',
-    };
-  } catch {
-    return null;
+    const snap = await withReadTimeout(
+      getDocFromServer(doc(db, 'users', workspaceOwnerId, 'members', memberUid)),
+      timeoutMs
+    );
+    return classifyMembershipSnapshot(
+      snap.exists(),
+      snap.exists() ? (snap.data() as Record<string, unknown>) : null
+    );
+  } catch (error) {
+    return classifyMembershipError(error);
   }
 }
 

@@ -10,6 +10,8 @@ export interface PendingCardMutation {
   counterKey?: 'card_seq' | 'bin_seq' | 'slab_seq';
   countersSnapshot?: CatalogCounters;
   preserveComputedTradeInBasis?: boolean;
+  /** True when an offline/local-fallback sale needs cloud TXN counter reconciliation on retry. */
+  syncTxnCounters?: boolean;
   status: PendingCardSyncStatus;
   errorMessage?: string | null;
   createdAt: string;
@@ -229,6 +231,7 @@ export function loadPendingCardMutations(
               ? (rec.countersSnapshot as CatalogCounters)
               : undefined,
           preserveComputedTradeInBasis: rec.preserveComputedTradeInBasis === true,
+          syncTxnCounters: rec.syncTxnCounters === true ? true : undefined,
           status: rec.status === 'failed' ? 'failed' : 'pending',
           errorMessage: typeof rec.errorMessage === 'string' ? rec.errorMessage : null,
           createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : new Date().toISOString(),

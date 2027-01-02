@@ -74,6 +74,14 @@ import {
   type PendingCardMutationMap,
   type PendingCardSyncStatus,
 } from './utils/pendingCardSync';
+import {
+  BLOCKED_IDENTITY_UNREADY_MESSAGE,
+  DEFAULT_TXN_MINT_TIMEOUT_MS,
+  computeReconnectBackoffMs,
+  mintTxnWithTimeout,
+  resolveCardMutationMode,
+  type CardMutationDecision,
+} from './utils/offlineSyncPolicy';
 import { ApiClientError } from './utils/apiClient';
 import {
   clearAllCachedCatalogs,
@@ -403,11 +411,20 @@ export default function App() {
   } | null>(null);
   const cloudUidRef = useRef<string | null>(null);
   const cloudReadyRef = useRef(false);
+  const authReadyRef = useRef(false);
   const stickyCheckedUidRef = useRef<string | null>(null);
   const wasSignedInRef = useRef(false);
   const localDataOwnerRef = useRef<'blank' | 'offline_user' | string>('blank');
   const applyingRemoteThemeRef = useRef(false);
   const themeSyncTimerRef = useRef<number | null>(null);
+  const activeWorkspaceUnsubRef = useRef<(() => void) | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptRef = useRef(0);
+  const needsReconnectRef = useRef(false);
+  const inFlightPendingIdsRef = useRef<Set<string>>(new Set());
+  const [membershipUnverified, setMembershipUnverified] = useState(false);
+  const [cloudReconnectTick, setCloudReconnectTick] = useState(0);
+  const [reconnectingCloud, setReconnectingCloud] = useState(false);
 
   const activeRole: UserAccessRole = cloudUser
     ? sharedConnection
@@ -1003,9 +1020,22 @@ export default function App() {
       activeViewerUidRef.current = user?.uid ?? null;
       setCloudUser(user);
       if (!user) {
+        if (activeWorkspaceUnsubRef.current) {
+          activeWorkspaceUnsubRef.current();
+          activeWorkspaceUnsubRef.current = null;
+        }
+        if (reconnectTimerRef.current !== null) {
+          window.clearTimeout(reconnectTimerRef.current);
+          reconnectTimerRef.current = null;
+        }
+        reconnectAttemptRef.current = 0;
+        needsReconnectRef.current = false;
+        inFlightPendingIdsRef.current.clear();
         cloudUidRef.current = null;
         cloudReadyRef.current = false;
         setCloudWorkspaceReady(false);
+        setMembershipUnverified(false);
+        setReconnectingCloud(false);
         stickyCheckedUidRef.current = null;
         resetKnownCloudDocs(null);
         setCloudSyncing(false);
@@ -1044,6 +1074,7 @@ export default function App() {
           }
         }
       }
+      authReadyRef.current = true;
       setAuthReady(true);
     });
     return () => unsub();
@@ -1104,18 +1135,80 @@ export default function App() {
     return () => unsub();
   }, [authReady, cloudUser]);
 
+  const cancelScheduledReconnect = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  }, []);
+
+  const triggerCloudReconnect = useCallback(
+    (options?: { manual?: boolean; resetBackoff?: boolean }) => {
+      cancelScheduledReconnect();
+      if (options?.manual || options?.resetBackoff) {
+        reconnectAttemptRef.current = 0;
+      }
+      setReconnectingCloud(true);
+      setCloudReconnectTick((n) => n + 1);
+    },
+    [cancelScheduledReconnect]
+  );
+
+  const scheduleCloudReconnect = useCallback(() => {
+    needsReconnectRef.current = true;
+    // Do not spin timers while the browser reports offline; the `online` event triggers immediately.
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      cancelScheduledReconnect();
+      return;
+    }
+    if (reconnectTimerRef.current !== null) {
+      return;
+    }
+    const delayMs = computeReconnectBackoffMs(reconnectAttemptRef.current);
+    reconnectAttemptRef.current += 1;
+    reconnectTimerRef.current = window.setTimeout(() => {
+      reconnectTimerRef.current = null;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return;
+      }
+      setReconnectingCloud(true);
+      setCloudReconnectTick((n) => n + 1);
+    }, delayMs);
+  }, [cancelScheduledReconnect]);
+
+  // Cleanup any pending reconnect timer on unmount
+  useEffect(() => {
+    return () => {
+      cancelScheduledReconnect();
+    };
+  }, [cancelScheduledReconnect]);
+
   // Cloud workspace bootstrap, first-time local migration, and real-time multi-device / shared listeners
   useEffect(() => {
     if (!authReady || !cloudUser) return;
 
     let cancelled = false;
-    let unsubscribeWorkspace: (() => void) | null = null;
     let deferredOtherUsersCleanupTimer: number | null = null;
     const targetWorkspaceUid = sharedConnection?.workspaceOwnerId ?? cloudUser.uid;
     const connectingAsSelfOwner = !sharedConnection;
 
+    const disposeActiveWorkspaceSubscriptions = () => {
+      if (activeWorkspaceUnsubRef.current) {
+        activeWorkspaceUnsubRef.current();
+        activeWorkspaceUnsubRef.current = null;
+      }
+    };
+
     async function connectCloudWorkspace() {
       const viewerUid = cloudUser!.uid;
+      // Stage 0B Build Note #1: Always dispose any prior workspace subscriptions before reconnecting
+      // so repeated reconnect cycles never stack listeners.
+      disposeActiveWorkspaceSubscriptions();
+
+      // Stage 0B: Record known workspace identity IMMEDIATELY (before any network call) so
+      // queue-first outbox writes and IndexedDB cache persistence always scope to viewerUid::targetWorkspaceUid.
+      cloudUidRef.current = targetWorkspaceUid;
+
       setCloudSyncing(true);
       cardsServerConfirmedRef.current = false;
       setCardsServerConfirmed(false);
@@ -1158,6 +1251,47 @@ export default function App() {
       setCreatedCardIdRedirects({});
       const hasRestoredPending = Object.keys(restoredPending).length > 0;
 
+      const hydrateCachedWorkspaceCopy = async (
+        ownerUid: string,
+        sourceLabel: string
+      ): Promise<CardPaxCatalog | null> => {
+        const cachedEntry = await loadCachedWorkspaceCatalog(viewerUid, ownerUid);
+        if (cancelled) return null;
+        if ((cachedEntry && cachedEntry.catalog.cards.length > 0) || hasRestoredPending) {
+          const baseCatalog = cachedEntry?.catalog ?? createBlankCatalog();
+          const mergedInit = hasRestoredPending
+            ? mergeRemoteCardsWithPending(baseCatalog.cards, restoredPending, {
+                fromCache: true,
+                hasPendingWrites: true,
+              })
+            : { cards: baseCatalog.cards };
+          const hydratedCatalog: CardPaxCatalog = {
+            ...baseCatalog,
+            counters: reconcileCountersWithCards(baseCatalog.counters, mergedInit.cards),
+            cards: mergedInit.cards,
+          };
+          localDataOwnerRef.current = ownerUid;
+          catalogRef.current = hydratedCatalog;
+          setCatalog(hydratedCatalog);
+          setCachedCopySavedAt(cachedEntry?.savedAt ?? null);
+          setSourceFilename(sourceLabel);
+          setLocalCacheChecked(true);
+          setLoading(false);
+          scheduleDeferredCacheCleanup();
+          return hydratedCatalog;
+        }
+        setCachedCopySavedAt(null);
+        if (localDataOwnerRef.current !== 'offline_user') {
+          const blank = createBlankCatalog();
+          catalogRef.current = blank;
+          setCatalog(blank);
+        }
+        setLocalCacheChecked(true);
+        setLoading(false);
+        scheduleDeferredCacheCleanup();
+        return null;
+      };
+
       try {
         let cachedForWorkspace: CardPaxCatalog | null = null;
 
@@ -1165,73 +1299,70 @@ export default function App() {
         // For the owner's own workspace, hydrate the user+workspace scoped IndexedDB copy FIRST
         // (merging any durable unacknowledged local creates/edits so offline cards survive reload)
         // and release the boot skeleton immediately so the saved catalog paints without flashing 0 cards.
-        // For shared workspaces, membership MUST be verified as active FIRST before hydrating.
+        // For shared workspaces, membership is checked FIRST (tri-state: active / revoked / unverified).
         if (connectingAsSelfOwner) {
-          const cachedEntry = await loadCachedWorkspaceCatalog(viewerUid, targetWorkspaceUid);
+          cachedForWorkspace = await hydrateCachedWorkspaceCopy(
+            targetWorkspaceUid,
+            'Saved Local Copy (Syncing...)'
+          );
           if (cancelled) return;
-          if ((cachedEntry && cachedEntry.catalog.cards.length > 0) || hasRestoredPending) {
-            const baseCatalog = cachedEntry?.catalog ?? createBlankCatalog();
-            const mergedInit = hasRestoredPending
-              ? mergeRemoteCardsWithPending(baseCatalog.cards, restoredPending, {
-                  fromCache: true,
-                  hasPendingWrites: true,
-                })
-              : { cards: baseCatalog.cards };
-            const hydratedCatalog: CardPaxCatalog = {
-              ...baseCatalog,
-              counters: reconcileCountersWithCards(baseCatalog.counters, mergedInit.cards),
-              cards: mergedInit.cards,
-            };
-            cachedForWorkspace = hydratedCatalog;
-            localDataOwnerRef.current = targetWorkspaceUid;
-            catalogRef.current = hydratedCatalog;
-            setCatalog(hydratedCatalog);
-            setCachedCopySavedAt(cachedEntry?.savedAt ?? null);
-            setSourceFilename('Saved Local Copy (Syncing...)');
-          } else {
-            setCachedCopySavedAt(null);
-            if (localDataOwnerRef.current !== 'offline_user') {
-              const blank = createBlankCatalog();
-              catalogRef.current = blank;
-              setCatalog(blank);
-            }
-          }
-          setLocalCacheChecked(true);
-          setLoading(false);
-          scheduleDeferredCacheCleanup();
         }
 
         // Restore sticky invite-code connection from Firestore on fresh browsers/devices
         // before defaulting into the user's personal workspace.
         if (!sharedConnection && stickyCheckedUidRef.current !== viewerUid) {
-          stickyCheckedUidRef.current = viewerUid;
-          const stickyConn = await loadUserActiveSharedWorkspace(viewerUid);
+          const stickyLoad = await loadUserActiveSharedWorkspace(viewerUid);
           if (cancelled) return;
-          if (stickyConn && stickyConn.workspaceOwnerId !== viewerUid) {
-            const stickyMembership = await verifyMembershipStatus(
-              stickyConn.workspaceOwnerId,
-              viewerUid
-            );
-            if (cancelled) return;
-            if (stickyMembership && stickyMembership.active) {
-              const restoredConn: SharedWorkspaceConnection = {
-                ...stickyConn,
-                role: stickyMembership.role,
-              };
-              saveSharedWorkspaceConnection(restoredConn);
-              setWorkspaceOwnerLabel(restoredConn.ownerLabel ?? null);
-              setSharedConnection(restoredConn);
-              updateOnboarding({
-                selectedRole: restoredConn.role,
-                workspaceName: restoredConn.workspaceName,
-              });
-              return;
+          if (stickyLoad.status === 'none') {
+            stickyCheckedUidRef.current = viewerUid;
+          } else if (stickyLoad.status === 'found') {
+            const stickyConn = stickyLoad.connection;
+            if (stickyConn.workspaceOwnerId !== viewerUid) {
+              const stickyMembership = await verifyMembershipStatus(
+                stickyConn.workspaceOwnerId,
+                viewerUid
+              );
+              if (cancelled) return;
+              if (stickyMembership.status === 'active') {
+                stickyCheckedUidRef.current = viewerUid;
+                const restoredConn: SharedWorkspaceConnection = {
+                  ...stickyConn,
+                  role: stickyMembership.role,
+                };
+                saveSharedWorkspaceConnection(restoredConn);
+                setWorkspaceOwnerLabel(restoredConn.ownerLabel ?? null);
+                setSharedConnection(restoredConn);
+                updateOnboarding({
+                  selectedRole: restoredConn.role,
+                  workspaceName: restoredConn.workspaceName,
+                });
+                return;
+              }
+              if (stickyMembership.status === 'revoked') {
+                // Confirmed revoked by server: purge stale local cache, outbox & sticky link
+                stickyCheckedUidRef.current = viewerUid;
+                void clearCachedWorkspaceCatalog(viewerUid, stickyConn.workspaceOwnerId);
+                clearPendingCardMutations(viewerUid, stickyConn.workspaceOwnerId);
+                await saveUserActiveSharedWorkspace(cloudUser!, null);
+                if (cancelled) return;
+              } else {
+                // Stage 0B tri-state ('unverified'): NEVER purge on network failure.
+                // Restore the sticky connection locally with last known role and re-verify on reconnect.
+                saveSharedWorkspaceConnection(stickyConn);
+                setWorkspaceOwnerLabel(stickyConn.ownerLabel ?? null);
+                setSharedConnection(stickyConn);
+                updateOnboarding({
+                  selectedRole: stickyConn.role,
+                  workspaceName: stickyConn.workspaceName,
+                });
+                return;
+              }
+            } else {
+              stickyCheckedUidRef.current = viewerUid;
             }
-            // Membership was revoked or removed; purge stale local cache & sticky link
-            void clearCachedWorkspaceCatalog(viewerUid, stickyConn.workspaceOwnerId);
-            await saveUserActiveSharedWorkspace(cloudUser!, null);
-            if (cancelled) return;
           }
+          // If stickyLoad.status === 'error' (e.g. offline launch), leave stickyCheckedUidRef unset
+          // so reconnect re-checks once online without purging anything.
         }
 
         if (sharedConnection) {
@@ -1241,12 +1372,19 @@ export default function App() {
             viewerUid
           );
           if (cancelled) return;
-          if (!membership || !membership.active) {
+
+          if (membership.status === 'revoked') {
+            // Confirmed revoked by server read — ONLY path allowed to purge local data & disconnect.
             void clearCachedWorkspaceCatalog(viewerUid, sharedConnection.workspaceOwnerId);
+            clearPendingCardMutations(viewerUid, sharedConnection.workspaceOwnerId);
+            pendingCardMutationsRef.current = {};
+            setPendingCardMutations({});
             clearMediaStagingSession(sharedConnection.workspaceOwnerId);
             saveSharedWorkspaceConnection(null);
             await saveUserActiveSharedWorkspace(cloudUser!, null);
             if (cancelled) return;
+            setMembershipUnverified(false);
+            setReconnectingCloud(false);
             setWorkspaceOwnerLabel(null);
             setSharedConnection(null);
             showToast(
@@ -1256,43 +1394,33 @@ export default function App() {
             return;
           }
 
-          // Membership confirmed active — now safely hydrate user+workspace scoped cached catalog
-          // (merging any durable unacknowledged local creates/edits) and release the boot skeleton immediately!
-          const sharedCachedEntry = await loadCachedWorkspaceCatalog(
-            viewerUid,
-            sharedConnection.workspaceOwnerId
+          if (membership.status === 'unverified') {
+            // Stage 0B tri-state: Network/offline error during membership check MUST NEVER revoke.
+            // Keep all local data & pending outbox untouched, open saved copy with last known role,
+            // display the subtle offline-membership banner with Retry button, and schedule reconnect.
+            await hydrateCachedWorkspaceCopy(
+              sharedConnection.workspaceOwnerId,
+              `Saved Shared Copy (${sharedConnection.workspaceName} · Offline)`
+            );
+            if (cancelled) return;
+            setWorkspaceOwnerLabel(sharedConnection.ownerLabel ?? null);
+            setMembershipUnverified(true);
+            setCloudSyncing(false);
+            setReconnectingCloud(false);
+            cloudReadyRef.current = false;
+            setCloudWorkspaceReady(false);
+            scheduleCloudReconnect();
+            return;
+          }
+
+          // Membership confirmed active by server — hydrate saved copy if not already loaded,
+          // clear offline-membership banner, and attach live listeners.
+          setMembershipUnverified(false);
+          cachedForWorkspace = await hydrateCachedWorkspaceCopy(
+            sharedConnection.workspaceOwnerId,
+            `Live Shared DB (${sharedConnection.workspaceName})`
           );
           if (cancelled) return;
-          if (
-            (sharedCachedEntry && sharedCachedEntry.catalog.cards.length > 0) ||
-            hasRestoredPending
-          ) {
-            const baseCatalog = sharedCachedEntry?.catalog ?? createBlankCatalog();
-            const mergedInit = hasRestoredPending
-              ? mergeRemoteCardsWithPending(baseCatalog.cards, restoredPending, {
-                  fromCache: true,
-                  hasPendingWrites: true,
-                })
-              : { cards: baseCatalog.cards };
-            const hydratedCatalog: CardPaxCatalog = {
-              ...baseCatalog,
-              counters: reconcileCountersWithCards(baseCatalog.counters, mergedInit.cards),
-              cards: mergedInit.cards,
-            };
-            cachedForWorkspace = hydratedCatalog;
-            localDataOwnerRef.current = targetWorkspaceUid;
-            catalogRef.current = hydratedCatalog;
-            setCatalog(hydratedCatalog);
-            setCachedCopySavedAt(sharedCachedEntry?.savedAt ?? null);
-          } else {
-            setCachedCopySavedAt(null);
-            const blank = createBlankCatalog();
-            catalogRef.current = blank;
-            setCatalog(blank);
-          }
-          setLocalCacheChecked(true);
-          setLoading(false);
-          scheduleDeferredCacheCleanup();
 
           const effectiveConn: SharedWorkspaceConnection =
             membership.role !== sharedConnection.role
@@ -1308,8 +1436,13 @@ export default function App() {
           cloudUidRef.current = targetWorkspaceUid;
           cloudReadyRef.current = true;
           setCloudWorkspaceReady(true);
+          setReconnectingCloud(false);
+          needsReconnectRef.current = false;
+          reconnectAttemptRef.current = 0;
+          cancelScheduledReconnect();
           setSourceFilename(`Live Shared DB (${effectiveConn.workspaceName})`);
         } else {
+          setMembershipUnverified(false);
           const hasOfflineUserCards =
             localDataOwnerRef.current === 'offline_user' &&
             Boolean(
@@ -1360,6 +1493,10 @@ export default function App() {
           cloudUidRef.current = targetWorkspaceUid;
           cloudReadyRef.current = true;
           setCloudWorkspaceReady(true);
+          setReconnectingCloud(false);
+          needsReconnectRef.current = false;
+          reconnectAttemptRef.current = 0;
+          cancelScheduledReconnect();
           localDataOwnerRef.current = targetWorkspaceUid;
           setWorkspaceOwnerLabel(
             cloudUser!.displayName && cloudUser!.email
@@ -1375,8 +1512,10 @@ export default function App() {
           }
         }
 
+        // Belt-and-suspenders disposal right before attaching the new live subscription set
+        disposeActiveWorkspaceSubscriptions();
         sharedMetaDeliveredRef.current = false;
-        unsubscribeWorkspace = subscribeToCloudWorkspace(
+        activeWorkspaceUnsubRef.current = subscribeToCloudWorkspace(
           targetWorkspaceUid,
           {
             onProfile: (profile) => {
@@ -1612,9 +1751,16 @@ export default function App() {
             },
           },
           (err) => {
-            // Task 7: Never mark cached data as server-confirmed when a live read fails.
+            if (cancelled) return;
+            // Task 7 + Stage 0B: Never mark cached data as server-confirmed when a live read fails;
+            // tear down the broken listener set and schedule automatic reconnect so subsequent
+            // mutations stay queue-first until live sync is restored.
             console.error('Cloud listener error:', err);
+            disposeActiveWorkspaceSubscriptions();
+            cloudReadyRef.current = false;
+            setCloudWorkspaceReady(false);
             setCloudSyncing(false);
+            setReconnectingCloud(false);
             setLocalCacheChecked(true);
             setLoading(false);
             cardsServerConfirmedRef.current = false;
@@ -1622,23 +1768,33 @@ export default function App() {
             setCloudSyncError(
               formatUserFriendlyError(err, { action: 'Live cloud connection' })
             );
+            scheduleCloudReconnect();
           },
           { isSelfOwner: connectingAsSelfOwner }
         );
       } catch (err) {
         if (!cancelled) {
-          // Task 7: Never mark cached data as server-confirmed when workspace connection fails.
+          // Task 7 + Stage 0B: Keep hydrated local catalog, pending outbox, and known workspace
+          // owner ID intact; mark cloud not ready and enter the automatic reconnect scheduler.
           console.error('Cloud workspace init failed:', err);
+          disposeActiveWorkspaceSubscriptions();
+          cloudReadyRef.current = false;
+          setCloudWorkspaceReady(false);
           setCloudSyncing(false);
+          setReconnectingCloud(false);
           setLocalCacheChecked(true);
           setLoading(false);
           cardsServerConfirmedRef.current = false;
           setCardsServerConfirmed(false);
+          const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
           const friendly = formatUserFriendlyError(err, {
             action: 'Connecting to your cloud workspace',
           });
-          setCloudSyncError(friendly);
-          showToast(friendly, 'error');
+          setCloudSyncError(isOfflineNow ? null : friendly);
+          if (!isOfflineNow) {
+            showToast(friendly, 'error');
+          }
+          scheduleCloudReconnect();
         }
       }
     }
@@ -1650,14 +1806,15 @@ export default function App() {
       if (deferredOtherUsersCleanupTimer !== null) {
         window.clearTimeout(deferredOtherUsersCleanupTimer);
       }
-      if (unsubscribeWorkspace) {
-        unsubscribeWorkspace();
-      }
+      disposeActiveWorkspaceSubscriptions();
     };
   }, [
     authReady,
     cloudUser,
     sharedConnection,
+    cloudReconnectTick,
+    cancelScheduledReconnect,
+    scheduleCloudReconnect,
     persistCatalog,
     showToast,
     updateOnboarding,
@@ -2044,6 +2201,10 @@ export default function App() {
         }, 10000);
       }
 
+      for (const id of ids) {
+        inFlightPendingIdsRef.current.add(id);
+      }
+
       try {
         const latestCounters = reconcileCountersWithCards(
           catalogRef.current?.counters ?? countersSnapshot,
@@ -2249,13 +2410,35 @@ export default function App() {
           'error'
         );
         return false;
+      } finally {
+        for (const id of ids) {
+          inFlightPendingIdsRef.current.delete(id);
+        }
       }
     },
     [showToast, updateCatalog, updatePendingCardMutations]
   );
 
-  // Report #19 Task 1: Track unacknowledged local edits so incoming remote snapshots
-  // cannot revert them before Firestore server acknowledges the write.
+  // Stage 0B: Queue-first gate checked at entry of every card mutation handler.
+  // Blocks with a plain explanation toast if user or workspace identity is not yet resolved.
+  const ensureCardMutationAllowed = useCallback((): CardMutationDecision | null => {
+    const decision = resolveCardMutationMode({
+      authReady: authReadyRef.current,
+      viewerUid: activeViewerUidRef.current,
+      workspaceOwnerId: cloudUidRef.current,
+      cloudReady: cloudReadyRef.current,
+      isOnline: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+    });
+    if (decision.mode === 'block_unready') {
+      showToast(decision.reason || BLOCKED_IDENTITY_UNREADY_MESSAGE, 'warning');
+      return null;
+    }
+    return decision;
+  }, [showToast]);
+
+  // Report #19 Task 1 + Stage 0B: Queue every signed-in card edit/sale/hold into the durable
+  // pending outbox FIRST regardless of `cloudReadyRef`, and only dispatch live to Firestore when
+  // `cloudReady && online`. Offline/disconnected mutations stay safely queued until reconnect.
   const syncCardUpdatesWithPending = useCallback(
     (
       updatedCards: CardRecord[],
@@ -2263,10 +2446,22 @@ export default function App() {
         workspaceOwnerId: string,
         role: UserAccessRole,
         selfOwner: boolean
-      ) => Promise<void>
+      ) => Promise<void>,
+      options?: {
+        syncTxnCounters?: boolean;
+        countersSnapshot?: CatalogCounters;
+      }
     ) => {
+      if (updatedCards.length === 0) return;
+      const decision = resolveCardMutationMode({
+        authReady: authReadyRef.current,
+        viewerUid: activeViewerUidRef.current,
+        workspaceOwnerId: cloudUidRef.current,
+        cloudReady: cloudReadyRef.current,
+        isOnline: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+      });
       const uid = cloudUidRef.current;
-      if (!uid || !cloudReadyRef.current || updatedCards.length === 0) return;
+      if (decision.mode !== 'queue_and_sync' || !uid) return;
 
       const role = activeRoleRef.current;
       const selfOwner = isSelfOwnerRef.current;
@@ -2281,8 +2476,10 @@ export default function App() {
             kind: existing?.kind === 'create' ? 'create' : 'update',
             card,
             counterKey: existing?.counterKey,
-            countersSnapshot: existing?.countersSnapshot,
+            countersSnapshot: options?.countersSnapshot ?? existing?.countersSnapshot,
             preserveComputedTradeInBasis: existing?.preserveComputedTradeInBasis,
+            syncTxnCounters:
+              options?.syncTxnCounters || existing?.syncTxnCounters ? true : undefined,
             status: 'pending',
             errorMessage: null,
             createdAt: existing?.createdAt ?? stamp,
@@ -2292,6 +2489,17 @@ export default function App() {
         }
         return next;
       });
+
+      // Stage 0B: When offline or before cloud bootstrap finishes, leave queued as 'pending'
+      // without firing a doomed write; reconnect/retry will drain once.
+      if (!decision.dispatchLive) {
+        return;
+      }
+
+      const cardIds = updatedCards.map((c) => c.id);
+      for (const id of cardIds) {
+        inFlightPendingIdsRef.current.add(id);
+      }
 
       const writePromise = (async () => {
         if (updatedCards.length === 1) {
@@ -2343,19 +2551,27 @@ export default function App() {
             }
             return next;
           });
+        })
+        .finally(() => {
+          for (const id of cardIds) {
+            inFlightPendingIdsRef.current.delete(id);
+          }
         });
     },
     [updatePendingCardMutations]
   );
 
   // Automatic & manual retry for any pending or failed local creates/edits.
-  // Never re-creates or renumbers a card that is already on the server or whose ID is still free.
+  // Never re-creates, double-commits, or renumbers a card that is already in flight or on server.
   const retryPendingCardMutations = useCallback(
     async (options?: { manual?: boolean }) => {
       const uid = cloudUidRef.current;
       if (!uid || !cloudReadyRef.current) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       if (retryingPendingRef.current) return;
-      const entries = Object.values(pendingCardMutationsRef.current);
+      const entries = Object.values(pendingCardMutationsRef.current).filter(
+        (e) => !inFlightPendingIdsRef.current.has(e.cardId)
+      );
       if (entries.length === 0) return;
 
       retryingPendingRef.current = true;
@@ -2433,20 +2649,53 @@ export default function App() {
           );
         }
 
-        // 2. Commit pending updates
+        // 2. Commit pending updates (guarded by inFlightPendingIdsRef + updatedAt snapshot check)
         if (updateEntries.length > 0) {
           const updateCards = updateEntries.map((e) => e.card);
+          const updateStampById = new Map(updateEntries.map((e) => [e.cardId, e.updatedAt]));
+          const needsTxnCounterSync = updateEntries.some((e) => e.syncTxnCounters === true);
+          for (const entry of updateEntries) {
+            inFlightPendingIdsRef.current.add(entry.cardId);
+          }
           try {
             if (updateCards.length === 1) {
               await syncUpsertCard(uid, updateCards[0], role);
             } else {
               await syncUpsertCardsBatch(uid, updateCards, role);
             }
+            if (needsTxnCounterSync && catalogRef.current) {
+              try {
+                let mergedCounters = reconcileCountersWithCards(
+                  catalogRef.current.counters,
+                  catalogRef.current.cards
+                );
+                for (const entry of updateEntries) {
+                  if (entry.countersSnapshot) {
+                    mergedCounters = mergeMonotonicTxnCounters(
+                      mergedCounters,
+                      entry.countersSnapshot
+                    );
+                  }
+                }
+                await syncWorkspaceMeta(
+                  uid,
+                  { counters: mergedCounters },
+                  { isSelfOwner: selfOwner, role }
+                );
+              } catch (counterErr) {
+                console.warn('Could not reconcile cloud TXN counters after update retry:', counterErr);
+              }
+            }
             updatePendingCardMutations((prev) => {
               let changed = false;
               const next = { ...prev };
               for (const entry of updateEntries) {
-                if (next[entry.cardId] && next[entry.cardId].kind === 'update') {
+                const cur = next[entry.cardId];
+                if (
+                  cur &&
+                  cur.kind === 'update' &&
+                  cur.updatedAt === updateStampById.get(entry.cardId)
+                ) {
                   delete next[entry.cardId];
                   changed = true;
                 }
@@ -2483,6 +2732,10 @@ export default function App() {
             if (options?.manual) {
               showToast(friendly, 'error');
             }
+          } finally {
+            for (const entry of updateEntries) {
+              inFlightPendingIdsRef.current.delete(entry.cardId);
+            }
           }
         }
       } finally {
@@ -2493,16 +2746,53 @@ export default function App() {
     [commitPendingCreatesToCloud, showToast, updatePendingCardMutations]
   );
 
-  // Auto-retry any pending/failed local mutations when browser comes back online
+  // Stage 0B: Handle mid-session drops (`offline`), network recovery (`online`), and app foreground
+  // return (`visibilitychange`). Reconnects cleanly without stacking listeners and drains pending outbox once.
   useEffect(() => {
+    const handleOffline = () => {
+      if (!activeViewerUidRef.current) return;
+      cloudReadyRef.current = false;
+      setCloudWorkspaceReady(false);
+      needsReconnectRef.current = true;
+      cancelScheduledReconnect();
+    };
+
     const handleOnline = () => {
+      if (!activeViewerUidRef.current) return;
+      if (!cloudReadyRef.current || needsReconnectRef.current || membershipUnverified) {
+        triggerCloudReconnect({ resetBackoff: true });
+        return;
+      }
       if (Object.keys(pendingCardMutationsRef.current).length > 0) {
         void retryPendingCardMutations();
       }
     };
+
+    const handleVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (!activeViewerUidRef.current) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (!cloudReadyRef.current || needsReconnectRef.current || membershipUnverified) {
+        triggerCloudReconnect({ resetBackoff: true });
+      } else if (Object.keys(pendingCardMutationsRef.current).length > 0) {
+        void retryPendingCardMutations();
+      }
+    };
+
+    window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
-    return () => window.removeEventListener('online', handleOnline);
-  }, [retryPendingCardMutations]);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [
+    cancelScheduledReconnect,
+    membershipUnverified,
+    retryPendingCardMutations,
+    triggerCloudReconnect,
+  ]);
 
   // Auto-retry durable pending mutations restored after reload once the workspace reconnects to server
   useEffect(() => {
@@ -2981,6 +3271,7 @@ export default function App() {
 
   const handleUpdateCard = useCallback(
     (updated: CardRecord, toastMessage?: string) => {
+      if (!ensureCardMutationAllowed()) return;
       const existing = catalogRef.current?.cards.find((c) => c.id === updated.id);
       updateCatalog(
         (prev) => ({
@@ -3011,6 +3302,7 @@ export default function App() {
       }
     },
     [
+      ensureCardMutationAllowed,
       updateCatalog,
       updatePriceNotices,
       retireProposalsForIneligibleCards,
@@ -3022,6 +3314,7 @@ export default function App() {
   const handleBatchUpdateCards = useCallback(
     (updatedCards: CardRecord[], toastMessage?: string) => {
       if (updatedCards.length === 0) return;
+      if (!ensureCardMutationAllowed()) return;
       const prevById = new Map((catalogRef.current?.cards ?? []).map((c) => [c.id, c]));
       const byId = new Map(updatedCards.map((c) => [c.id, c]));
       updateCatalog(
@@ -3063,6 +3356,7 @@ export default function App() {
       }
     },
     [
+      ensureCardMutationAllowed,
       updateCatalog,
       updatePriceNotices,
       retireProposalsForIneligibleCards,
@@ -3115,7 +3409,10 @@ export default function App() {
   }, []);
 
   const handleCreateCard = useCallback(
-    (rawCard: CardRecord, counterKey: 'card_seq' | 'bin_seq' | 'slab_seq'): CardRecord => {
+    (rawCard: CardRecord, counterKey: 'card_seq' | 'bin_seq' | 'slab_seq'): CardRecord | null => {
+      const decision = ensureCardMutationAllowed();
+      if (!decision) return null;
+
       const current = catalogRef.current;
       const baseCounters = current?.counters ?? { card_seq: 0, bin_seq: 0, slab_seq: 0 };
       const baseCards = current?.cards ?? [];
@@ -3126,9 +3423,9 @@ export default function App() {
       );
       const newCard = applyRoleCostBasisPolicy(idAssignedCards[0], activeRole, false);
       const uid = cloudUidRef.current;
-      const isCloudActive = Boolean(uid && cloudReadyRef.current);
 
-      if (isCloudActive && uid) {
+      // Stage 0B: Queue first whenever signed in with a known workspace (whether cloud is ready or offline).
+      if (decision.mode === 'queue_and_sync' && uid) {
         const nowIso = new Date().toISOString();
         updatePendingCardMutations((prev) => ({
           ...prev,
@@ -3174,18 +3471,25 @@ export default function App() {
         { immediate: true }
       );
 
-      if (isCloudActive && uid) {
-        // Report #19 Task 2: Do NOT fire "Created" until Firestore server acknowledges the atomic
-        // card + counter commit. Pending status is shown immediately in Intake, Catalog, and the sync bar.
-        void commitPendingCreatesToCloud(
-          uid,
-          activeRoleRef.current,
-          isSelfOwnerRef.current,
-          [newCard],
-          nextCounters,
-          { counterKeysByCardId: { [newCard.id]: counterKey } }
-        );
+      if (decision.mode === 'queue_and_sync' && uid) {
+        // Report #19 Task 2 + Stage 0B: NEVER fire an unqualified "Created" toast before server ACK.
+        if (decision.dispatchLive) {
+          void commitPendingCreatesToCloud(
+            uid,
+            activeRoleRef.current,
+            isSelfOwnerRef.current,
+            [newCard],
+            nextCounters,
+            { counterKeysByCardId: { [newCard.id]: counterKey } }
+          );
+        } else {
+          showToast(
+            `Saved ${newCard.id} locally — pending cloud sync. Will sync automatically when reconnected.`,
+            'warning'
+          );
+        }
       } else {
+        // Signed-out Local Browser Mode
         showToast(`Created ${newCard.id} — ${newCard.name}`);
       }
       return newCard;
@@ -3193,6 +3497,7 @@ export default function App() {
     [
       activeRole,
       commitPendingCreatesToCloud,
+      ensureCardMutationAllowed,
       showToast,
       updateCatalog,
       updatePendingCardMutations,
@@ -3202,6 +3507,9 @@ export default function App() {
   const handleCreateCardsBatch = useCallback(
     (items: BatchCardCreationItem[]): CardRecord[] => {
       if (items.length === 0) return [];
+      const decision = ensureCardMutationAllowed();
+      if (!decision) return [];
+
       const current = catalogRef.current;
       if (!current) return [];
 
@@ -3223,9 +3531,9 @@ export default function App() {
       });
 
       const uid = cloudUidRef.current;
-      const isCloudActive = Boolean(uid && cloudReadyRef.current);
 
-      if (isCloudActive && uid) {
+      // Stage 0B: Queue first whenever signed in with a known workspace (whether cloud is ready or offline).
+      if (decision.mode === 'queue_and_sync' && uid) {
         const nowIso = new Date().toISOString();
         updatePendingCardMutations((prev) => {
           const next = { ...prev };
@@ -3273,19 +3581,28 @@ export default function App() {
         { immediate: true }
       );
 
-      if (isCloudActive && uid) {
-        void commitPendingCreatesToCloud(
-          uid,
-          activeRoleRef.current,
-          isSelfOwnerRef.current,
-          createdCards,
-          nextCounters,
-          {
-            counterKeysByCardId,
-            preserveComputedBasisIds: tradeInBasisExemptIds,
-          }
-        );
+      if (decision.mode === 'queue_and_sync' && uid) {
+        // Report #19 Task 2 + Stage 0B: NEVER fire an unqualified success toast before server ACK.
+        if (decision.dispatchLive) {
+          void commitPendingCreatesToCloud(
+            uid,
+            activeRoleRef.current,
+            isSelfOwnerRef.current,
+            createdCards,
+            nextCounters,
+            {
+              counterKeysByCardId,
+              preserveComputedBasisIds: tradeInBasisExemptIds,
+            }
+          );
+        } else {
+          showToast(
+            `Saved ${createdCards.length} ${createdCards.length === 1 ? 'card' : 'cards'} locally — pending cloud sync. Will sync automatically when reconnected.`,
+            'warning'
+          );
+        }
       } else {
+        // Signed-out Local Browser Mode
         showToast(
           `Added ${createdCards.length} ${createdCards.length === 1 ? 'card' : 'cards'} to inventory`
         );
@@ -3295,6 +3612,7 @@ export default function App() {
     [
       activeRole,
       commitPendingCreatesToCloud,
+      ensureCardMutationAllowed,
       showToast,
       updateCatalog,
       updatePendingCardMutations,
@@ -3303,6 +3621,7 @@ export default function App() {
 
   const handleRepriceAndQueueLabel = useCallback(
     (card: CardRecord, newAsking: number) => {
+      if (!ensureCardMutationAllowed()) return;
       const updated: CardRecord = {
         ...card,
         asking_price: newAsking,
@@ -3339,12 +3658,20 @@ export default function App() {
         cardId: card.id,
       });
     },
-    [updateCatalog, updatePriceNotices, showToast, pushNotification, syncCardUpdatesWithPending]
+    [
+      ensureCardMutationAllowed,
+      updateCatalog,
+      updatePriceNotices,
+      showToast,
+      pushNotification,
+      syncCardUpdatesWithPending,
+    ]
   );
 
   const handleSyncAllPriceLabels = useCallback(
     (items: LabelPriceUpdateItem[]) => {
       if (items.length === 0) return;
+      if (!ensureCardMutationAllowed()) return;
       const byId = new Map(items.map((i) => [i.card.id, i]));
       const updatedCards: CardRecord[] = (catalogRef.current?.cards ?? [])
         .filter((c) => byId.has(c.id))
@@ -3398,7 +3725,14 @@ export default function App() {
         actionLabel: 'Print Pending Labels',
       });
     },
-    [updateCatalog, updatePriceNotices, showToast, pushNotification, syncCardUpdatesWithPending]
+    [
+      ensureCardMutationAllowed,
+      updateCatalog,
+      updatePriceNotices,
+      showToast,
+      pushNotification,
+      syncCardUpdatesWithPending,
+    ]
   );
 
   // Build CardVerificationRecord from server waterfall verification result.
@@ -4604,36 +4938,61 @@ export default function App() {
         : 0;
     const localFloor = Math.max(existingCardMax, localSameDaySeq);
 
-    if (cloudUidRef.current && cloudReadyRef.current) {
-      try {
-        const cloudResult = await mintNextTransactionIdInCloud(
-          cloudUidRef.current,
-          todayCompact,
-          localFloor,
-          { isSelfOwner: isSelfOwnerRef.current }
-        );
+    const buildLocalFallback = () =>
+      computeNextTxnCounterState(currentCounters, currentCards, todayCompact);
+
+    const isOnlineNow = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+    const targetUid = cloudUidRef.current;
+
+    if (targetUid && cloudReadyRef.current && isOnlineNow) {
+      const outcome = await mintTxnWithTimeout(
+        mintNextTransactionIdInCloud(targetUid, todayCompact, localFloor, {
+          isSelfOwner: isSelfOwnerRef.current,
+        }),
+        buildLocalFallback,
+        DEFAULT_TXN_MINT_TIMEOUT_MS
+      );
+
+      if (outcome.source === 'cloud') {
         if (catalogRef.current) {
           catalogRef.current = {
             ...catalogRef.current,
             counters: mergeMonotonicTxnCounters(catalogRef.current.counters, {
               ...catalogRef.current.counters,
               txn_date: todayCompact,
-              txn_seq: cloudResult.seq,
+              txn_seq: outcome.value.seq,
             }),
           };
         }
         return {
-          txnId: cloudResult.txnId,
+          txnId: outcome.value.txnId,
           txnDate: todayCompact,
-          txnSeq: cloudResult.seq,
+          txnSeq: outcome.value.seq,
           persistedInCloud: true,
         };
-      } catch (error) {
-        console.warn('[PaxMaster] Cloud TXN transaction failed; falling back to local counter:', error);
       }
+
+      console.warn(
+        outcome.timedOut
+          ? `[PaxMaster] Cloud TXN mint timed out after ${DEFAULT_TXN_MINT_TIMEOUT_MS}ms; using local counter (late cloud result will be discarded).`
+          : '[PaxMaster] Cloud TXN transaction failed; falling back to local counter:',
+        outcome.timedOut ? '' : outcome.error
+      );
+      if (catalogRef.current) {
+        catalogRef.current = {
+          ...catalogRef.current,
+          counters: outcome.value.counters,
+        };
+      }
+      return {
+        txnId: outcome.value.txnId,
+        txnDate: todayCompact,
+        txnSeq: outcome.value.seq,
+        persistedInCloud: false,
+      };
     }
 
-    const localResult = computeNextTxnCounterState(currentCounters, currentCards, todayCompact);
+    const localResult = buildLocalFallback();
     if (catalogRef.current) {
       catalogRef.current = {
         ...catalogRef.current,
@@ -4655,6 +5014,7 @@ export default function App() {
       note?: string,
       paymentMethod?: PaymentMethod
     ): Promise<SessionSale | null> => {
+      if (!ensureCardMutationAllowed()) return null;
       const snapshot: CardRecord = { ...card };
       const { txnId, txnDate, txnSeq, persistedInCloud } = await mintNextTxnId();
       const noteParts = [paymentMethod ? `[${paymentMethod}]` : null, note?.trim() || null].filter(
@@ -4673,6 +5033,13 @@ export default function App() {
         updated.sold_note = noteParts.join(' ');
       }
 
+      const baseCounters = catalogRef.current?.counters ?? { card_seq: 1, bin_seq: 1, slab_seq: 1 };
+      const nextCountersSnapshot = mergeMonotonicTxnCounters(baseCounters, {
+        ...baseCounters,
+        txn_date: txnDate,
+        txn_seq: txnSeq,
+      });
+
       updateCatalog(
         (prev) => ({
           ...prev,
@@ -4685,15 +5052,22 @@ export default function App() {
         }),
         { immediate: true }
       );
-      syncCardUpdatesWithPending([updated], async (uid, role, selfOwner) => {
-        if (!persistedInCloud && catalogRef.current) {
-          await syncWorkspaceMeta(
-            uid,
-            { counters: catalogRef.current.counters },
-            { isSelfOwner: selfOwner, role }
-          );
+      syncCardUpdatesWithPending(
+        [updated],
+        async (uid, role, selfOwner) => {
+          if (!persistedInCloud && catalogRef.current) {
+            await syncWorkspaceMeta(
+              uid,
+              { counters: catalogRef.current.counters },
+              { isSelfOwner: selfOwner, role }
+            );
+          }
+        },
+        {
+          syncTxnCounters: !persistedInCloud,
+          countersSnapshot: nextCountersSnapshot,
         }
-      });
+      );
       retireProposalsForIneligibleCards([updated]);
 
       const saleRecord: SessionSale = {
@@ -4720,6 +5094,7 @@ export default function App() {
       return saleRecord;
     },
     [
+      ensureCardMutationAllowed,
       mintNextTxnId,
       updateCatalog,
       retireProposalsForIneligibleCards,
@@ -4736,6 +5111,7 @@ export default function App() {
       note?: string
     ): Promise<SessionSale | null> => {
       if (items.length === 0) return null;
+      if (!ensureCardMutationAllowed()) return null;
       const today = todayISO();
       const { txnId, txnDate, txnSeq, persistedInCloud } = await mintNextTxnId();
       const noteParts = [
@@ -4775,6 +5151,13 @@ export default function App() {
       totalPrice = Math.round(totalPrice * 100) / 100;
       const updatedList = Array.from(updatedById.values());
 
+      const baseCounters = catalogRef.current?.counters ?? { card_seq: 1, bin_seq: 1, slab_seq: 1 };
+      const nextCountersSnapshot = mergeMonotonicTxnCounters(baseCounters, {
+        ...baseCounters,
+        txn_date: txnDate,
+        txn_seq: txnSeq,
+      });
+
       updateCatalog(
         (prev) => ({
           ...prev,
@@ -4787,15 +5170,22 @@ export default function App() {
         }),
         { immediate: true }
       );
-      syncCardUpdatesWithPending(updatedList, async (uid, role, selfOwner) => {
-        if (!persistedInCloud && catalogRef.current) {
-          await syncWorkspaceMeta(
-            uid,
-            { counters: catalogRef.current.counters },
-            { isSelfOwner: selfOwner, role }
-          );
+      syncCardUpdatesWithPending(
+        updatedList,
+        async (uid, role, selfOwner) => {
+          if (!persistedInCloud && catalogRef.current) {
+            await syncWorkspaceMeta(
+              uid,
+              { counters: catalogRef.current.counters },
+              { isSelfOwner: selfOwner, role }
+            );
+          }
+        },
+        {
+          syncTxnCounters: !persistedInCloud,
+          countersSnapshot: nextCountersSnapshot,
         }
-      });
+      );
       retireProposalsForIneligibleCards(updatedList);
 
       const first = bundleItems[0];
@@ -4828,6 +5218,7 @@ export default function App() {
       return saleRecord;
     },
     [
+      ensureCardMutationAllowed,
       mintNextTxnId,
       updateCatalog,
       retireProposalsForIneligibleCards,
@@ -4839,6 +5230,7 @@ export default function App() {
 
   const handleUndoSale = useCallback(
     (sale: SessionSale) => {
+      if (!ensureCardMutationAllowed()) return;
       const itemsToRestore: SessionSaleItem[] =
         sale.bundleItems && sale.bundleItems.length > 0
           ? sale.bundleItems
@@ -4874,7 +5266,7 @@ export default function App() {
           : `Restored ${restoreList.length} cards from ${sale.txnId || 'bundle'} to in stock`
       );
     },
-    [updateCatalog, showToast, syncCardUpdatesWithPending]
+    [ensureCardMutationAllowed, updateCatalog, showToast, syncCardUpdatesWithPending]
   );
 
   const handleReleaseHold = useCallback(
@@ -4894,6 +5286,7 @@ export default function App() {
       labelStatus: 'pending' | 'batched' | 'printed',
       batchName: string | null
     ) => {
+      if (!ensureCardMutationAllowed()) return;
       const idSet = new Set(cardIds);
       const updatedCards: CardRecord[] = (catalogRef.current?.cards ?? [])
         .filter((c) => idSet.has(c.id))
@@ -4939,7 +5332,7 @@ export default function App() {
         }`
       );
     },
-    [updateCatalog, updatePriceNotices, showToast, syncCardUpdatesWithPending]
+    [ensureCardMutationAllowed, updateCatalog, updatePriceNotices, showToast, syncCardUpdatesWithPending]
   );
 
   const handleAddBulkBox = useCallback(
@@ -5464,6 +5857,37 @@ export default function App() {
           </div>
         )}
 
+        {/* Stage 0B: Subtle offline unverified-membership status banner with Retry button */}
+        {!loading && Boolean(cloudUser) && Boolean(sharedConnection) && membershipUnverified && (
+          <div
+            role="status"
+            className="mb-4 rounded-2xl border border-[var(--pm-border)] bg-[var(--pm-surface-soft)] px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[var(--pm-text-muted)] print:hidden"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertCircle className="w-4 h-4 text-[var(--pm-accent)] shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="font-semibold text-[var(--pm-text)]">
+                  Offline — showing saved copy of {sharedConnection?.workspaceName} (
+                  {activeRole === 'co_owner' ? 'Co-Owner' : 'Assistant'})
+                </p>
+                <p className="mt-0.5">
+                  Membership could not be verified yet. Your saved catalog and any offline changes
+                  remain intact and will sync automatically when reconnected.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={reconnectingCloud}
+              onClick={() => triggerCloudReconnect({ manual: true })}
+              className="min-h-[34px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-bg)] text-[var(--pm-text)] font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${reconnectingCloud ? 'animate-spin' : ''}`} />
+              {reconnectingCloud ? 'Checking...' : 'Retry'}
+            </button>
+          </div>
+        )}
+
         {/* Unacknowledged Local Card Sync Banner (Report #19 Task 2: visible pending / failed status + retry) */}
         {!loading &&
           Boolean(cloudUser) &&
@@ -5527,16 +5951,24 @@ export default function App() {
                 </div>
                 <button
                   type="button"
-                  disabled={retryingPendingSync}
-                  onClick={() => void retryPendingCardMutations({ manual: true })}
+                  disabled={retryingPendingSync || reconnectingCloud}
+                  onClick={() => {
+                    if (!cloudWorkspaceReady) {
+                      triggerCloudReconnect({ manual: true });
+                    } else {
+                      void retryPendingCardMutations({ manual: true });
+                    }
+                  }}
                   className={`min-h-[36px] px-3.5 rounded-xl font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors disabled:opacity-60 ${
                     hasFailed
                       ? 'bg-rose-700 hover:bg-rose-800 text-white'
                       : 'bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)]'
                   }`}
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${retryingPendingSync ? 'animate-spin' : ''}`} />
-                  {retryingPendingSync ? 'Retrying...' : 'Retry Sync Now'}
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${retryingPendingSync || reconnectingCloud ? 'animate-spin' : ''}`}
+                  />
+                  {retryingPendingSync || reconnectingCloud ? 'Retrying...' : 'Retry Sync Now'}
                 </button>
               </div>
             );

@@ -1,0 +1,371 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  BLOCKED_IDENTITY_UNREADY_MESSAGE,
+  DEFAULT_TXN_MINT_TIMEOUT_MS,
+  classifyMembershipError,
+  classifyMembershipSnapshot,
+  computeReconnectBackoffMs,
+  mintTxnWithTimeout,
+  resolveCardMutationMode,
+} from '../src/utils/offlineSyncPolicy.ts';
+import {
+  loadPendingCardMutations,
+  mergeRemoteCardsWithPending,
+  savePendingCardMutations,
+  type PendingCardMutation,
+} from '../src/utils/pendingCardSync.ts';
+import type { CardRecord } from '../src/types/catalog.ts';
+
+function makeCard(id: string, overrides: Partial<CardRecord> = {}): CardRecord {
+  return {
+    id,
+    name: `Card ${id}`,
+    set: 'Base Set',
+    number: '1/102',
+    condition: 'NM',
+    placement: 'display_case',
+    market: 25,
+    asking_price: 30,
+    cost_basis: 10,
+    status: 'in_stock',
+    label_status: 'pending',
+    ...overrides,
+  };
+}
+
+function withMockLocalStorage(fn: () => void) {
+  const store = new Map<string, string>();
+  const original = (globalThis as { localStorage?: Storage }).localStorage;
+  const mockStorage = {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.has(key) ? store.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  } as Storage;
+  (globalThis as { localStorage?: Storage }).localStorage = mockStorage;
+  try {
+    fn();
+  } finally {
+    if (original === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = original;
+    }
+  }
+}
+
+test('Stage 0B: resolveCardMutationMode covers all identity and connectivity states', () => {
+  // 1. Auth not ready -> blocked with plain explanation
+  const authPending = resolveCardMutationMode({
+    authReady: false,
+    viewerUid: null,
+    workspaceOwnerId: null,
+    cloudReady: false,
+    isOnline: true,
+  });
+  assert.equal(authPending.mode, 'block_unready');
+  assert.equal(authPending.dispatchLive, false);
+  assert.equal(authPending.reason, BLOCKED_IDENTITY_UNREADY_MESSAGE);
+
+  // 2. Signed-in user whose workspace owner ID is not yet resolved -> blocked
+  const workspacePending = resolveCardMutationMode({
+    authReady: true,
+    viewerUid: 'assistant-1',
+    workspaceOwnerId: null,
+    cloudReady: false,
+    isOnline: false,
+  });
+  assert.equal(workspacePending.mode, 'block_unready');
+  assert.equal(workspacePending.dispatchLive, false);
+  assert.equal(workspacePending.reason, BLOCKED_IDENTITY_UNREADY_MESSAGE);
+
+  // 3. Signed-out Local Browser Mode -> local_only (never blocked, never cloud-queued)
+  const signedOut = resolveCardMutationMode({
+    authReady: true,
+    viewerUid: null,
+    workspaceOwnerId: null,
+    cloudReady: false,
+    isOnline: false,
+  });
+  assert.equal(signedOut.mode, 'local_only');
+  assert.equal(signedOut.dispatchLive, false);
+
+  // 4. Signed-in with known workspace, offline -> queue_and_sync, NO live dispatch
+  const signedInOffline = resolveCardMutationMode({
+    authReady: true,
+    viewerUid: 'owner-1',
+    workspaceOwnerId: 'owner-1',
+    cloudReady: true,
+    isOnline: false,
+  });
+  assert.equal(signedInOffline.mode, 'queue_and_sync');
+  assert.equal(signedInOffline.dispatchLive, false);
+
+  // 5. Signed-in with known workspace, online but cloud bootstrap not finished -> queue_and_sync, NO live dispatch
+  const signedInBootstrapping = resolveCardMutationMode({
+    authReady: true,
+    viewerUid: 'assistant-1',
+    workspaceOwnerId: 'owner-1',
+    cloudReady: false,
+    isOnline: true,
+  });
+  assert.equal(signedInBootstrapping.mode, 'queue_and_sync');
+  assert.equal(signedInBootstrapping.dispatchLive, false);
+
+  // 6. Signed-in with known workspace, online + cloudReady -> queue_and_sync + live dispatch
+  const signedInLive = resolveCardMutationMode({
+    authReady: true,
+    viewerUid: 'owner-1',
+    workspaceOwnerId: 'owner-1',
+    cloudReady: true,
+    isOnline: true,
+  });
+  assert.equal(signedInLive.mode, 'queue_and_sync');
+  assert.equal(signedInLive.dispatchLive, true);
+});
+
+test('Stage 0B: membership tri-state distinguishes active, confirmed revoked, and unverified errors', () => {
+  assert.deepEqual(
+    classifyMembershipSnapshot(true, { status: 'active', role: 'assistant' }),
+    { status: 'active', role: 'assistant' }
+  );
+  assert.deepEqual(
+    classifyMembershipSnapshot(true, { status: 'active', role: 'co_owner' }),
+    { status: 'active', role: 'co_owner' }
+  );
+  // Unknown role falls back to least-privilege assistant when active
+  assert.deepEqual(
+    classifyMembershipSnapshot(true, { status: 'active', role: 'unexpected' }),
+    { status: 'active', role: 'assistant' }
+  );
+
+  // Server confirmed missing doc or inactive status -> revoked
+  assert.deepEqual(classifyMembershipSnapshot(false, undefined), {
+    status: 'revoked',
+    reason: 'missing',
+  });
+  assert.deepEqual(
+    classifyMembershipSnapshot(true, { status: 'revoked', role: 'assistant' }),
+    { status: 'revoked', reason: 'inactive' }
+  );
+
+  // Network/offline/unavailable/timeout errors MUST ALWAYS return unverified, NEVER revoked
+  for (const err of [
+    { code: 'unavailable', message: 'Failed to get document because the client is offline.' },
+    { code: 'deadline-exceeded', message: 'Timed out waiting for server' },
+    new Error('Network request failed'),
+    'offline',
+  ]) {
+    const res = classifyMembershipError(err);
+    assert.equal(res.status, 'unverified');
+    assert.ok(res.reason.length > 0);
+  }
+});
+
+test('Stage 0B: reconnect backoff follows capped exponential schedule 2s -> 4s -> 8s -> 16s -> 30s', () => {
+  assert.equal(computeReconnectBackoffMs(0), 2000);
+  assert.equal(computeReconnectBackoffMs(1), 4000);
+  assert.equal(computeReconnectBackoffMs(2), 8000);
+  assert.equal(computeReconnectBackoffMs(3), 16000);
+  assert.equal(computeReconnectBackoffMs(4), 30000);
+  assert.equal(computeReconnectBackoffMs(5), 30000);
+  assert.equal(computeReconnectBackoffMs(20), 30000);
+  // Defensive handling of negative or NaN inputs
+  assert.equal(computeReconnectBackoffMs(-3), 2000);
+  assert.equal(computeReconnectBackoffMs(Number.NaN), 2000);
+});
+
+test('Stage 0B: mintTxnWithTimeout uses cloud result when fast, falls back on timeout, and discards late results', async () => {
+  assert.equal(DEFAULT_TXN_MINT_TIMEOUT_MS, 4000);
+
+  // 1. Fast cloud success
+  let fallbackCalls = 0;
+  const fastResult = await mintTxnWithTimeout(
+    Promise.resolve({ txnId: 'TXN-20270101-005', seq: 5 }),
+    () => {
+      fallbackCalls += 1;
+      return { txnId: 'TXN-20270101-001', seq: 1 };
+    },
+    50
+  );
+  assert.equal(fastResult.source, 'cloud');
+  assert.deepEqual(fastResult.value, { txnId: 'TXN-20270101-005', seq: 5 });
+  assert.equal(fallbackCalls, 0);
+
+  // 2. Slow cloud resolves AFTER timeout -> local fallback returned promptly; late cloud resolution discarded
+  let resolveLateCloud!: (val: { txnId: string; seq: number }) => void;
+  const lateCloudPromise = new Promise<{ txnId: string; seq: number }>((resolve) => {
+    resolveLateCloud = resolve;
+  });
+  const timedOutResult = await mintTxnWithTimeout(
+    lateCloudPromise,
+    () => ({ txnId: 'TXN-20270101-002', seq: 2 }),
+    25
+  );
+  assert.equal(timedOutResult.source, 'local');
+  assert.equal(timedOutResult.timedOut, true);
+  assert.deepEqual(timedOutResult.value, { txnId: 'TXN-20270101-002', seq: 2 });
+
+  // Resolving late cloud promise must not throw or alter outcome
+  resolveLateCloud({ txnId: 'TXN-20270101-099', seq: 99 });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 3. Slow cloud REJECTS after timeout -> late rejection swallowed cleanly (no unhandled rejection)
+  let rejectLateCloud!: (err: Error) => void;
+  const lateRejectPromise = new Promise<{ txnId: string; seq: number }>((_, reject) => {
+    rejectLateCloud = reject;
+  });
+  const timedOutRejectResult = await mintTxnWithTimeout(
+    lateRejectPromise,
+    () => ({ txnId: 'TXN-20270101-003', seq: 3 }),
+    25
+  );
+  assert.equal(timedOutRejectResult.source, 'local');
+  assert.equal(timedOutRejectResult.timedOut, true);
+  rejectLateCloud(new Error('late offline failure'));
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 4. Fast cloud failure -> immediate local fallback with timedOut: false
+  const fastFailResult = await mintTxnWithTimeout(
+    Promise.reject(new Error('offline')),
+    () => ({ txnId: 'TXN-20270101-004', seq: 4 }),
+    200
+  );
+  assert.equal(fastFailResult.source, 'local');
+  assert.equal(fastFailResult.timedOut, false);
+  assert.deepEqual(fastFailResult.value, { txnId: 'TXN-20270101-004', seq: 4 });
+});
+
+test('Stage 0B: pending outbox persists syncTxnCounters + countersSnapshot across reload and protects offline creates/sales during merge', () => {
+  withMockLocalStorage(() => {
+    const soldCard = makeCard('CPX-0010', {
+      status: 'sold',
+      sold_price: 35,
+      sold_date: '2027-01-01',
+      sold_txn: 'TXN-20270101-003',
+    });
+    const newOfflineCard = makeCard('CPX-0011', { name: 'Offline Created Pikachu' });
+
+    const outbox: Record<string, PendingCardMutation> = {
+      'CPX-0010': {
+        cardId: 'CPX-0010',
+        kind: 'update',
+        card: soldCard,
+        syncTxnCounters: true,
+        countersSnapshot: {
+          card_seq: 12,
+          bin_seq: 1,
+          slab_seq: 1,
+          txn_date: '20270101',
+          txn_seq: 3,
+        },
+        status: 'pending',
+        createdAt: '2027-01-01T10:00:00.000Z',
+        updatedAt: '2027-01-01T10:00:00.000Z',
+        attempts: 1,
+      },
+      'CPX-0011': {
+        cardId: 'CPX-0011',
+        kind: 'create',
+        card: newOfflineCard,
+        counterKey: 'card_seq',
+        countersSnapshot: { card_seq: 12, bin_seq: 1, slab_seq: 1 },
+        status: 'pending',
+        createdAt: '2027-01-01T10:01:00.000Z',
+        updatedAt: '2027-01-01T10:01:00.000Z',
+        attempts: 1,
+      },
+    };
+
+    savePendingCardMutations('viewer-1', 'owner-1', outbox);
+    const reloaded = loadPendingCardMutations('viewer-1', 'owner-1');
+
+    assert.equal(reloaded['CPX-0010']?.syncTxnCounters, true);
+    assert.equal(reloaded['CPX-0010']?.countersSnapshot?.txn_date, '20270101');
+    assert.equal(reloaded['CPX-0010']?.countersSnapshot?.txn_seq, 3);
+    assert.equal(reloaded['CPX-0011']?.kind, 'create');
+    assert.equal(reloaded['CPX-0011']?.counterKey, 'card_seq');
+    assert.equal(reloaded['CPX-0011']?.syncTxnCounters, undefined);
+
+    // Stale server snapshot still shows CPX-0010 in_stock and lacks CPX-0011:
+    // mergeRemoteCardsWithPending must overlay BOTH pending offline mutations.
+    const staleServer = [makeCard('CPX-0010', { status: 'in_stock' })];
+    const merged = mergeRemoteCardsWithPending(staleServer, reloaded, {
+      fromCache: false,
+      hasPendingWrites: false,
+    });
+    const mergedSold = merged.cards.find((c) => c.id === 'CPX-0010');
+    const mergedCreated = merged.cards.find((c) => c.id === 'CPX-0011');
+    assert.equal(mergedSold?.status, 'sold');
+    assert.equal(mergedSold?.sold_txn, 'TXN-20270101-003');
+    assert.equal(mergedCreated?.name, 'Offline Created Pikachu');
+    assert.deepEqual(merged.confirmedIds, []);
+  });
+});
+
+test('Stage 0B: source invariants — queue-first, non-stacking reconnect listeners, tri-state server reads, and temp file cleanup', () => {
+  const root = process.cwd();
+  const appSource = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+  const cloudSyncSource = fs.readFileSync(path.join(root, 'src/utils/cloudSync.ts'), 'utf8');
+
+  // 1. Temporary Stage 0B plan request attachment MUST be deleted
+  const tempBriefPath = path.join(root, 'public/assets/aistudio/Stage_0B_plan_request_16c49bd0.md');
+  assert.equal(
+    fs.existsSync(tempBriefPath),
+    false,
+    'Temporary uploaded Stage_0B_plan_request_16c49bd0.md must be deleted'
+  );
+
+  // 2. cloudSync uses getDocFromServer for membership & sticky-workspace verification
+  assert.match(cloudSyncSource, /export async function verifyMembershipStatus[\s\S]*?getDocFromServer/);
+  assert.match(
+    cloudSyncSource,
+    /export async function loadUserActiveSharedWorkspace[\s\S]*?getDocFromServer/
+  );
+  assert.match(cloudSyncSource, /classifyMembershipSnapshot/);
+  assert.match(cloudSyncSource, /classifyMembershipError/);
+
+  // 3. Reconnect must dispose previous subscriptions before attaching new ones (no listener stacking)
+  assert.match(appSource, /disposeActiveWorkspaceSubscriptions\(\);\s*sharedMetaDeliveredRef\.current = false;\s*activeWorkspaceUnsubRef\.current = subscribeToCloudWorkspace\(/);
+  assert.match(appSource, /const disposeActiveWorkspaceSubscriptions = \(\) => \{[\s\S]*?activeWorkspaceUnsubRef\.current\(\);[\s\S]*?activeWorkspaceUnsubRef\.current = null;/);
+
+  // 4. Identity ref is set BEFORE network calls in connectCloudWorkspace
+  const setUidPos = appSource.indexOf('cloudUidRef.current = targetWorkspaceUid;');
+  const verifyCallPos = appSource.indexOf('await verifyMembershipStatus(');
+  const ensureCallPos = appSource.indexOf('await ensureUserWorkspaceAndMigrate(');
+  assert.ok(setUidPos > 0, 'cloudUidRef.current = targetWorkspaceUid must exist');
+  assert.ok(setUidPos < verifyCallPos, 'cloudUidRef must be set before verifyMembershipStatus');
+  assert.ok(setUidPos < ensureCallPos, 'cloudUidRef must be set before ensureUserWorkspaceAndMigrate');
+
+  // 5. syncCardUpdatesWithPending uses resolveCardMutationMode and queues before dispatchLive check
+  const syncUpdatesBlock = appSource.slice(
+    appSource.indexOf('const syncCardUpdatesWithPending = useCallback('),
+    appSource.indexOf('const retryPendingCardMutations = useCallback(')
+  );
+  assert.match(syncUpdatesBlock, /resolveCardMutationMode\(/);
+  const enqueuePos = syncUpdatesBlock.indexOf('updatePendingCardMutations(');
+  const dispatchCheckPos = syncUpdatesBlock.indexOf('if (!decision.dispatchLive)');
+  assert.ok(enqueuePos > 0 && dispatchCheckPos > enqueuePos, 'Must enqueue into pending outbox before checking dispatchLive');
+
+  // 6. TXN mint uses mintTxnWithTimeout and offline sales persist syncTxnCounters
+  assert.match(appSource, /mintTxnWithTimeout\(/);
+  assert.match(appSource, /syncTxnCounters:\s*!persistedInCloud/);
+  assert.match(appSource, /inFlightPendingIdsRef\.current/);
+});
