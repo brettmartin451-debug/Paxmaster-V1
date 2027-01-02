@@ -49,7 +49,7 @@ interface CardDetailModalProps {
   readOnlyOffline?: boolean;
 }
 
-type ActivePanel = 'none' | 'edit' | 'sell' | 'hold' | 'writeoff';
+type ActivePanel = 'none' | 'edit' | 'sell' | 'hold' | 'release_hold' | 'writeoff';
 
 export default function CardDetailModal({
   card,
@@ -571,7 +571,7 @@ export default function CardDetailModal({
                   type="button"
                   disabled={readOnlyOffline}
                   title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
-                  onClick={handleReleaseHold}
+                  onClick={() => setPanel(panel === 'release_hold' ? 'none' : 'release_hold')}
                   className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-primary-fg)] text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
                 >
                   <PlayCircle className="w-4 h-4" />
@@ -660,6 +660,46 @@ export default function CardDetailModal({
                     .filter(Boolean)
                     .join(' · ') || 'Release the hold before selling this card.'}
                 </p>
+              </div>
+            </div>
+          )}
+
+          {/* Stage 1A.3: Explicit Release Hold Confirmation */}
+          {panel === 'release_hold' && card.status === 'on_hold' && (
+            <div
+              data-testid="detail-release-hold-confirm"
+              className="rounded-2xl border border-amber-400/70 bg-amber-500/10 p-4 sm:p-5 space-y-3"
+            >
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div className="text-sm">
+                  <p className="font-bold text-amber-900 dark:text-amber-200">
+                    Confirm release hold on {card.id}?
+                  </p>
+                  <p className="mt-0.5 text-[var(--pm-ink-secondary)]">
+                    {card.hold_for
+                      ? `This clears the hold for ${card.hold_for} and returns the card to In Stock.`
+                      : 'This clears all hold details and returns the card to In Stock.'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={readOnlyOffline}
+                  title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+                  onClick={handleReleaseHold}
+                  className="min-h-[42px] px-4 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-45 text-white text-sm font-bold transition-colors"
+                >
+                  Confirm Release Hold
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPanel('none')}
+                  className="min-h-[42px] px-4 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] text-sm font-semibold text-[var(--pm-ink)]"
+                >
+                  Cancel
+                </button>
               </div>
             </div>
           )}

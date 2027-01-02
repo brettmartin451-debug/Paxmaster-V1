@@ -252,3 +252,72 @@ export function patchWorkspaceSettingsCache(
   const next = mergeWorkspaceSettingsPatch(current, patch);
   return saveWorkspaceSettingsCache(workspaceKey, next);
 }
+
+function arePricingRulesEqual(a: PricingRules, b: PricingRules): boolean {
+  return (
+    a.askingMultiplierPct === b.askingMultiplierPct &&
+    a.roundingMode === b.roundingMode &&
+    a.enableMarginGuardrail === b.enableMarginGuardrail &&
+    a.minMarginPct === b.minMarginPct &&
+    a.reprintMinDollar === b.reprintMinDollar &&
+    a.reprintMinPct === b.reprintMinPct
+  );
+}
+
+function areTradeInSettingsEqual(a: TradeInSettings, b: TradeInSettings): boolean {
+  return (
+    a.tradeMode === b.tradeMode &&
+    a.cashPct === b.cashPct &&
+    a.creditPct === b.creditPct
+  );
+}
+
+/**
+ * Stage 1A.5 migration helper:
+ * Inspects legacy per-device localStorage keys (`paxmaster_pricing_rules_v1` and
+ * `cardpax_trade_in_settings_v1:{workspaceKey}`) when those fields are not yet present
+ * in the cloud `users/{ownerId}/meta/settings` doc. Returns a minimal patch containing
+ * ONLY legacy values that differ from defaults, or `{}` if nothing needs migrating.
+ */
+export function buildLegacyDeviceSettingsMigrationPatch(
+  workspaceKey: string | null | undefined,
+  presentFields?: { pricingRules?: boolean; tradeInSettings?: boolean }
+): WorkspaceSettingsPatch {
+  const patch: WorkspaceSettingsPatch = {};
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return patch;
+  }
+
+  if (!presentFields?.pricingRules) {
+    try {
+      const rawPricing = window.localStorage.getItem('paxmaster_pricing_rules_v1');
+      if (rawPricing) {
+        const parsed = sanitizePricingRules(JSON.parse(rawPricing) as Partial<PricingRules>);
+        if (!arePricingRulesEqual(parsed, DEFAULT_PRICING_RULES)) {
+          patch.pricingRules = parsed;
+        }
+      }
+    } catch {
+      // Ignore corrupt legacy localStorage entry
+    }
+  }
+
+  if (!presentFields?.tradeInSettings) {
+    try {
+      const safeKey = (workspaceKey || 'offline_user').trim() || 'offline_user';
+      const rawTrade =
+        window.localStorage.getItem(`cardpax_trade_in_settings_v1:${safeKey}`) ??
+        window.localStorage.getItem('cardpax_trade_in_settings_v1:offline_user');
+      if (rawTrade) {
+        const parsed = sanitizeTradeInSettings(JSON.parse(rawTrade));
+        if (!areTradeInSettingsEqual(parsed, DEFAULT_TRADE_IN_SETTINGS)) {
+          patch.tradeInSettings = parsed;
+        }
+      }
+    } catch {
+      // Ignore corrupt legacy localStorage entry
+    }
+  }
+
+  return patch;
+}

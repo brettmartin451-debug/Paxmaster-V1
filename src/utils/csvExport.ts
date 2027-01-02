@@ -1,5 +1,6 @@
 import type { CardRecord } from '../types/catalog';
 import { formatPlacement, formatStatus, isLocatedCard, todayISO } from './catalogUtils';
+import { parsePaymentMethodFromNote } from './paymentMethods';
 
 /**
  * Escapes a single CSV cell safely, mitigating spreadsheet formula injection
@@ -42,9 +43,7 @@ function triggerCsvDownload(csvContent: string, filename: string): void {
 }
 
 function parsePaymentFromNote(note: string | null | undefined): string {
-  if (!note) return '';
-  const match = note.match(/\[(Cash|Venmo|Zelle|Card|Trade)\]/i);
-  return match ? match[1] : '';
+  return parsePaymentMethodFromNote(note);
 }
 
 export function exportSoldLedgerCsv(soldCards: CardRecord[], rangeLabel?: string): number {

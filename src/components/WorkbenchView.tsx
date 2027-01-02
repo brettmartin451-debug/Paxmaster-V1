@@ -44,6 +44,7 @@ import WorkbenchPriceProposalsPanel, {
 } from './WorkbenchPriceProposalsPanel';
 import PricingRulesModal from './PricingRulesModal';
 import type { PricingRules } from '../utils/pricingRules';
+import type { FloorPriceRule } from '../utils/workspaceSettings';
 import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
 
 export type WorkbenchTab =
@@ -115,8 +116,10 @@ interface WorkbenchViewProps {
   onBulkApproveSafeProposals: (cardIds: string[]) => void | Promise<void>;
   onOpenLabels: () => void;
   pricingRules: PricingRules;
+  floorPriceRule?: FloorPriceRule;
   canEditPricingRules?: boolean;
-  onUpdatePricingRules: (rules: PricingRules) => void;
+  pricingRulesReadOnlyReason?: string | null;
+  onUpdatePricingRules: (rules: PricingRules, floorRule?: FloorPriceRule) => void;
   readOnlyOffline?: boolean;
 }
 
@@ -160,7 +163,9 @@ export default function WorkbenchView({
   onBulkApproveSafeProposals,
   onOpenLabels,
   pricingRules,
+  floorPriceRule,
   canEditPricingRules = true,
+  pricingRulesReadOnlyReason = null,
   onUpdatePricingRules,
   readOnlyOffline = false,
 }: WorkbenchViewProps) {
@@ -296,6 +301,8 @@ export default function WorkbenchView({
         {canEditPricingRules && showPricingRulesModal && (
           <PricingRulesModal
             rules={pricingRules}
+            floorPriceRule={floorPriceRule}
+            readOnlyReason={pricingRulesReadOnlyReason}
             onSave={onUpdatePricingRules}
             onClose={() => setShowPricingRulesModal(false)}
           />

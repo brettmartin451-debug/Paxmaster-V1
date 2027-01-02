@@ -17,6 +17,7 @@ import {
   QrCode,
   RefreshCw,
   Shield,
+  Store,
   Upload,
   Wrench,
   X,
@@ -143,12 +144,27 @@ import {
   type UserAccessRole,
 } from './utils/workspaceAccess';
 import {
+  buildLegacyDeviceSettingsMigrationPatch,
   loadWorkspaceSettingsCache,
   mergeWorkspaceSettingsPatch,
   patchWorkspaceSettingsCache,
   saveWorkspaceSettingsCache,
+  type FloorPriceRule,
   type WorkspaceSettings,
+  type WorkspaceSettingsPatch,
 } from './utils/workspaceSettings';
+import {
+  saveTradeInSettings,
+  type TradeInSettings,
+} from './utils/tradeInSettings';
+import {
+  applyFieldScopedSaleUndoBatch,
+  captureSaleFieldPriorState,
+  clearPersistedLastSaleUndo,
+  loadPersistedLastSaleUndo,
+  savePersistedLastSaleUndo,
+  type PersistedLastSaleUndo,
+} from './utils/saleUndo';
 import type {
   ActiveView,
   BulkBoxRecord,
@@ -276,6 +292,8 @@ import LabelBatchView from './components/LabelBatchView';
 import BulkBoxesView from './components/BulkBoxesView';
 import ReportsView from './components/ReportsView';
 import WorkbenchView from './components/WorkbenchView';
+import TableView from './components/TableView';
+import PricingRulesModal from './components/PricingRulesModal';
 import PriceRefreshModal from './components/PriceRefreshModal';
 import SetMappingModal from './components/SetMappingModal';
 import ThemeCustomizerModal from './components/ThemeCustomizerModal';
@@ -338,6 +356,12 @@ export default function App() {
     targetCards: CardRecord[];
   } | null>(null);
   const [setMappingModalOpen, setSetMappingModalOpen] = useState(false);
+  const [workspacePricingModalOpen, setWorkspacePricingModalOpen] = useState(false);
+  const [sellInitialCardId, setSellInitialCardId] = useState<string | null>(null);
+  const [lastSaleUndo, setLastSaleUndo] = useState<PersistedLastSaleUndo | null>(() =>
+    loadPersistedLastSaleUndo('offline_user')
+  );
+  const legacySettingsMigratedRef = useRef<Set<string>>(new Set());
 
   // Card verification / quarantine / custom photo / notifications / daily audit state
   const [cardVerifications, setCardVerifications] = useState<CardVerificationMap>(() =>
@@ -657,23 +681,66 @@ export default function App() {
   workspaceSettingsRef.current = workspaceSettings;
   const [savingWorkspaceSettings, setSavingWorkspaceSettings] = useState(false);
 
-  // Stage 0A: Hydrate workspace-scoped settings cache and live-subscribe to users/{ownerId}/meta/settings.
-  // A missing settings doc or failed read resolves cleanly to defaults and never sets cloudSyncError.
+  // Stage 0A + 1A.5: Hydrate workspace-scoped settings cache, live-subscribe to
+  // users/{ownerId}/meta/settings, and migrate legacy per-device pricing/trade rules once
+  // when absent on the cloud settings doc (or in Local Browser Mode).
   useEffect(() => {
     const workspaceKey = activeWorkspaceOwnerId || 'offline_user';
     const cached = loadWorkspaceSettingsCache(workspaceKey);
-    workspaceSettingsRef.current = cached;
-    setWorkspaceSettings(cached);
+
+    // Hydrate persisted last-sale Undo record for this workspace (Stage 1A.3)
+    setLastSaleUndo(loadPersistedLastSaleUndo(workspaceKey));
 
     if (!cloudUser || !activeWorkspaceOwnerId) {
+      // Local Browser Mode: preserve existing per-device pricing & trade rules if cache is still default
+      const localMigration = buildLegacyDeviceSettingsMigrationPatch(workspaceKey);
+      const hydrated =
+        Object.keys(localMigration).length > 0
+          ? mergeWorkspaceSettingsPatch(cached, localMigration)
+          : cached;
+      workspaceSettingsRef.current = hydrated;
+      setWorkspaceSettings(hydrated);
+      setPricingRules(hydrated.pricingRules);
+      if (Object.keys(localMigration).length > 0) {
+        saveWorkspaceSettingsCache(workspaceKey, hydrated);
+      }
       return;
     }
 
+    workspaceSettingsRef.current = cached;
+    setWorkspaceSettings(cached);
+    setPricingRules(cached.pricingRules);
+
     const unsubscribe = subscribeWorkspaceSettings(activeWorkspaceOwnerId, (nextSettings, meta) => {
-      workspaceSettingsRef.current = nextSettings;
-      setWorkspaceSettings(nextSettings);
+      let effectiveSettings = nextSettings;
+
+      // Stage 1A.5 one-time legacy per-device migration (Owner only, first server-confirmed snapshot)
+      if (
+        !meta.failed &&
+        !meta.fromCache &&
+        isSelfOwnerRef.current &&
+        activeRoleRef.current === 'owner' &&
+        !offlineReadOnlyRef.current &&
+        !legacySettingsMigratedRef.current.has(activeWorkspaceOwnerId)
+      ) {
+        legacySettingsMigratedRef.current.add(activeWorkspaceOwnerId);
+        const migrationPatch = buildLegacyDeviceSettingsMigrationPatch(
+          activeWorkspaceOwnerId,
+          meta.presentFields
+        );
+        if (Object.keys(migrationPatch).length > 0) {
+          effectiveSettings = mergeWorkspaceSettingsPatch(nextSettings, migrationPatch);
+          void patchWorkspaceSettingsInCloud(activeWorkspaceOwnerId, migrationPatch).catch(() => {
+            // Non-fatal: local optimistic values remain usable and can retry next session
+          });
+        }
+      }
+
+      workspaceSettingsRef.current = effectiveSettings;
+      setWorkspaceSettings(effectiveSettings);
+      setPricingRules(effectiveSettings.pricingRules);
       if (!meta.failed) {
-        saveWorkspaceSettingsCache(activeWorkspaceOwnerId, nextSettings);
+        saveWorkspaceSettingsCache(activeWorkspaceOwnerId, effectiveSettings);
       }
     });
 
@@ -681,6 +748,13 @@ export default function App() {
       unsubscribe();
     };
   }, [cloudUser, activeWorkspaceOwnerId]);
+
+  // Stage 1A.1: If workspace disables Table View, immediately return to Desk Catalog view.
+  useEffect(() => {
+    if (!workspaceSettings.tableViewEnabled && activeView === 'table') {
+      setActiveView('catalog');
+    }
+  }, [workspaceSettings.tableViewEnabled, activeView]);
 
   // Proposal approval in-flight tracking & failure reporting (Task 3)
   const [approvingCardIds, setApprovingCardIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -3478,7 +3552,7 @@ export default function App() {
         });
         showToast(
           nextEnabled
-            ? 'Table View enabled for this workspace (activates in Stage 1)'
+            ? 'Table View enabled for this workspace'
             : 'Table View turned off for this workspace'
         );
       } catch (err) {
@@ -3493,7 +3567,15 @@ export default function App() {
         setSavingWorkspaceSettings(false);
       }
     },
-    [cloudUser, isSelfOwner, activeRole, activeWorkspaceOwnerId, savingWorkspaceSettings, showToast]
+    [
+      guardWriteWhileOffline,
+      cloudUser,
+      isSelfOwner,
+      activeRole,
+      activeWorkspaceOwnerId,
+      savingWorkspaceSettings,
+      showToast,
+    ]
   );
 
   const updatePriceNotices = useCallback(
@@ -3640,15 +3722,111 @@ export default function App() {
   );
 
   const handleUpdatePricingRules = useCallback(
-    (next: PricingRules) => {
+    async (next: PricingRules, nextFloorRule?: FloorPriceRule) => {
       if (!guardWriteWhileOffline()) return;
-      const saved = savePricingRules(next);
-      setPricingRules(saved);
-      showToast(
-        `Saved Pricing Rules (${saved.askingMultiplierPct}% of market · reprint alert ≥ $${saved.reprintMinDollar.toFixed(2)} / ${saved.reprintMinPct}%)`
-      );
+      const patch: WorkspaceSettingsPatch = {
+        pricingRules: next,
+        ...(nextFloorRule ? { floorPriceRule: nextFloorRule } : {}),
+      };
+      const workspaceKey = activeWorkspaceOwnerId || 'offline_user';
+
+      if (!cloudUser || !activeWorkspaceOwnerId) {
+        const saved = savePricingRules(next);
+        const merged = patchWorkspaceSettingsCache(workspaceKey, patch);
+        workspaceSettingsRef.current = merged;
+        setWorkspaceSettings(merged);
+        setPricingRules(saved);
+        showToast(
+          nextFloorRule
+            ? `Saved Pricing & Floor Rules (${saved.askingMultiplierPct}% market · floor ${nextFloorRule.enabled ? `${nextFloorRule.percent}% of ${nextFloorRule.basis}` : 'off'})`
+            : `Saved Pricing Rules (${saved.askingMultiplierPct}% of market · reprint alert ≥ $${saved.reprintMinDollar.toFixed(2)} / ${saved.reprintMinPct}%)`
+        );
+        return;
+      }
+
+      if (!isSelfOwner || activeRole !== 'owner') {
+        showToast('Only the workspace Owner can edit shared Pricing & Floor Rules.', 'warning');
+        return;
+      }
+
+      const previous = workspaceSettingsRef.current;
+      const optimistic = mergeWorkspaceSettingsPatch(previous, patch);
+      workspaceSettingsRef.current = optimistic;
+      setWorkspaceSettings(optimistic);
+      setPricingRules(optimistic.pricingRules);
+      savePricingRules(optimistic.pricingRules);
+      patchWorkspaceSettingsCache(activeWorkspaceOwnerId, patch);
+      setSavingWorkspaceSettings(true);
+      try {
+        await patchWorkspaceSettingsInCloud(activeWorkspaceOwnerId, patch);
+        showToast(
+          nextFloorRule
+            ? `Saved Workspace Pricing & Floor Rules (${optimistic.pricingRules.askingMultiplierPct}% market · floor ${optimistic.floorPriceRule.enabled ? `${optimistic.floorPriceRule.percent}% of ${optimistic.floorPriceRule.basis}` : 'off'})`
+            : `Saved Workspace Pricing Rules (${optimistic.pricingRules.askingMultiplierPct}% of market)`
+        );
+      } catch (err) {
+        workspaceSettingsRef.current = previous;
+        setWorkspaceSettings(previous);
+        setPricingRules(previous.pricingRules);
+        saveWorkspaceSettingsCache(activeWorkspaceOwnerId, previous);
+        showToast(
+          formatUserFriendlyError(err, { action: 'Saving pricing & floor rules' }) ||
+            'Could not save workspace pricing rules.',
+          'error'
+        );
+      } finally {
+        setSavingWorkspaceSettings(false);
+      }
     },
-    [guardWriteWhileOffline, showToast]
+    [
+      guardWriteWhileOffline,
+      cloudUser,
+      activeWorkspaceOwnerId,
+      isSelfOwner,
+      activeRole,
+      showToast,
+    ]
+  );
+
+  const handleUpdateTradeInSettings = useCallback(
+    async (next: TradeInSettings) => {
+      if (!guardWriteWhileOffline()) return;
+      const workspaceKey = activeWorkspaceOwnerId || 'offline_user';
+      const patch: WorkspaceSettingsPatch = { tradeInSettings: next };
+
+      if (!cloudUser || !activeWorkspaceOwnerId) {
+        saveTradeInSettings(workspaceKey, next);
+        const merged = patchWorkspaceSettingsCache(workspaceKey, patch);
+        workspaceSettingsRef.current = merged;
+        setWorkspaceSettings(merged);
+        return;
+      }
+
+      if (!isSelfOwner || activeRole !== 'owner') {
+        showToast('Only the workspace Owner can edit shared trade-in percentages.', 'warning');
+        return;
+      }
+
+      const previous = workspaceSettingsRef.current;
+      const optimistic = mergeWorkspaceSettingsPatch(previous, patch);
+      workspaceSettingsRef.current = optimistic;
+      setWorkspaceSettings(optimistic);
+      saveTradeInSettings(workspaceKey, optimistic.tradeInSettings);
+      patchWorkspaceSettingsCache(activeWorkspaceOwnerId, patch);
+      try {
+        await patchWorkspaceSettingsInCloud(activeWorkspaceOwnerId, patch);
+      } catch (err) {
+        workspaceSettingsRef.current = previous;
+        setWorkspaceSettings(previous);
+        saveWorkspaceSettingsCache(activeWorkspaceOwnerId, previous);
+        showToast(
+          formatUserFriendlyError(err, { action: 'Saving trade-in settings' }) ||
+            'Could not save workspace trade-in settings.',
+          'error'
+        );
+      }
+    },
+    [guardWriteWhileOffline, cloudUser, activeWorkspaceOwnerId, isSelfOwner, activeRole, showToast]
   );
 
   const handleSaveSetMappings = useCallback(
@@ -5325,6 +5503,7 @@ export default function App() {
     ): Promise<SessionSale | null> => {
       if (!ensureCardMutationAllowed()) return null;
       const snapshot: CardRecord = { ...card };
+      const priorSaleFields = captureSaleFieldPriorState(card);
       const { txnId, txnDate, txnSeq, persistedInCloud } = await mintNextTxnId();
       const noteParts = [paymentMethod ? `[${paymentMethod}]` : null, note?.trim() || null].filter(
         Boolean
@@ -5379,16 +5558,38 @@ export default function App() {
       );
       retireProposalsForIneligibleCards([updated]);
 
+      const timestamp = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
       const saleRecord: SessionSale = {
         cardId: card.id,
         cardName: card.name,
         soldPrice: price,
-        timestamp: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+        timestamp,
         previousCardSnapshot: snapshot,
         txnId,
         paymentMethod,
       };
       setSessionSales((prev) => [saleRecord, ...prev]);
+
+      // Stage 1A.3: Persist field-level last sale undo on device so Undo survives page reload
+      const persistedUndo: PersistedLastSaleUndo = {
+        txnId,
+        cardId: card.id,
+        cardName: card.name,
+        soldPrice: price,
+        paymentMethod,
+        timestamp,
+        soldAtIso: new Date().toISOString(),
+        items: [
+          {
+            cardId: card.id,
+            cardName: card.name,
+            soldPrice: price,
+            priorSaleFields,
+          },
+        ],
+      };
+      setLastSaleUndo(persistedUndo);
+      savePersistedLastSaleUndo(activeWorkspaceOwnerId || 'offline_user', persistedUndo);
 
       showToast(
         `Sold ${card.id} for ${formatCurrency(price)}${paymentMethod ? ` (${paymentMethod})` : ''}`
@@ -5410,6 +5611,7 @@ export default function App() {
       showToast,
       pushNotification,
       syncCardUpdatesWithPending,
+      activeWorkspaceOwnerId,
     ]
   );
 
@@ -5431,11 +5633,13 @@ export default function App() {
       const combinedNote = noteParts.join(' · ');
 
       const bundleItems: SessionSaleItem[] = [];
+      const persistedItems: PersistedLastSaleUndo['items'] = [];
       const updatedById = new Map<string, CardRecord>();
       let totalPrice = 0;
 
       for (const item of items) {
         const snapshot: CardRecord = { ...item.card };
+        const priorSaleFields = captureSaleFieldPriorState(item.card);
         const roundedPrice = Math.round(item.soldPrice * 100) / 100;
         totalPrice += roundedPrice;
         const updatedCard: CardRecord = {
@@ -5454,6 +5658,12 @@ export default function App() {
           cardName: item.card.name,
           soldPrice: roundedPrice,
           previousCardSnapshot: snapshot,
+        });
+        persistedItems.push({
+          cardId: item.card.id,
+          cardName: item.card.name,
+          soldPrice: roundedPrice,
+          priorSaleFields,
         });
       }
 
@@ -5502,12 +5712,13 @@ export default function App() {
         bundleItems.length === 1
           ? first.cardName
           : `${bundleItems.length}-Card Bundle (${first.cardName} + ${bundleItems.length - 1} more)`;
+      const timestamp = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
       const saleRecord: SessionSale = {
         cardId: bundleItems.length === 1 ? first.cardId : txnId,
         cardName: summaryName,
         soldPrice: totalPrice,
-        timestamp: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+        timestamp,
         previousCardSnapshot: first.previousCardSnapshot,
         txnId,
         paymentMethod,
@@ -5515,6 +5726,21 @@ export default function App() {
       };
 
       setSessionSales((prev) => [saleRecord, ...prev]);
+
+      // Stage 1A.3: Persist field-level last sale undo on device
+      const persistedUndo: PersistedLastSaleUndo = {
+        txnId,
+        cardId: bundleItems.length === 1 ? first.cardId : txnId,
+        cardName: summaryName,
+        soldPrice: totalPrice,
+        paymentMethod,
+        timestamp,
+        soldAtIso: new Date().toISOString(),
+        items: persistedItems,
+      };
+      setLastSaleUndo(persistedUndo);
+      savePersistedLastSaleUndo(activeWorkspaceOwnerId || 'offline_user', persistedUndo);
+
       showToast(
         `Sold ${bundleItems.length} ${bundleItems.length === 1 ? 'card' : 'cards'} (${txnId}) for ${formatCurrency(totalPrice)} via ${paymentMethod}`
       );
@@ -5534,12 +5760,68 @@ export default function App() {
       showToast,
       pushNotification,
       syncCardUpdatesWithPending,
+      activeWorkspaceOwnerId,
+    ]
+  );
+
+  const executeFieldScopedUndoRecord = useCallback(
+    (record: PersistedLastSaleUndo) => {
+      if (!ensureCardMutationAllowed()) return false;
+      const currentCards = catalogRef.current?.cards ?? [];
+      const { restoredCards, skippedCardIds } = applyFieldScopedSaleUndoBatch(currentCards, record);
+
+      if (restoredCards.length === 0) {
+        showToast(
+          'This sale can no longer be undone because the card status or transaction has changed.',
+          'warning'
+        );
+        return false;
+      }
+
+      const restoredById = new Map(restoredCards.map((c) => [c.id, c]));
+      updateCatalog(
+        (prev) => ({
+          ...prev,
+          cards: prev.cards.map((c) => restoredById.get(c.id) ?? c),
+        }),
+        { immediate: true }
+      );
+      syncCardUpdatesWithPending(restoredCards);
+
+      setSessionSales((prev) =>
+        prev.filter((s) =>
+          record.txnId ? s.txnId !== record.txnId : s.cardId !== record.cardId
+        )
+      );
+
+      if (lastSaleUndo?.txnId === record.txnId) {
+        setLastSaleUndo(null);
+        clearPersistedLastSaleUndo(activeWorkspaceOwnerId || 'offline_user');
+      }
+
+      const skippedSuffix =
+        skippedCardIds.length > 0
+          ? ` (${skippedCardIds.length} skipped because status or transaction changed)`
+          : '';
+      showToast(
+        restoredCards.length === 1
+          ? `Restored ${restoredCards[0].id} to ${restoredCards[0].status === 'on_hold' ? 'on hold' : 'in stock'}${skippedSuffix}`
+          : `Restored ${restoredCards.length} cards from ${record.txnId} to in stock${skippedSuffix}`
+      );
+      return true;
+    },
+    [
+      ensureCardMutationAllowed,
+      updateCatalog,
+      syncCardUpdatesWithPending,
+      lastSaleUndo,
+      activeWorkspaceOwnerId,
+      showToast,
     ]
   );
 
   const handleUndoSale = useCallback(
     (sale: SessionSale) => {
-      if (!ensureCardMutationAllowed()) return;
       const itemsToRestore: SessionSaleItem[] =
         sale.bundleItems && sale.bundleItems.length > 0
           ? sale.bundleItems
@@ -5551,32 +5833,36 @@ export default function App() {
                 previousCardSnapshot: sale.previousCardSnapshot,
               },
             ];
-      const restoreMap = new Map(
-        itemsToRestore.map((item) => [item.cardId, item.previousCardSnapshot])
-      );
-      const restoreList = itemsToRestore.map((item) => item.previousCardSnapshot);
-
-      updateCatalog(
-        (prev) => ({
-          ...prev,
-          cards: prev.cards.map((c) => restoreMap.get(c.id) ?? c),
-        }),
-        { immediate: true }
-      );
-      syncCardUpdatesWithPending(restoreList);
-      setSessionSales((prev) =>
-        prev.filter((s) =>
-          sale.txnId ? s.txnId !== sale.txnId : s.cardId !== sale.cardId
-        )
-      );
-      showToast(
-        restoreList.length === 1
-          ? `Restored ${restoreList[0].id} to in stock`
-          : `Restored ${restoreList.length} cards from ${sale.txnId || 'bundle'} to in stock`
-      );
+      const txnId = sale.txnId || sale.previousCardSnapshot.sold_txn || '';
+      const record: PersistedLastSaleUndo = {
+        txnId,
+        cardId: sale.cardId,
+        cardName: sale.cardName,
+        soldPrice: sale.soldPrice,
+        paymentMethod: sale.paymentMethod,
+        timestamp: sale.timestamp,
+        soldAtIso: new Date().toISOString(),
+        items: itemsToRestore.map((item) => ({
+          cardId: item.cardId,
+          cardName: item.cardName,
+          soldPrice: item.soldPrice,
+          priorSaleFields: captureSaleFieldPriorState(item.previousCardSnapshot),
+        })),
+      };
+      executeFieldScopedUndoRecord(record);
     },
-    [ensureCardMutationAllowed, updateCatalog, showToast, syncCardUpdatesWithPending]
+    [executeFieldScopedUndoRecord]
   );
+
+  const handleUndoLastSale = useCallback(() => {
+    if (!lastSaleUndo) return;
+    executeFieldScopedUndoRecord(lastSaleUndo);
+  }, [lastSaleUndo, executeFieldScopedUndoRecord]);
+
+  const handleDismissLastSaleUndo = useCallback(() => {
+    setLastSaleUndo(null);
+    clearPersistedLastSaleUndo(activeWorkspaceOwnerId || 'offline_user');
+  }, [activeWorkspaceOwnerId]);
 
   const handleReleaseHold = useCallback(
     (card: CardRecord) => {
@@ -5783,12 +6069,20 @@ export default function App() {
     []
   );
 
+  const canEditWorkspaceRules = !cloudUser || (isSelfOwner && activeRole === 'owner');
+  const workspaceRulesReadOnlyReason = canEditWorkspaceRules
+    ? null
+    : 'Shared workspace Pricing & Floor Rules are managed by the workspace Owner.';
+
   const navItems: Array<{
     id: ActiveView;
     label: string;
     mobileLabel: string;
     icon: typeof LayoutGrid;
   }> = [
+    ...(workspaceSettings.tableViewEnabled
+      ? [{ id: 'table' as ActiveView, label: 'Table', mobileLabel: 'Table', icon: Store }]
+      : []),
     { id: 'catalog', label: 'Catalog', mobileLabel: 'Catalog', icon: LayoutGrid },
     { id: 'workbench', label: 'Workbench', mobileLabel: 'Bench', icon: Wrench },
     { id: 'sell', label: 'Sell', mobileLabel: 'Sell', icon: QrCode },
@@ -5939,6 +6233,7 @@ export default function App() {
               )}
               readOnlyOffline={offlineReadOnly}
               onToggleTableView={handleToggleTableView}
+              onOpenPricingRules={() => setWorkspacePricingModalOpen(true)}
               onSignIn={handleCloudSignIn}
               onSignOut={handleCloudSignOut}
               onPushLocalToCloud={handlePushLocalToCloud}
@@ -6472,6 +6767,34 @@ export default function App() {
               />
             )}
 
+            {activeView === 'table' && workspaceSettings.tableViewEnabled && (
+              <TableView
+                cards={catalog.cards}
+                verifications={cardVerifications}
+                customPhotos={customCardPhotos}
+                floorPriceRule={workspaceSettings.floorPriceRule}
+                lastSaleUndo={lastSaleUndo}
+                readOnlyOffline={offlineReadOnly}
+                canEditFloorRules={canEditWorkspaceRules}
+                canViewWorkbench={true}
+                canAddCards={true}
+                canManageLabels={true}
+                canViewReports={permissions.canViewReports}
+                onQuickSell={handleQuickSell}
+                onUndoLastSale={handleUndoLastSale}
+                onDismissLastSaleUndo={handleDismissLastSaleUndo}
+                onUpdateCard={handleUpdateCard}
+                onReleaseHold={handleReleaseHold}
+                onOpenFullDetail={setSelectedCardId}
+                onOpenInSellFlow={(cardId) => {
+                  if (cardId) setSellInitialCardId(cardId);
+                  setActiveView('sell');
+                }}
+                onNavigateDesk={(view) => setActiveView(view)}
+                onOpenPricingRules={() => setWorkspacePricingModalOpen(true)}
+              />
+            )}
+
             {activeView === 'workbench' && (
               <WorkbenchView
                 cards={catalog.cards}
@@ -6515,7 +6838,9 @@ export default function App() {
                 onBulkApproveSafeProposals={handleBulkApproveSafeProposals}
                 onOpenLabels={() => setActiveView('labels')}
                 pricingRules={pricingRules}
+                floorPriceRule={workspaceSettings.floorPriceRule}
                 canEditPricingRules={permissions.canEditPricingRules}
+                pricingRulesReadOnlyReason={workspaceRulesReadOnlyReason}
                 onUpdatePricingRules={handleUpdatePricingRules}
                 readOnlyOffline={offlineReadOnly}
               />
@@ -6527,6 +6852,12 @@ export default function App() {
                 cards={catalog.cards}
                 setMappings={setMappings}
                 pricingRules={pricingRules}
+                floorPriceRule={workspaceSettings.floorPriceRule}
+                workspaceTradeInSettings={workspaceSettings.tradeInSettings}
+                canEditWorkspaceTradeSettings={canEditWorkspaceRules}
+                onUpdateWorkspaceTradeInSettings={handleUpdateTradeInSettings}
+                initialCardId={sellInitialCardId}
+                onInitialCardHandled={() => setSellInitialCardId(null)}
                 sessionSales={sessionSales}
                 onQuickSell={handleQuickSell}
                 onSellBundle={handleSellBundle}
@@ -6626,53 +6957,59 @@ export default function App() {
         </footer>
       )}
 
-      {/* Mobile Bottom Tab Bar — Thumb-Zone Ergonomics (<15% Sticky Height Combined) */}
-      <nav
-        aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 backdrop-blur-md border-t border-[var(--pm-border)] pb-safe print:hidden"
-        style={{ backgroundColor: 'var(--pm-header-bg)' }}
-      >
-        <div
-          className={`grid ${
-            navItems.length === 6 ? 'grid-cols-6' : 'grid-cols-7'
-          } items-center h-16`}
+      {/* Mobile Bottom Tab Bar — hidden on Table view so Table's calm 4-item bottom nav owns the thumb zone */}
+      {activeView !== 'table' && (
+        <nav
+          aria-label="Mobile navigation"
+          className="md:hidden fixed bottom-0 left-0 right-0 z-40 backdrop-blur-md border-t border-[var(--pm-border)] pb-safe print:hidden"
+          style={{ backgroundColor: 'var(--pm-header-bg)' }}
         >
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeView === item.id;
-            const showDot =
-              (item.id === 'workbench' && workbenchAlerts.totalBadgeCount > 0) ||
-              (item.id === 'labels' && workbenchAlerts.pendingPriceIds.size > 0);
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveView(item.id)}
-                className={`relative min-h-[48px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-                  active
-                    ? item.id === 'sell'
-                      ? 'text-[var(--pm-accent)]'
-                      : 'text-[var(--pm-ink)]'
-                    : 'text-[var(--pm-ink-muted)]'
-                }`}
-              >
-                <span className="relative">
-                  <Icon className="w-5 h-5" strokeWidth={active ? 2.4 : 1.9} />
-                  {showDot && (
-                    <span
-                      aria-hidden="true"
-                      className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-[var(--pm-accent)]"
-                    />
-                  )}
-                </span>
-                <span className={`text-[9.5px] tracking-tight ${active ? 'font-bold' : 'font-medium'}`}>
-                  {item.mobileLabel}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+          <div
+            className={`grid ${
+              navItems.length >= 8
+                ? 'grid-cols-8'
+                : navItems.length === 6
+                  ? 'grid-cols-6'
+                  : 'grid-cols-7'
+            } items-center h-16`}
+          >
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeView === item.id;
+              const showDot =
+                (item.id === 'workbench' && workbenchAlerts.totalBadgeCount > 0) ||
+                (item.id === 'labels' && workbenchAlerts.pendingPriceIds.size > 0);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveView(item.id)}
+                  className={`relative min-h-[48px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                    active
+                      ? item.id === 'sell'
+                        ? 'text-[var(--pm-accent)]'
+                        : 'text-[var(--pm-ink)]'
+                      : 'text-[var(--pm-ink-muted)]'
+                  }`}
+                >
+                  <span className="relative">
+                    <Icon className="w-5 h-5" strokeWidth={active ? 2.4 : 1.9} />
+                    {showDot && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-[var(--pm-accent)]"
+                      />
+                    )}
+                  </span>
+                  <span className={`text-[9.5px] tracking-tight ${active ? 'font-bold' : 'font-medium'}`}>
+                    {item.mobileLabel}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      )}
 
       {/* Modals & Drawers (eagerly bundled so offline taps never trigger dynamic chunk fetches) */}
       <>
@@ -6701,6 +7038,18 @@ export default function App() {
             onSendToWorkbench={handleSendToWorkbench}
             onClose={() => setPreviewCard(null)}
             onOpenDetail={setSelectedCardId}
+          />
+        )}
+
+        {workspacePricingModalOpen && (
+          <PricingRulesModal
+            rules={pricingRules}
+            floorPriceRule={workspaceSettings.floorPriceRule}
+            readOnlyReason={workspaceRulesReadOnlyReason}
+            onSave={(nextRules, nextFloorRule) => {
+              void handleUpdatePricingRules(nextRules, nextFloorRule);
+            }}
+            onClose={() => setWorkspacePricingModalOpen(false)}
           />
         )}
 

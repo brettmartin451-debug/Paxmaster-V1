@@ -43,15 +43,24 @@ import { verifyCardViaServer } from '../utils/cardVerification';
 
 import QrCameraScannerModal from './QrCameraScannerModal';
 import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
-
-const PAYMENT_METHODS: PaymentMethod[] = ['Cash', 'Venmo', 'Zelle', 'Card', 'Trade'];
+import { PAYMENT_METHODS } from '../utils/paymentMethods';
+import { DEFAULT_FLOOR_PRICE_RULE, type FloorPriceRule } from '../utils/workspaceSettings';
+import {
+  computeBundleFloorPrice,
+  computeCardFloorPrice,
+  formatAskAndFloorLine,
+  formatCompactDollar,
+  getEffectiveAskingPrice,
+  isPriceBelowFloor,
+  toFloorPriceCardInput,
+} from '../utils/floorPrice';
 
 export interface BundleSellItemInput {
   card: CardRecord;
   soldPrice: number;
 }
 
-interface ZeroValueConfirmation {
+interface SaleConfirmationDialog {
   title: string;
   description: string;
   confirmLabel: string;
@@ -63,7 +72,13 @@ interface SellModeViewProps {
   cards: CardRecord[];
   setMappings: SetMappingMap;
   pricingRules: PricingRules;
+  floorPriceRule?: FloorPriceRule;
+  workspaceTradeInSettings?: TradeInSettings;
+  canEditWorkspaceTradeSettings?: boolean;
+  onUpdateWorkspaceTradeInSettings?: (next: TradeInSettings) => void;
   sessionSales: SessionSale[];
+  initialCardId?: string | null;
+  onInitialCardHandled?: () => void;
   onQuickSell: (
     card: CardRecord,
     price: number,
@@ -125,7 +140,13 @@ export default function SellModeView({
   cards,
   setMappings,
   pricingRules,
+  floorPriceRule = DEFAULT_FLOOR_PRICE_RULE,
+  workspaceTradeInSettings,
+  canEditWorkspaceTradeSettings = true,
+  onUpdateWorkspaceTradeInSettings,
   sessionSales,
+  initialCardId,
+  onInitialCardHandled,
   onQuickSell,
   onSellBundle,
   onUndoSale,
@@ -146,7 +167,7 @@ export default function SellModeView({
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [saleSubmitting, setSaleSubmitting] = useState(false);
-  const [zeroValueConfirm, setZeroValueConfirm] = useState<ZeroValueConfirmation | null>(null);
+  const [zeroValueConfirm, setZeroValueConfirm] = useState<SaleConfirmationDialog | null>(null);
 
   // Multi-card cart state
   const [cartCardIds, setCartCardIds] = useState<string[]>([]);
@@ -154,9 +175,9 @@ export default function SellModeView({
   const [bundleTotalEdited, setBundleTotalEdited] = useState(false);
   const [bundleNote, setBundleNote] = useState('');
 
-  // Trade-in calculator state (mode + percentages persisted per workspace)
-  const [tradeSettings, setTradeSettings] = useState<TradeInSettings>(() =>
-    loadTradeInSettings(workspaceKey)
+  // Trade-in calculator state (workspace-shared via meta/settings, cached locally)
+  const [tradeSettings, setTradeSettings] = useState<TradeInSettings>(
+    () => workspaceTradeInSettings ?? loadTradeInSettings(workspaceKey)
   );
   const { tradeMode, cashPct, creditPct } = tradeSettings;
   const activeOfferPct = tradeMode === 'cash' ? cashPct : creditPct;
@@ -173,6 +194,14 @@ export default function SellModeView({
   const [tradeLookupLoading, setTradeLookupLoading] = useState(false);
   const [tradeLookupMsg, setTradeLookupMsg] = useState<string | null>(null);
   const [tradeIntakeBanner, setTradeIntakeBanner] = useState<string | null>(null);
+
+  // Stage 1A.1: Accept pre-selected card from Table Card Sheet -> existing Sell flow
+  useEffect(() => {
+    if (!initialCardId) return;
+    setSubTab('checkout');
+    setRawInput(initialCardId);
+    onInitialCardHandled?.();
+  }, [initialCardId, onInitialCardHandled]);
 
   // Report #23 #5: Inform App when the Sell cart or trade-in list has unsaved items
   // so applying a waiting Service Worker update warns before reloading.
@@ -193,34 +222,53 @@ export default function SellModeView({
   const tradeSettingsRef = useRef<TradeInSettings>(tradeSettings);
   tradeSettingsRef.current = tradeSettings;
 
-  // Re-hydrate Trade-In settings whenever the active workspace changes
+  // Stage 1A.5: Hydrate Trade-In settings from shared workspaceSettings whenever synced/changed
   useEffect(() => {
-    const loaded = loadTradeInSettings(workspaceKey);
+    const loaded = workspaceTradeInSettings ?? loadTradeInSettings(workspaceKey);
     tradeSettingsRef.current = loaded;
     setTradeSettings(loaded);
     setPctDraftStr(String(loaded.tradeMode === 'cash' ? loaded.cashPct : loaded.creditPct));
-  }, [workspaceKey]);
+  }, [
+    workspaceKey,
+    workspaceTradeInSettings?.tradeMode,
+    workspaceTradeInSettings?.cashPct,
+    workspaceTradeInSettings?.creditPct,
+  ]);
+
+  const persistTradeSettings = useCallback(
+    (next: TradeInSettings) => {
+      const saved = saveTradeInSettings(workspaceKey, next);
+      tradeSettingsRef.current = saved;
+      setTradeSettings(saved);
+      if (canEditWorkspaceTradeSettings && !readOnlyOffline && onUpdateWorkspaceTradeInSettings) {
+        onUpdateWorkspaceTradeInSettings(saved);
+      }
+      return saved;
+    },
+    [
+      workspaceKey,
+      canEditWorkspaceTradeSettings,
+      readOnlyOffline,
+      onUpdateWorkspaceTradeInSettings,
+    ]
+  );
 
   const updateTradeSettings = useCallback(
     (updater: (prev: TradeInSettings) => TradeInSettings) => {
-      const next = saveTradeInSettings(workspaceKey, updater(tradeSettingsRef.current));
-      tradeSettingsRef.current = next;
-      setTradeSettings(next);
+      persistTradeSettings(updater(tradeSettingsRef.current));
     },
-    [workspaceKey]
+    [persistTradeSettings]
   );
 
   const switchTradeMode = useCallback(
     (nextMode: TradeInPayoutMode) => {
-      const next = saveTradeInSettings(workspaceKey, {
+      const next = persistTradeSettings({
         ...tradeSettingsRef.current,
         tradeMode: nextMode,
       });
-      tradeSettingsRef.current = next;
-      setTradeSettings(next);
       setPctDraftStr(String(nextMode === 'cash' ? next.cashPct : next.creditPct));
     },
-    [workspaceKey]
+    [persistTradeSettings]
   );
 
   const handlePctInputChange = (raw: string) => {
@@ -458,6 +506,18 @@ export default function SellModeView({
       return;
     }
 
+    // Stage 1A.2: Selling below floor = warning, then confirm (never a hard block).
+    const cardFloor = computeCardFloorPrice(toFloorPriceCardInput(targetCard), floorPriceRule);
+    if (isPriceBelowFloor(finalPrice, cardFloor)) {
+      setZeroValueConfirm({
+        title: `Below floor price (${formatCompactDollar(cardFloor!)})`,
+        description: `Selling ${targetCard.name} for ${formatCurrency(finalPrice)} (${paymentMethod}) is below the workspace OK-to price of ${formatCompactDollar(cardFloor!)}. Confirm to complete this sale anyway.`,
+        confirmLabel: `Sell for ${formatCurrency(finalPrice)}`,
+        onConfirm: () => executeQuickSell(targetCard, finalPrice),
+      });
+      return;
+    }
+
     void executeQuickSell(targetCard, finalPrice);
   };
 
@@ -515,6 +575,22 @@ export default function SellModeView({
       });
       return;
     }
+
+    // Stage 1A.2: Bundle floor = sum of cards' floors; warn then confirm (never hard block).
+    const bundleFloor = computeBundleFloorPrice(
+      cartCards.map((c) => toFloorPriceCardInput(c)),
+      floorPriceRule
+    );
+    if (isPriceBelowFloor(effectiveBundleTotal, bundleFloor)) {
+      setZeroValueConfirm({
+        title: `Bundle total below floor (${formatCompactDollar(bundleFloor!)})`,
+        description: `Selling ${cartCards.length} ${cartCards.length === 1 ? 'card' : 'cards'} for ${formatCurrency(effectiveBundleTotal)} (${paymentMethod}) is below the bundle OK-to total of ${formatCompactDollar(bundleFloor!)}. Confirm to complete this sale anyway.`,
+        confirmLabel: `Complete Sale (${formatCurrency(effectiveBundleTotal)})`,
+        onConfirm: () => executeCheckoutBundle(),
+      });
+      return;
+    }
+
     void executeCheckoutBundle();
   };
 
@@ -978,6 +1054,22 @@ export default function SellModeView({
                   <p className="font-mono text-3xl sm:text-4xl font-extrabold text-[var(--pm-accent)] tabular-nums">
                     {formatCurrency(matchedCard.asking_price ?? matchedCard.market)}
                   </p>
+                  {(() => {
+                    const askVal = getEffectiveAskingPrice(toFloorPriceCardInput(matchedCard));
+                    const floorVal = computeCardFloorPrice(
+                      toFloorPriceCardInput(matchedCard),
+                      floorPriceRule
+                    );
+                    const askFloorLine = formatAskAndFloorLine(askVal, floorVal);
+                    return floorVal !== null && askFloorLine ? (
+                      <p
+                        data-testid="sell-card-floor-line"
+                        className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 font-mono tabular-nums mt-0.5"
+                      >
+                        {askFloorLine}
+                      </p>
+                    ) : null;
+                  })()}
                   <p className="text-xs text-[var(--pm-ink-muted)] font-mono tabular-nums mt-0.5">
                     Market {formatCurrency(matchedCard.market)}
                   </p>
@@ -1169,11 +1261,27 @@ export default function SellModeView({
                       {cartCards.length === 1 ? 'card' : 'cards'})
                     </h2>
                     <p className="text-xs text-[var(--pm-ink-muted)]">
-                      Asking sum{' '}
-                      <span className="font-mono font-semibold text-[var(--pm-ink)]">
-                        {formatCurrency(cartAskingSum)}
-                      </span>{' '}
-                      · Negotiated lot price splits proportionally to the penny.
+                      {(() => {
+                        const bundleFloor = computeBundleFloorPrice(
+                          cartCards.map((c) => toFloorPriceCardInput(c)),
+                          floorPriceRule
+                        );
+                        const summary = formatAskAndFloorLine(
+                          cartAskingSum > 0 ? cartAskingSum : null,
+                          bundleFloor
+                        );
+                        return (
+                          <>
+                            <span
+                              data-testid="sell-bundle-floor-line"
+                              className="font-mono font-semibold text-[var(--pm-ink)] tabular-nums"
+                            >
+                              {summary || `Asking sum ${formatCurrency(cartAskingSum)}`}
+                            </span>{' '}
+                            · Negotiated lot price splits proportionally to the penny.
+                          </>
+                        );
+                      })()}
                     </p>
                   </div>
                 </div>

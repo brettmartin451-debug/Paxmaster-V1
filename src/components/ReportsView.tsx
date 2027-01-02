@@ -35,6 +35,11 @@ import {
   saveReportsPreferences,
 } from '../utils/reportsAnalytics';
 import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
+import {
+  PAYMENT_METHODS,
+  parsePaymentMethodFromNote,
+  type PaymentMethod,
+} from '../utils/paymentMethods';
 
 interface ReportsViewProps {
   cards: CardRecord[];
@@ -60,6 +65,8 @@ export default function ReportsView({
   // Default Sold range to All Time (no hardcoded user-specific calendar date)
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
+  const [paymentFilter, setPaymentFilter] = useState<'all' | PaymentMethod>('all');
+  const [confirmReleaseHoldId, setConfirmReleaseHoldId] = useState<string | null>(null);
 
   // Persist Aging view preferences across tab switches and page reloads
   const [initialPrefs] = useState(() => loadReportsPreferences());
@@ -89,12 +96,24 @@ export default function ReportsView({
     [cards, startDate, endDate]
   );
   const {
-    soldInRange,
+    soldInRange: soldInDateRange,
     excludedDatelessSoldCards,
     excludedDatelessRevenue,
     unlocatedIncludedCount: unlocatedSoldCount,
-    totals: soldTotals,
+    totals: dateRangeSoldTotals,
   } = soldReport;
+
+  const soldInRange = useMemo(() => {
+    if (paymentFilter === 'all') return soldInDateRange;
+    return soldInDateRange.filter(
+      (c) => parsePaymentMethodFromNote(c.sold_note) === paymentFilter
+    );
+  }, [soldInDateRange, paymentFilter]);
+
+  const soldTotals = useMemo(() => {
+    if (paymentFilter === 'all') return dateRangeSoldTotals;
+    return computeSoldReport(soldInRange, '', '').totals;
+  }, [paymentFilter, dateRangeSoldTotals, soldInRange]);
 
   // 3. Current Holds (includes unlocated holds)
   const holdCards = useMemo(() => cards.filter((c) => c.status === 'on_hold'), [cards]);
@@ -438,6 +457,19 @@ export default function ReportsView({
                 onChange={(e) => setEndDate(e.target.value)}
                 className="h-10 px-2.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-xs text-[var(--pm-ink)]"
               />
+              <select
+                aria-label="Filter sold ledger by payment method"
+                value={paymentFilter}
+                onChange={(e) => setPaymentFilter(e.target.value as 'all' | PaymentMethod)}
+                className="h-10 px-2.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-xs font-semibold text-[var(--pm-ink)]"
+              >
+                <option value="all">All Payments</option>
+                {PAYMENT_METHODS.map((pm) => (
+                  <option key={pm} value={pm}>
+                    {pm}
+                  </option>
+                ))}
+              </select>
               <button
                 type="button"
                 disabled={soldInRange.length === 0}
@@ -592,6 +624,12 @@ export default function ReportsView({
                         </span>
                       )}
                       {card.sold_txn && <span className="font-mono">· {card.sold_txn}</span>}
+                      {(() => {
+                        const parsedPm = parsePaymentMethodFromNote(card.sold_note);
+                        return parsedPm ? (
+                          <span className="font-semibold text-[var(--pm-ink)]">· {parsedPm}</span>
+                        ) : null;
+                      })()}
                       {card.sold_note && (
                         <span className="truncate max-w-md">· {card.sold_note}</span>
                       )}
@@ -686,16 +724,39 @@ export default function ReportsView({
                         .join(' · ') || `${card.set} · ${formatCurrency(card.asking_price)}`}
                     </p>
                   </button>
-                  <button
-                    type="button"
-                    disabled={readOnlyOffline}
-                    title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
-                    onClick={() => onReleaseHold(card)}
-                    className="min-h-[40px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-[var(--pm-ink)] flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-                  >
-                    <PlayCircle className="w-3.5 h-3.5" />
-                    Release
-                  </button>
+                  {confirmReleaseHoldId === card.id ? (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={readOnlyOffline}
+                        onClick={() => {
+                          setConfirmReleaseHoldId(null);
+                          onReleaseHold(card);
+                        }}
+                        className="min-h-[40px] px-3 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-45 text-white text-xs font-bold whitespace-nowrap"
+                      >
+                        Confirm Release
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmReleaseHoldId(null)}
+                        className="min-h-[40px] px-2.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-xs font-semibold text-[var(--pm-ink)] whitespace-nowrap"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={readOnlyOffline}
+                      title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+                      onClick={() => setConfirmReleaseHoldId(card.id)}
+                      className="min-h-[40px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-[var(--pm-ink)] flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      <PlayCircle className="w-3.5 h-3.5" />
+                      Release
+                    </button>
+                  )}
                 </div>
               ))}
             </div>

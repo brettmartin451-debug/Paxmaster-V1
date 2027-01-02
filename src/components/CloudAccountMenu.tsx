@@ -41,6 +41,7 @@ interface CloudAccountMenuProps {
   canEditWorkspaceSettings?: boolean;
   readOnlyOffline?: boolean;
   onToggleTableView?: (nextEnabled: boolean) => void;
+  onOpenPricingRules?: () => void;
   onSignIn: () => void;
   onSignOut: () => void;
   onPushLocalToCloud: () => void;
@@ -70,6 +71,7 @@ export default function CloudAccountMenu({
   canEditWorkspaceSettings = false,
   readOnlyOffline = false,
   onToggleTableView,
+  onOpenPricingRules,
   onSignIn,
   onSignOut,
   onPushLocalToCloud,
@@ -402,9 +404,29 @@ export default function CloudAccountMenu({
                     {tableViewSaving
                       ? 'Saving workspace setting...'
                       : tableViewEnabled
-                        ? 'Table View enabled for this workspace (activates in Stage 1)'
+                        ? 'Table View enabled for this workspace.'
                         : 'Off — Desk view only for this workspace.'}
                   </p>
+                  {onOpenPricingRules && (
+                    <button
+                      type="button"
+                      disabled={readOnlyOffline && canEditWorkspaceSettings}
+                      title={
+                        readOnlyOffline && canEditWorkspaceSettings
+                          ? OFFLINE_READ_ONLY_ACTION_MESSAGE
+                          : undefined
+                      }
+                      onClick={() => {
+                        setOpen(false);
+                        onOpenPricingRules();
+                      }}
+                      className="w-full mt-1 min-h-[34px] px-2.5 rounded-lg border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] disabled:opacity-45 text-[11px] font-semibold text-[var(--pm-ink)] transition-colors"
+                    >
+                      {canEditWorkspaceSettings
+                        ? 'Floor & Pricing Rules'
+                        : 'View Floor & Pricing Rules'}
+                    </button>
+                  )}
                 </div>
               )}
             </div>

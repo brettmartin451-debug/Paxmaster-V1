@@ -4618,6 +4618,12 @@ export interface WorkspaceSettingsSnapshotMeta {
   exists: boolean;
   fromCache: boolean;
   failed: boolean;
+  presentFields?: {
+    tableViewEnabled: boolean;
+    floorPriceRule: boolean;
+    tradeInSettings: boolean;
+    pricingRules: boolean;
+  };
 }
 
 /**
@@ -4649,16 +4655,29 @@ export function subscribeWorkspaceSettings(
           exists: false,
           fromCache: snap.metadata.fromCache,
           failed: false,
+          presentFields: {
+            tableViewEnabled: false,
+            floorPriceRule: false,
+            tradeInSettings: false,
+            pricingRules: false,
+          },
         });
         return;
       }
       if (knownDocs.uid === workspaceOwnerId) {
         knownDocs.settingsExists = true;
       }
-      onUpdate(sanitizeWorkspaceSettings(snap.data()), {
+      const rawData = snap.data() as Record<string, unknown>;
+      onUpdate(sanitizeWorkspaceSettings(rawData), {
         exists: true,
         fromCache: snap.metadata.fromCache,
         failed: false,
+        presentFields: {
+          tableViewEnabled: 'tableViewEnabled' in rawData,
+          floorPriceRule: 'floorPriceRule' in rawData,
+          tradeInSettings: 'tradeInSettings' in rawData,
+          pricingRules: 'pricingRules' in rawData,
+        },
       });
     },
     (error) => {

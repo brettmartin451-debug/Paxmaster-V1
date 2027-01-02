@@ -1,3 +1,7 @@
+import { PAYMENT_METHODS, type PaymentMethod } from '../utils/paymentMethods';
+
+export { PAYMENT_METHODS, type PaymentMethod };
+
 export interface PriceHistoryEntry {
   date: string;
   market: number;
@@ -84,6 +88,7 @@ export interface CardPaxCatalog {
 }
 
 export type ActiveView =
+  | 'table'
   | 'catalog'
   | 'workbench'
   | 'sell'
@@ -91,8 +96,6 @@ export type ActiveView =
   | 'labels'
   | 'bulk'
   | 'reports';
-
-export type PaymentMethod = 'Cash' | 'Venmo' | 'Zelle' | 'Card' | 'Trade';
 
 export interface SessionSaleItem {
   cardId: string;
