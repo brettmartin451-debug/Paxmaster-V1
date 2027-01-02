@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   AlertCircle,
@@ -258,20 +258,20 @@ import {
   saveNotifications,
 } from './utils/notifications';
 
-const CardDetailModal = lazy(() => import('./components/CardDetailModal'));
-const CardImagePreviewModal = lazy(() => import('./components/CardImagePreviewModal'));
-const IntakeView = lazy(() => import('./components/IntakeView'));
-const SellModeView = lazy(() => import('./components/SellModeView'));
-const LabelBatchView = lazy(() => import('./components/LabelBatchView'));
-const BulkBoxesView = lazy(() => import('./components/BulkBoxesView'));
-const ReportsView = lazy(() => import('./components/ReportsView'));
-const WorkbenchView = lazy(() => import('./components/WorkbenchView'));
-const PriceRefreshModal = lazy(() => import('./components/PriceRefreshModal'));
-const SetMappingModal = lazy(() => import('./components/SetMappingModal'));
-const ThemeCustomizerModal = lazy(() => import('./components/ThemeCustomizerModal'));
-const OnboardingWizardModal = lazy(() => import('./components/OnboardingWizardModal'));
-const HelpCenterModal = lazy(() => import('./components/HelpCenterModal'));
-const ReleasePublisherModal = lazy(() => import('./components/ReleasePublisherModal'));
+import CardDetailModal from './components/CardDetailModal';
+import CardImagePreviewModal from './components/CardImagePreviewModal';
+import IntakeView from './components/IntakeView';
+import SellModeView from './components/SellModeView';
+import LabelBatchView from './components/LabelBatchView';
+import BulkBoxesView from './components/BulkBoxesView';
+import ReportsView from './components/ReportsView';
+import WorkbenchView from './components/WorkbenchView';
+import PriceRefreshModal from './components/PriceRefreshModal';
+import SetMappingModal from './components/SetMappingModal';
+import ThemeCustomizerModal from './components/ThemeCustomizerModal';
+import OnboardingWizardModal from './components/OnboardingWizardModal';
+import HelpCenterModal from './components/HelpCenterModal';
+import ReleasePublisherModal from './components/ReleasePublisherModal';
 
 const LOCAL_OWNER_UID_KEY = 'cardpax_local_owner_uid_v1';
 const BETA_NOTICE_DISMISSED_KEY = 'paxmaster_beta_notice_dismissed_version_v1';
@@ -1021,8 +1021,13 @@ export default function App() {
       setCloudUser(user);
       if (!user) {
         if (activeWorkspaceUnsubRef.current) {
-          activeWorkspaceUnsubRef.current();
+          const prevUnsub = activeWorkspaceUnsubRef.current;
           activeWorkspaceUnsubRef.current = null;
+          try {
+            prevUnsub();
+          } catch (unsubErr) {
+            console.warn('Ignored workspace unsubscribe error during sign-out:', unsubErr);
+          }
         }
         if (reconnectTimerRef.current !== null) {
           window.clearTimeout(reconnectTimerRef.current);
@@ -1194,8 +1199,13 @@ export default function App() {
 
     const disposeActiveWorkspaceSubscriptions = () => {
       if (activeWorkspaceUnsubRef.current) {
-        activeWorkspaceUnsubRef.current();
+        const prevUnsub = activeWorkspaceUnsubRef.current;
         activeWorkspaceUnsubRef.current = null;
+        try {
+          prevUnsub();
+        } catch (unsubErr) {
+          console.warn('Ignored workspace unsubscribe error during reconnect:', unsubErr);
+        }
       }
     };
 
@@ -5861,12 +5871,12 @@ export default function App() {
         {!loading && Boolean(cloudUser) && Boolean(sharedConnection) && membershipUnverified && (
           <div
             role="status"
-            className="mb-4 rounded-2xl border border-[var(--pm-border)] bg-[var(--pm-surface-soft)] px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[var(--pm-text-muted)] print:hidden"
+            className="mb-4 rounded-2xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[var(--pm-ink-muted)] print:hidden"
           >
             <div className="flex items-start gap-2.5 min-w-0">
               <AlertCircle className="w-4 h-4 text-[var(--pm-accent)] shrink-0 mt-0.5" />
               <div className="min-w-0">
-                <p className="font-semibold text-[var(--pm-text)]">
+                <p className="font-semibold text-[var(--pm-ink)]">
                   Offline — showing saved copy of {sharedConnection?.workspaceName} (
                   {activeRole === 'co_owner' ? 'Co-Owner' : 'Assistant'})
                 </p>
@@ -5880,7 +5890,7 @@ export default function App() {
               type="button"
               disabled={reconnectingCloud}
               onClick={() => triggerCloudReconnect({ manual: true })}
-              className="min-h-[34px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-bg)] text-[var(--pm-text)] font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors disabled:opacity-60"
+              className="min-h-[34px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-hover)] text-[var(--pm-ink)] font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors disabled:opacity-60"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${reconnectingCloud ? 'animate-spin' : ''}`} />
               {reconnectingCloud ? 'Checking...' : 'Retry'}
@@ -6051,14 +6061,7 @@ export default function App() {
             </div>
           </div>
         ) : (
-          <Suspense
-            fallback={
-              <div className="pm-card border rounded-2xl p-8 space-y-4">
-                <div className="h-6 w-44 bg-[var(--pm-surface-muted)] rounded-lg animate-pulse" />
-                <div className="h-56 bg-[var(--pm-surface-muted)] rounded-xl animate-pulse" />
-              </div>
-            }
-          >
+          <>
             {activeView === 'catalog' && (
               <CatalogView
                 cards={catalog.cards}
@@ -6198,7 +6201,7 @@ export default function App() {
                 onOpenBulkBoxes={() => setActiveView('bulk')}
               />
             )}
-          </Suspense>
+          </>
         )}
       </main>
 
@@ -6281,8 +6284,8 @@ export default function App() {
         </div>
       </nav>
 
-      {/* On-Demand Modals & Drawers (Code-Split) */}
-      <Suspense fallback={null}>
+      {/* Modals & Drawers (eagerly bundled so offline taps never trigger dynamic chunk fetches) */}
+      <>
         {selectedCard && (
           <CardDetailModal
             card={selectedCard}
@@ -6439,7 +6442,7 @@ export default function App() {
             }}
           />
         )}
-      </Suspense>
+      </>
 
       {/* Force Sign-Out Update Modal (shown after admin pushes a force sign-out release) */}
       <ForceLogoutModal

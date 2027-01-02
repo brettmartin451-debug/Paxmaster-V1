@@ -18,6 +18,7 @@ import {
   type PendingCardMutation,
 } from '../src/utils/pendingCardSync.ts';
 import type { CardRecord } from '../src/types/catalog.ts';
+import { formatUserFriendlyError } from '../src/utils/userErrors.ts';
 
 function makeCard(id: string, overrides: Partial<CardRecord> = {}): CardRecord {
   return {
@@ -342,9 +343,15 @@ test('Stage 0B: source invariants — queue-first, non-stacking reconnect listen
   assert.match(cloudSyncSource, /classifyMembershipSnapshot/);
   assert.match(cloudSyncSource, /classifyMembershipError/);
 
-  // 3. Reconnect must dispose previous subscriptions before attaching new ones (no listener stacking)
-  assert.match(appSource, /disposeActiveWorkspaceSubscriptions\(\);\s*sharedMetaDeliveredRef\.current = false;\s*activeWorkspaceUnsubRef\.current = subscribeToCloudWorkspace\(/);
-  assert.match(appSource, /const disposeActiveWorkspaceSubscriptions = \(\) => \{[\s\S]*?activeWorkspaceUnsubRef\.current\(\);[\s\S]*?activeWorkspaceUnsubRef\.current = null;/);
+  // 3. Reconnect must dispose previous subscriptions safely before attaching new ones (no listener stacking)
+  assert.match(
+    appSource,
+    /disposeActiveWorkspaceSubscriptions\(\);\s*sharedMetaDeliveredRef\.current = false;\s*activeWorkspaceUnsubRef\.current = subscribeToCloudWorkspace\(/
+  );
+  assert.match(
+    appSource,
+    /const disposeActiveWorkspaceSubscriptions = \(\) => \{[\s\S]*?activeWorkspaceUnsubRef\.current = null;[\s\S]*?try \{\s*prevUnsub\(\);/
+  );
 
   // 4. Identity ref is set BEFORE network calls in connectCloudWorkspace
   const setUidPos = appSource.indexOf('cloudUidRef.current = targetWorkspaceUid;');
@@ -368,4 +375,58 @@ test('Stage 0B: source invariants — queue-first, non-stacking reconnect listen
   assert.match(appSource, /mintTxnWithTimeout\(/);
   assert.match(appSource, /syncTxnCounters:\s*!persistedInCloud/);
   assert.match(appSource, /inFlightPendingIdsRef\.current/);
+});
+
+test('Stage 0B (Bug #21 regression): zero lazy chunk imports in core offline screens, offline membership fast-path, safe teardown, and recovery', () => {
+  const root = process.cwd();
+  const appSource = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+  const sellSource = fs.readFileSync(path.join(root, 'src/components/SellModeView.tsx'), 'utf8');
+  const intakeSource = fs.readFileSync(path.join(root, 'src/components/IntakeView.tsx'), 'utf8');
+  const cloudSyncSource = fs.readFileSync(path.join(root, 'src/utils/cloudSync.ts'), 'utf8');
+  const errorBoundarySource = fs.readFileSync(
+    path.join(root, 'src/components/ErrorBoundary.tsx'),
+    'utf8'
+  );
+  const serverSource = fs.readFileSync(path.join(root, 'server.ts'), 'utf8');
+
+  // 1. Core views and modals must be eagerly bundled so navigating to Sell, Intake, Holds, etc.
+  // while offline can never throw `Failed to fetch dynamically imported module` into ErrorBoundary.
+  for (const [label, src] of [
+    ['src/App.tsx', appSource],
+    ['src/components/SellModeView.tsx', sellSource],
+    ['src/components/IntakeView.tsx', intakeSource],
+  ] as const) {
+    assert.doesNotMatch(src, /\blazy\s*\(/, `${label} must not use React.lazy for offline-capable views`);
+    assert.doesNotMatch(src, /\bimport\s*\(/, `${label} must not use dynamic import() for UI views`);
+  }
+
+  // 2. Dynamic chunk load errors map distinctly instead of misreporting as cloud connectivity errors
+  const chunkErrMsg = formatUserFriendlyError(
+    new TypeError('Failed to fetch dynamically imported module: https://app.example/assets/SellModeView-123.js'),
+    { action: 'Running PaxMaster', dataSafeHint: 'Your saved catalog data is safe.' }
+  );
+  assert.match(chunkErrMsg, /could not be loaded while offline or after an update/i);
+  assert.doesNotMatch(chunkErrMsg, /Cannot reach the cloud right now/i);
+
+  // 3. Offline membership & sticky-workspace reads short-circuit immediately when navigator.onLine === false
+  assert.match(
+    cloudSyncSource,
+    /export async function verifyMembershipStatus[\s\S]*?navigator\.onLine === false[\s\S]*?status: 'unverified'/
+  );
+  assert.match(
+    cloudSyncSource,
+    /export async function loadUserActiveSharedWorkspace[\s\S]*?navigator\.onLine === false[\s\S]*?status: 'error'/
+  );
+
+  // 4. Listener unsubscribe cleanup is guarded so teardown while offline never throws into React lifecycle
+  assert.match(
+    cloudSyncSource,
+    /for \(const unsub of unsubs\) \{\s*try \{\s*unsub\(\);/
+  );
+
+  // 5. ErrorBoundary supports in-app recovery without forcing an offline reload
+  assert.match(errorBoundarySource, /setState\(\{\s*hasError:\s*false/);
+
+  // 6. Content-hashed Vite /assets are served with immutable caching for reliable offline cache hits
+  assert.match(serverSource, /app\.use\(\s*'\/assets'[\s\S]*?immutable:\s*true/);
 });

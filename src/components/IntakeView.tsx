@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -41,7 +41,7 @@ import {
   setActiveIntakeModeForWorkspace,
 } from '../utils/bulkMediaStaging';
 
-const BulkMediaImportView = lazy(() => import('./BulkMediaImportView'));
+import BulkMediaImportView from './BulkMediaImportView';
 
 interface IntakeViewProps {
   workspaceKey: string;
@@ -706,24 +706,15 @@ export default function IntakeView({
       </div>
 
       {intakeMode === 'media' ? (
-        <Suspense
-          fallback={
-            <div className="pm-card border rounded-2xl p-10 flex items-center justify-center gap-2 text-sm text-[var(--pm-ink-muted)]">
-              <Loader2 className="w-4 h-4 animate-spin" />
-              Loading Grid &amp; Video Bulk Importer...
-            </div>
-          }
-        >
-          <BulkMediaImportView
-            workspaceKey={workspaceKey}
-            counters={counters}
-            setMappings={setMappings}
-            pricingRules={pricingRules}
-            onCreateCardsBatch={onCreateCardsBatch}
-            onSelectCard={onSelectCard}
-            onOpenLabels={onOpenLabels}
-          />
-        </Suspense>
+        <BulkMediaImportView
+          workspaceKey={workspaceKey}
+          counters={counters}
+          setMappings={setMappings}
+          pricingRules={pricingRules}
+          onCreateCardsBatch={onCreateCardsBatch}
+          onSelectCard={onSelectCard}
+          onOpenLabels={onOpenLabels}
+        />
       ) : intakeMode === 'bulk' ? (
         <BulkIntakeWorkspace
           counters={counters}

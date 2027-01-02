@@ -1839,6 +1839,9 @@ export async function loadUserActiveSharedWorkspace(
   if (!isValidFirestoreDocId(uid, 128)) {
     return { status: 'none' };
   }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { status: 'error', reason: 'offline' };
+  }
   try {
     const snap = await withReadTimeout(getDocFromServer(doc(db, 'users', uid)), timeoutMs);
     if (!snap.exists()) return { status: 'none' };
@@ -2488,7 +2491,11 @@ export function subscribeToCloudWorkspace(
 
   return () => {
     for (const unsub of unsubs) {
-      unsub();
+      try {
+        unsub();
+      } catch (err) {
+        console.warn('Ignored Firestore listener unsubscribe error:', err);
+      }
     }
     if (knownDocs.uid === workspaceOwnerId) {
       knownDocs.cardsLiveSynced = false;
@@ -4567,6 +4574,9 @@ export async function verifyMembershipStatus(
 ): Promise<MembershipVerificationResult> {
   if (!isValidFirestoreDocId(workspaceOwnerId, 128) || !isValidFirestoreDocId(memberUid, 128)) {
     return { status: 'unverified', reason: 'invalid-id' };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { status: 'unverified', reason: 'offline' };
   }
   try {
     const snap = await withReadTimeout(

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagon,
   AlertTriangle,
@@ -41,7 +41,7 @@ import type { BatchCardCreationItem } from './BulkIntakeWorkspace';
 import type { SetMappingMap } from '../utils/tcgcsv';
 import { verifyCardViaServer } from '../utils/cardVerification';
 
-const QrCameraScannerModal = lazy(() => import('./QrCameraScannerModal'));
+import QrCameraScannerModal from './QrCameraScannerModal';
 
 const PAYMENT_METHODS: PaymentMethod[] = ['Cash', 'Venmo', 'Zelle', 'Card', 'Trade'];
 
@@ -1668,15 +1668,13 @@ export default function SellModeView({
         </div>
       )}
 
-      {/* Lazy-Loaded Live Camera QR Scanner Modal */}
+      {/* Live Camera QR Scanner Modal (eagerly bundled for offline show-floor use) */}
       {scannerOpen && (
-        <Suspense fallback={null}>
-          <QrCameraScannerModal
-            onScanCode={handleCameraScan}
-            onClose={() => setScannerOpen(false)}
-            initialContinuous={cartCards.length > 0}
-          />
-        </Suspense>
+        <QrCameraScannerModal
+          onScanCode={handleCameraScan}
+          onClose={() => setScannerOpen(false)}
+          initialContinuous={cartCards.length > 0}
+        />
       )}
     </div>
   );

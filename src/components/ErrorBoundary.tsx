@@ -52,14 +52,23 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
           <p className="mt-2 text-sm text-[var(--pm-ink-muted,#51607A)] leading-relaxed">
             {this.state.errorMessage}
           </p>
-          <button
-            type="button"
-            onClick={() => window.location.reload()}
-            className="mt-5 min-h-[44px] px-5 rounded-xl bg-[var(--pm-primary,#14213D)] text-[var(--pm-primary-fg,#FFFFFF)] text-sm font-semibold inline-flex items-center gap-2"
-          >
-            <RefreshCw className="w-4 h-4" />
-            Reload PaxMaster
-          </button>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, errorMessage: '' })}
+              className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-primary,#14213D)] text-[var(--pm-primary-fg,#FFFFFF)] text-sm font-semibold inline-flex items-center gap-2"
+            >
+              Try Again
+            </button>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="min-h-[44px] px-4 rounded-xl border border-[var(--pm-border,#E5DDD0)] bg-[var(--pm-surface,#FFFFFF)] text-[var(--pm-ink,#14213D)] text-sm font-semibold inline-flex items-center gap-2"
+            >
+              <RefreshCw className="w-4 h-4" />
+              Reload PaxMaster
+            </button>
+          </div>
         </div>
       </div>
     );

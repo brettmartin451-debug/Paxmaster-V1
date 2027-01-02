@@ -211,6 +211,17 @@ function formatUserFriendlyErrorCore(
     return `Too many verification requests were sent in a short time. ${dataSafe}${waitHint}`;
   }
 
+  // 3b. Dynamic JS module / chunk load error (e.g. stale deploy or uncached code-split chunk while offline)
+  if (
+    combined.includes('failed to fetch dynamically imported module') ||
+    combined.includes('importing a module script failed') ||
+    combined.includes('error loading dynamically imported module') ||
+    combined.includes('chunkloaderror') ||
+    combined.includes('loading chunk')
+  ) {
+    return `A part of the app could not be loaded while offline or after an update. ${dataSafe} Reconnect briefly and reload to finish loading all screens.`;
+  }
+
   // 4. Offline / Network / Unavailable
   if (
     combined.includes('unavailable') ||
