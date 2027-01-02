@@ -42,6 +42,7 @@ import {
 } from '../utils/bulkMediaStaging';
 
 import BulkMediaImportView from './BulkMediaImportView';
+import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
 
 interface IntakeViewProps {
   workspaceKey: string;
@@ -58,6 +59,7 @@ interface IntakeViewProps {
   onCreateCardsBatch: (items: BatchCardCreationItem[]) => CardRecord[];
   onSelectCard: (cardId: string) => void;
   onOpenLabels: () => void;
+  readOnlyOffline?: boolean;
 }
 
 export default function IntakeView({
@@ -72,6 +74,7 @@ export default function IntakeView({
   onCreateCardsBatch,
   onSelectCard,
   onOpenLabels,
+  readOnlyOffline = false,
 }: IntakeViewProps) {
   const [intakeMode, setIntakeModeState] = useState<'single' | 'media' | 'bulk'>(() =>
     getActiveIntakeModeForWorkspace(workspaceKey)
@@ -500,6 +503,7 @@ export default function IntakeView({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnlyOffline) return;
     setFormValidationError(null);
     if (!name.trim()) return;
 
@@ -705,30 +709,58 @@ export default function IntakeView({
         )}
       </div>
 
+      {readOnlyOffline && (
+        <div
+          role="status"
+          className="rounded-2xl border border-amber-300/80 dark:border-amber-700/70 bg-amber-50/90 dark:bg-amber-950/35 px-4 py-3 text-xs font-semibold text-amber-950 dark:text-amber-200"
+        >
+          {OFFLINE_READ_ONLY_ACTION_MESSAGE} Card intake (scan, manual, bulk, and grid/video) is
+          disabled until the connection returns.
+        </div>
+      )}
+
       {intakeMode === 'media' ? (
-        <BulkMediaImportView
-          workspaceKey={workspaceKey}
-          counters={counters}
-          setMappings={setMappings}
-          pricingRules={pricingRules}
-          onCreateCardsBatch={onCreateCardsBatch}
-          onSelectCard={onSelectCard}
-          onOpenLabels={onOpenLabels}
-        />
+        <fieldset
+          disabled={readOnlyOffline}
+          title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+          className={readOnlyOffline ? 'opacity-60' : undefined}
+        >
+          <BulkMediaImportView
+            workspaceKey={workspaceKey}
+            counters={counters}
+            setMappings={setMappings}
+            pricingRules={pricingRules}
+            onCreateCardsBatch={onCreateCardsBatch}
+            onSelectCard={onSelectCard}
+            onOpenLabels={onOpenLabels}
+          />
+        </fieldset>
       ) : intakeMode === 'bulk' ? (
-        <BulkIntakeWorkspace
-          counters={counters}
-          setMappings={setMappings}
-          pricingRules={pricingRules}
-          onSaveSetMappings={onSaveSetMappings}
-          onCreateCardsBatch={onCreateCardsBatch}
-          onSelectCard={onSelectCard}
-          onOpenLabels={onOpenLabels}
-        />
+        <fieldset
+          disabled={readOnlyOffline}
+          title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+          className={readOnlyOffline ? 'opacity-60' : undefined}
+        >
+          <BulkIntakeWorkspace
+            counters={counters}
+            setMappings={setMappings}
+            pricingRules={pricingRules}
+            onSaveSetMappings={onSaveSetMappings}
+            onCreateCardsBatch={onCreateCardsBatch}
+            onSelectCard={onSelectCard}
+            onOpenLabels={onOpenLabels}
+          />
+        </fieldset>
       ) : (
         <>
           {/* Camera Vision Scanner (pure vision identification) */}
-          <CardVisionScanner onScanComplete={handleVisionResult} />
+          <fieldset
+            disabled={readOnlyOffline}
+            title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+            className={readOnlyOffline ? 'opacity-60' : undefined}
+          >
+            <CardVisionScanner onScanComplete={handleVisionResult} />
+          </fieldset>
 
       {/* Confirmation Banner (Report #19 Task 2: reflects live cloud server confirmation vs pending/failed sync) */}
       {lastCreated && (() => {
@@ -824,6 +856,11 @@ export default function IntakeView({
         onSubmit={handleSubmit}
         className="pm-card border rounded-2xl p-5 sm:p-6 space-y-6"
       >
+        <fieldset
+          disabled={readOnlyOffline}
+          title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+          className={`space-y-6 ${readOnlyOffline ? 'opacity-60' : ''}`}
+        >
         {/* Card Type Segmented Switch */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[var(--pm-border-subtle)]">
           <div>
@@ -1369,15 +1406,20 @@ export default function IntakeView({
 
             <button
               type="submit"
-              className="min-h-[52px] px-7 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] active:scale-[0.99] text-white text-base font-bold flex items-center justify-center gap-2 transition-all whitespace-nowrap"
+              disabled={readOnlyOffline}
+              title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+              className="min-h-[52px] px-7 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed active:scale-[0.99] text-white text-base font-bold flex items-center justify-center gap-2 transition-all whitespace-nowrap"
             >
               <PlusCircle className="w-5 h-5" />
-              {copies > 1
-                ? `Add ${copies} Copies (${seriesInfo.nextId} → ${seriesInfo.endId})`
-                : `Add ${seriesInfo.nextId} to Inventory`}
+              {readOnlyOffline
+                ? 'Intake Paused Offline'
+                : copies > 1
+                  ? `Add ${copies} Copies (${seriesInfo.nextId} → ${seriesInfo.endId})`
+                  : `Add ${seriesInfo.nextId} to Inventory`}
             </button>
           </div>
         </div>
+        </fieldset>
       </form>
         </>
       )}

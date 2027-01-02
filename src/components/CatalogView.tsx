@@ -51,6 +51,7 @@ import {
 } from '../utils/pricingAnalytics';
 
 import type { PendingCardSyncStatus } from '../utils/pendingCardSync';
+import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
 
 interface CatalogViewProps {
   cards: CardRecord[];
@@ -79,6 +80,7 @@ interface CatalogViewProps {
     updatedCards: CardRecord[],
     toastMessage: string
   ) => void;
+  readOnlyOffline?: boolean;
 }
 
 type SortField =
@@ -137,6 +139,7 @@ export default function CatalogView({
   onOpenWorkbenchProposals,
   onBatchUpdateCards,
   onCreateBulkBoxFromCards,
+  readOnlyOffline = false,
 }: CatalogViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -166,6 +169,13 @@ export default function CatalogView({
 
   const actionsMenuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (readOnlyOffline) {
+      setBulkHoldOpen(false);
+      setBulkPromoOpen(false);
+    }
+  }, [readOnlyOffline]);
 
   // If switching to buyer view while sorting/filtering by cost-sensitive fields, reset those safely
   useEffect(() => {
@@ -1023,18 +1033,19 @@ export default function CatalogView({
                   <button
                     type="button"
                     role="menuitem"
-                    disabled={locatedCards.length === 0}
+                    disabled={readOnlyOffline || locatedCards.length === 0}
+                    title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                     onClick={() => {
                       setActionsMenuOpen(false);
                       onRefreshAllPrices();
                     }}
-                    className="w-full px-3.5 py-2.5 text-left hover:bg-[var(--pm-surface-hover)] disabled:opacity-40 flex items-center gap-2.5 text-xs font-semibold text-[var(--pm-ink)] transition-colors"
+                    className="w-full px-3.5 py-2.5 text-left hover:bg-[var(--pm-surface-hover)] disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2.5 text-xs font-semibold text-[var(--pm-ink)] transition-colors"
                   >
                     <RefreshCw className="w-4 h-4 text-[var(--pm-accent)] shrink-0" />
                     <div>
                       <div>Refresh All Prices</div>
                       <div className="text-[11px] font-normal text-[var(--pm-ink-muted)]">
-                        Pull live TCGplayer market data
+                        {readOnlyOffline ? 'Paused while offline' : 'Pull live TCGplayer market data'}
                       </div>
                     </div>
                   </button>
@@ -1042,17 +1053,19 @@ export default function CatalogView({
                   <button
                     type="button"
                     role="menuitem"
+                    disabled={readOnlyOffline}
+                    title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                     onClick={() => {
                       setActionsMenuOpen(false);
                       onOpenSetMappings();
                     }}
-                    className="w-full px-3.5 py-2.5 text-left hover:bg-[var(--pm-surface-hover)] flex items-center gap-2.5 text-xs font-semibold text-[var(--pm-ink)] transition-colors"
+                    className="w-full px-3.5 py-2.5 text-left hover:bg-[var(--pm-surface-hover)] disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2.5 text-xs font-semibold text-[var(--pm-ink)] transition-colors"
                   >
                     <Settings2 className="w-4 h-4 text-[var(--pm-ink-muted)] shrink-0" />
                     <div>
                       <div>TCG Set Mapping</div>
                       <div className="text-[11px] font-normal text-[var(--pm-ink-muted)]">
-                        Verify set groups &amp; scans
+                        {readOnlyOffline ? 'Paused while offline' : 'Verify set groups & scans'}
                       </div>
                     </div>
                   </button>
@@ -1062,12 +1075,13 @@ export default function CatalogView({
                   <button
                     type="button"
                     role="menuitem"
-                    disabled={dailyAuditRunning || cards.length === 0}
+                    disabled={readOnlyOffline || dailyAuditRunning || cards.length === 0}
+                    title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                     onClick={() => {
                       setActionsMenuOpen(false);
                       onRunDailyCheck();
                     }}
-                    className="w-full px-3.5 py-2.5 text-left hover:bg-[var(--pm-surface-hover)] disabled:opacity-40 flex items-center gap-2.5 text-xs font-semibold text-[var(--pm-ink)] transition-colors"
+                    className="w-full px-3.5 py-2.5 text-left hover:bg-[var(--pm-surface-hover)] disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2.5 text-xs font-semibold text-[var(--pm-ink)] transition-colors"
                   >
                     {dailyAuditRunning ? (
                       <Loader2 className="w-4 h-4 animate-spin text-[var(--pm-accent)] shrink-0" />
@@ -1077,7 +1091,7 @@ export default function CatalogView({
                     <div>
                       <div>{dailyAuditRunning ? 'Checking Links...' : 'Check Links & Market'}</div>
                       <div className="text-[11px] font-normal text-[var(--pm-ink-muted)]">
-                        Audit card links &amp; verify images
+                        {readOnlyOffline ? 'Paused while offline' : 'Audit card links & verify images'}
                       </div>
                     </div>
                   </button>
@@ -1222,8 +1236,15 @@ export default function CatalogView({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              {readOnlyOffline && (
+                <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 mr-1">
+                  Offline — bulk edits paused
+                </span>
+              )}
               <select
                 aria-label="Move selected cards to placement"
+                disabled={readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                 defaultValue=""
                 onChange={(e) => {
                   const v = e.target.value as CardPlacement;
@@ -1232,7 +1253,7 @@ export default function CatalogView({
                     e.target.value = '';
                   }
                 }}
-                className="h-9 px-2.5 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] text-xs font-semibold text-[var(--pm-ink)]"
+                className="h-9 px-2.5 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-[var(--pm-ink)]"
               >
                 <option value="" disabled>
                   Move to...
@@ -1244,8 +1265,10 @@ export default function CatalogView({
 
               <button
                 type="button"
+                disabled={readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                 onClick={handleBulkQueueLabels}
-                className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-hover)] text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap"
+                className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap"
               >
                 <Printer className="w-3.5 h-3.5 text-[var(--pm-accent)]" />
                 Queue Labels
@@ -1253,8 +1276,10 @@ export default function CatalogView({
 
               <button
                 type="button"
+                disabled={readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                 onClick={handleBulkApplyPricingRules}
-                className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-hover)] text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap"
+                className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap"
               >
                 <Tag className="w-3.5 h-3.5 text-[var(--pm-accent)]" />
                 Apply Pricing Rules
@@ -1263,11 +1288,13 @@ export default function CatalogView({
               {selectedActiveCards.length > 0 && (
                 <button
                   type="button"
+                  disabled={readOnlyOffline}
+                  title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                   onClick={() => {
                     setBulkPromoOpen((v) => !v);
                     setBulkHoldOpen(false);
                   }}
-                  className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                  className={`min-h-[36px] px-3 rounded-xl border disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
                     bulkPromoOpen
                       ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)] border-transparent'
                       : 'bg-[var(--pm-surface-muted)] border-[var(--pm-border)] hover:bg-[var(--pm-surface-hover)] text-[var(--pm-ink)]'
@@ -1281,11 +1308,13 @@ export default function CatalogView({
               {selectedInStockCount > 0 && (
                 <button
                   type="button"
+                  disabled={readOnlyOffline}
+                  title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                   onClick={() => {
                     setBulkHoldOpen((v) => !v);
                     setBulkPromoOpen(false);
                   }}
-                  className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-hover)] text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap"
+                  className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap"
                 >
                   <PauseCircle className="w-3.5 h-3.5 text-amber-500" />
                   Hold ({selectedInStockCount})
@@ -1295,8 +1324,10 @@ export default function CatalogView({
               {selectedHeldCount > 0 && (
                 <button
                   type="button"
+                  disabled={readOnlyOffline}
+                  title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                   onClick={handleBulkReleaseHold}
-                  className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                  className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-primary-fg)] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
                 >
                   <PlayCircle className="w-3.5 h-3.5" />
                   Release Hold ({selectedHeldCount})
@@ -1516,8 +1547,10 @@ export default function CatalogView({
               ) : (
                 <button
                   type="button"
+                  disabled={readOnlyOffline}
+                  title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                   onClick={onGoToIntake}
-                  className="min-h-[42px] px-5 py-2 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-sm font-semibold transition-colors"
+                  className="min-h-[42px] px-5 py-2 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm font-semibold transition-colors"
                 >
                   Add First Card
                 </button>

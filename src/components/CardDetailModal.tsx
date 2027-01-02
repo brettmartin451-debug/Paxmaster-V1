@@ -36,6 +36,7 @@ import {
   getMarketComparison,
   getMarketDeltaTextClass,
 } from '../utils/pricingAnalytics';
+import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
 
 interface CardDetailModalProps {
   card: CardRecord;
@@ -45,6 +46,7 @@ interface CardDetailModalProps {
   onUpdateCard: (updated: CardRecord, toastMessage?: string) => void;
   onRefreshPrice: (card: CardRecord) => void;
   onPreviewCard: (card: CardRecord) => void;
+  readOnlyOffline?: boolean;
 }
 
 type ActivePanel = 'none' | 'edit' | 'sell' | 'hold' | 'writeoff';
@@ -57,8 +59,15 @@ export default function CardDetailModal({
   onUpdateCard,
   onRefreshPrice,
   onPreviewCard,
+  readOnlyOffline = false,
 }: CardDetailModalProps) {
   const [panel, setPanel] = useState<ActivePanel>('none');
+
+  useEffect(() => {
+    if (readOnlyOffline) {
+      setPanel('none');
+    }
+  }, [readOnlyOffline]);
 
   // Mark Sold state
   const [sellPrice, setSellPrice] = useState<string>(
@@ -523,16 +532,20 @@ export default function CardDetailModal({
               <>
                 <button
                   type="button"
+                  disabled={readOnlyOffline}
+                  title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                   onClick={() => setPanel(panel === 'sell' ? 'none' : 'sell')}
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
                 >
                   <Tag className="w-4 h-4" />
                   Mark Sold
                 </button>
                 <button
                   type="button"
+                  disabled={readOnlyOffline}
+                  title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                   onClick={() => setPanel(panel === 'hold' ? 'none' : 'hold')}
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-primary)] text-[var(--pm-ink)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-primary)] text-[var(--pm-ink)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] disabled:opacity-45 disabled:cursor-not-allowed text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
                 >
                   <PauseCircle className="w-4 h-4" />
                   Place Hold
@@ -540,8 +553,10 @@ export default function CardDetailModal({
                 {canDelete && (
                   <button
                     type="button"
+                    disabled={readOnlyOffline}
+                    title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                     onClick={() => setPanel(panel === 'writeoff' ? 'none' : 'writeoff')}
-                    className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[#B91C1C] dark:text-[#F87171] hover:bg-red-500/10 text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap"
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[#B91C1C] dark:text-[#F87171] hover:bg-red-500/10 disabled:opacity-45 disabled:cursor-not-allowed text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap"
                   >
                     <Trash2 className="w-4 h-4" />
                     Write Off
@@ -554,8 +569,10 @@ export default function CardDetailModal({
               <>
                 <button
                   type="button"
+                  disabled={readOnlyOffline}
+                  title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                   onClick={handleReleaseHold}
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-primary-fg)] text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
                 >
                   <PlayCircle className="w-4 h-4" />
                   Release Hold
@@ -563,8 +580,10 @@ export default function CardDetailModal({
                 {canDelete && (
                   <button
                     type="button"
+                    disabled={readOnlyOffline}
+                    title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                     onClick={() => setPanel(panel === 'writeoff' ? 'none' : 'writeoff')}
-                    className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[#B91C1C] dark:text-[#F87171] hover:bg-red-500/10 text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap"
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[#B91C1C] dark:text-[#F87171] hover:bg-red-500/10 disabled:opacity-45 disabled:cursor-not-allowed text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap"
                   >
                     <Trash2 className="w-4 h-4" />
                     Write Off
@@ -576,8 +595,10 @@ export default function CardDetailModal({
             {(card.status === 'sold' || card.status === 'written_off') && (
               <button
                 type="button"
+                disabled={readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                 onClick={handleReturnToStock}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-primary)] text-[var(--pm-ink)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-primary)] text-[var(--pm-ink)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] disabled:opacity-45 disabled:cursor-not-allowed text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
               >
                 <RotateCcw className="w-4 h-4" />
                 Return to Stock
@@ -596,8 +617,10 @@ export default function CardDetailModal({
 
               <button
                 type="button"
+                disabled={readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                 onClick={() => onRefreshPrice(card)}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)] text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
               >
                 <RefreshCw className="w-4 h-4 text-[var(--pm-accent)]" />
                 Refresh Price
@@ -605,8 +628,10 @@ export default function CardDetailModal({
 
               <button
                 type="button"
+                disabled={readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                 onClick={() => setPanel(panel === 'edit' ? 'none' : 'edit')}
-                className={`min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap ${
+                className={`min-h-[44px] px-4 py-2 rounded-xl disabled:opacity-45 disabled:cursor-not-allowed text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap ${
                   panel === 'edit'
                     ? 'bg-[var(--pm-primary)] text-[var(--pm-primary-fg)]'
                     : 'bg-[var(--pm-surface)] border border-[var(--pm-border)] text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)]'
@@ -1356,8 +1381,10 @@ export default function CardDetailModal({
                         <span className="text-xs text-[var(--pm-ink-subtle)]">Cost not set</span>
                         <button
                           type="button"
+                          disabled={readOnlyOffline}
+                          title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                           onClick={() => setPanel('edit')}
-                          className="text-xs font-semibold text-[var(--pm-accent)] hover:underline"
+                          className="text-xs font-semibold text-[var(--pm-accent)] hover:underline disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           Add Cost
                         </button>
@@ -1369,8 +1396,10 @@ export default function CardDetailModal({
                         </span>
                         <button
                           type="button"
+                          disabled={readOnlyOffline}
+                          title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                           onClick={() => setPanel('edit')}
-                          className="text-xs font-semibold text-[var(--pm-accent)] hover:underline"
+                          className="text-xs font-semibold text-[var(--pm-accent)] hover:underline disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           Set Price
                         </button>
@@ -1430,8 +1459,10 @@ export default function CardDetailModal({
                     <button
                       key={opt.pct}
                       type="button"
+                      disabled={readOnlyOffline}
+                      title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                       onClick={() => handleQuickMarkdown(opt.nextPrice, opt.pct)}
-                      className="min-h-[38px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-hover)] text-xs font-mono font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 transition-colors tabular-nums"
+                      className="min-h-[38px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-mono font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5 transition-colors tabular-nums"
                     >
                       <span>-{opt.pct}%</span>
                       <span className="text-[var(--pm-ink-subtle)]">→</span>
@@ -1464,6 +1495,7 @@ export default function CardDetailModal({
             {/* Append New Market Price */}
             <form
               onSubmit={handleAppendPrice}
+              title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
               className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-[var(--pm-border-subtle)]"
             >
               <input
@@ -1471,15 +1503,17 @@ export default function CardDetailModal({
                 step="0.01"
                 min="0"
                 required
+                disabled={readOnlyOffline}
                 value={newPriceInput}
                 onChange={(e) => setNewPriceInput(e.target.value)}
-                placeholder="Log new market $"
-                className="flex-1 h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] font-mono text-sm text-[var(--pm-ink)]"
+                placeholder={readOnlyOffline ? 'Offline — read-only' : 'Log new market $'}
+                className="flex-1 h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] disabled:opacity-50 disabled:cursor-not-allowed font-mono text-sm text-[var(--pm-ink)]"
               />
               <select
+                disabled={readOnlyOffline}
                 value={newPriceSrc}
                 onChange={(e) => setNewPriceSrc(e.target.value)}
-                className="h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] text-sm text-[var(--pm-ink)]"
+                className="h-11 px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] disabled:opacity-50 disabled:cursor-not-allowed text-sm text-[var(--pm-ink)]"
               >
                 <option value="manual">manual</option>
                 <option value="feed">feed</option>
@@ -1488,7 +1522,9 @@ export default function CardDetailModal({
               </select>
               <button
                 type="submit"
-                className="h-11 px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-sm font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+                disabled={readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+                className="h-11 px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-primary-fg)] text-sm font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <Plus className="w-4 h-4" />
                 Append Point

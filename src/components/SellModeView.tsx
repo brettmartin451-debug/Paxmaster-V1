@@ -42,6 +42,7 @@ import type { SetMappingMap } from '../utils/tcgcsv';
 import { verifyCardViaServer } from '../utils/cardVerification';
 
 import QrCameraScannerModal from './QrCameraScannerModal';
+import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
 
 const PAYMENT_METHODS: PaymentMethod[] = ['Cash', 'Venmo', 'Zelle', 'Card', 'Trade'];
 
@@ -77,6 +78,7 @@ interface SellModeViewProps {
   onUndoSale: (sale: SessionSale) => void;
   onInspectCard: (cardId: string) => void;
   onCreateCardsBatch: (items: BatchCardCreationItem[]) => CardRecord[];
+  readOnlyOffline?: boolean;
 }
 
 interface TradeInDraftItem {
@@ -128,6 +130,7 @@ export default function SellModeView({
   onUndoSale,
   onInspectCard,
   onCreateCardsBatch,
+  readOnlyOffline = false,
 }: SellModeViewProps) {
   const [subTab, setSubTab] = useState<'checkout' | 'trade_in'>('checkout');
 
@@ -418,7 +421,7 @@ export default function SellModeView({
   };
 
   const handleMarkSold = () => {
-    if (!matchedCard || matchedCard.status !== 'in_stock' || saleSubmitting) return;
+    if (readOnlyOffline || !matchedCard || matchedCard.status !== 'in_stock' || saleSubmitting) return;
 
     const asking = matchedCard.asking_price ?? matchedCard.market ?? 0;
     const parsedCustom = parseFloat(customPrice);
@@ -484,7 +487,7 @@ export default function SellModeView({
   };
 
   const handleCheckoutBundle = () => {
-    if (cartCards.length === 0 || saleSubmitting) return;
+    if (readOnlyOffline || cartCards.length === 0 || saleSubmitting) return;
     if (Math.round(effectiveBundleTotal * 100) === 0) {
       const count = cartCards.length;
       setZeroValueConfirm({
@@ -635,7 +638,7 @@ export default function SellModeView({
   };
 
   const handleIntakeTradeCards = () => {
-    if (tradeItems.length === 0) return;
+    if (readOnlyOffline || tradeItems.length === 0) return;
     const zeroMarketItems = tradeItems.filter((item) => Math.round(item.market * 100) === 0);
     if (zeroMarketItems.length > 0) {
       const isSingleCard = tradeItems.length === 1 && zeroMarketItems.length === 1;
@@ -771,7 +774,7 @@ export default function SellModeView({
                 value={rawInput}
                 onChange={(e) => setRawInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && matchedCard && matchedCard.status === 'in_stock') {
+                  if (e.key === 'Enter' && !readOnlyOffline && matchedCard && matchedCard.status === 'in_stock') {
                     e.preventDefault();
                     if (cartCards.length > 0) {
                       addCardToCart(matchedCard);
@@ -900,11 +903,13 @@ export default function SellModeView({
               </div>
               <button
                 type="button"
+                disabled={readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                 onClick={() => {
                   onUndoSale(lastSoldBanner);
                   setLastSoldBanner(null);
                 }}
-                className="min-h-[44px] px-4 rounded-xl bg-[var(--pm-surface)] border border-emerald-500/40 text-[var(--pm-ink)] text-xs font-bold flex items-center gap-1.5 hover:bg-[var(--pm-surface-muted)] shrink-0"
+                className="min-h-[44px] px-4 rounded-xl bg-[var(--pm-surface)] border border-emerald-500/40 text-[var(--pm-ink)] text-xs font-bold flex items-center gap-1.5 hover:bg-[var(--pm-surface-muted)] disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 Undo
@@ -1050,13 +1055,14 @@ export default function SellModeView({
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <button
                       type="button"
-                      disabled={saleSubmitting}
+                      disabled={saleSubmitting || readOnlyOffline}
+                      title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                       onClick={handleMarkSold}
-                      className="sm:col-span-2 min-h-[60px] px-5 rounded-2xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-60 active:scale-[0.98] text-white font-display text-lg sm:text-xl font-extrabold flex items-center justify-center gap-2.5 shadow-lg transition-all"
+                      className="sm:col-span-2 min-h-[60px] px-5 rounded-2xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.98] text-white font-display text-lg sm:text-xl font-extrabold flex items-center justify-center gap-2.5 shadow-lg transition-all"
                     >
                       <Tag className="w-5 h-5" />
                       <span>
-                        Mark Sold ({paymentMethod}) —{' '}
+                        {readOnlyOffline ? 'Sales Paused Offline — ' : `Mark Sold (${paymentMethod}) — `}
                         <span className="font-mono tabular-nums">
                           {formatCurrency(
                             showCustomPrice && !Number.isNaN(parseFloat(customPrice))
@@ -1069,13 +1075,14 @@ export default function SellModeView({
 
                     <button
                       type="button"
-                      disabled={isMatchedInCart}
+                      disabled={isMatchedInCart || readOnlyOffline}
+                      title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                       onClick={() => {
                         addCardToCart(matchedCard);
                         setRawInput('');
                         inputRef.current?.focus();
                       }}
-                      className="min-h-[60px] px-4 rounded-2xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-55 text-[var(--pm-primary-fg)] font-display text-sm sm:text-base font-bold flex items-center justify-center gap-2 transition-all"
+                      className="min-h-[60px] px-4 rounded-2xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-50 disabled:cursor-not-allowed text-[var(--pm-primary-fg)] font-display text-sm sm:text-base font-bold flex items-center justify-center gap-2 transition-all"
                     >
                       <ShoppingBag className="w-5 h-5" />
                       {isMatchedInCart ? 'In Bundle Cart' : 'Add to Cart'}
@@ -1264,12 +1271,15 @@ export default function SellModeView({
 
                 <button
                   type="button"
-                  disabled={saleSubmitting}
+                  disabled={saleSubmitting || readOnlyOffline}
+                  title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                   onClick={handleCheckoutBundle}
-                  className="w-full min-h-[58px] px-6 rounded-2xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-60 active:scale-[0.98] text-white font-display text-lg font-extrabold flex items-center justify-center gap-2.5 shadow-lg transition-all"
+                  className="w-full min-h-[58px] px-6 rounded-2xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.98] text-white font-display text-lg font-extrabold flex items-center justify-center gap-2.5 shadow-lg transition-all"
                 >
                   <CheckCircle2 className="w-5 h-5" />
-                  Complete {cartCards.length}-Card Sale ({paymentMethod}) —{' '}
+                  {readOnlyOffline
+                    ? 'Sales Paused While Offline — '
+                    : `Complete ${cartCards.length}-Card Sale (${paymentMethod}) — `}
                   <span className="font-mono tabular-nums">
                     {formatCurrency(effectiveBundleTotal)}
                   </span>
@@ -1317,9 +1327,10 @@ export default function SellModeView({
                       </span>
                       <button
                         type="button"
+                        disabled={readOnlyOffline}
                         onClick={() => onUndoSale(sale)}
-                        title="Undo this sale"
-                        className="min-h-[32px] px-2.5 rounded-lg border border-[var(--pm-border)] text-xs font-semibold text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)] inline-flex items-center gap-1"
+                        title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : 'Undo this sale'}
+                        className="min-h-[32px] px-2.5 rounded-lg border border-[var(--pm-border)] text-xs font-semibold text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)] hover:bg-[var(--pm-surface-hover)] disabled:opacity-45 disabled:cursor-not-allowed inline-flex items-center gap-1"
                       >
                         <RotateCcw className="w-3 h-3" />
                         Undo
@@ -1474,9 +1485,10 @@ export default function SellModeView({
 
               <button
                 type="button"
-                disabled={tradeLookupLoading || !tradeName.trim()}
+                disabled={readOnlyOffline || tradeLookupLoading || !tradeName.trim()}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                 onClick={() => void handleLookupTradeMarket()}
-                className="min-h-[44px] px-3.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-hover)] disabled:opacity-50 text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5"
+                className="min-h-[44px] px-3.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-hover)] disabled:opacity-50 disabled:cursor-not-allowed text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5"
               >
                 {tradeLookupLoading ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1595,12 +1607,15 @@ export default function SellModeView({
                   </button>
                   <button
                     type="button"
+                    disabled={readOnlyOffline}
+                    title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                     onClick={handleIntakeTradeCards}
-                    className="flex-1 sm:flex-none min-h-[48px] px-6 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-md"
+                    className="flex-1 sm:flex-none min-h-[48px] px-6 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm font-bold flex items-center justify-center gap-2 shadow-md"
                   >
                     <CheckCircle2 className="w-4 h-4" />
-                    Intake {tradeItems.length} Accepted{' '}
-                    {tradeItems.length === 1 ? 'Card' : 'Cards'} into Inventory
+                    {readOnlyOffline
+                      ? 'Trade-In Intake Paused Offline'
+                      : `Intake ${tradeItems.length} Accepted ${tradeItems.length === 1 ? 'Card' : 'Cards'} into Inventory`}
                   </button>
                 </div>
               </div>
@@ -1653,13 +1668,14 @@ export default function SellModeView({
               </button>
               <button
                 type="button"
-                disabled={saleSubmitting}
+                disabled={saleSubmitting || readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                 onClick={() => {
                   const action = zeroValueConfirm.onConfirm;
                   setZeroValueConfirm(null);
                   void action();
                 }}
-                className="min-h-[44px] px-5 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-sm font-bold shadow-sm"
+                className="min-h-[44px] px-5 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold shadow-sm"
               >
                 {zeroValueConfirm.confirmLabel}
               </button>

@@ -7,11 +7,13 @@ import {
   getNextBulkBoxId,
   todayISO,
 } from '../utils/catalogUtils';
+import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
 
 interface BulkBoxesViewProps {
   boxes: BulkBoxRecord[];
   canViewCostBasis?: boolean;
   syncingCatalog?: boolean;
+  readOnlyOffline?: boolean;
   onAddBox: (box: BulkBoxRecord) => void;
   onUpdateBox: (updated: BulkBoxRecord, toastMessage?: string) => void;
 }
@@ -28,6 +30,7 @@ export default function BulkBoxesView({
   boxes,
   canViewCostBasis = true,
   syncingCatalog = false,
+  readOnlyOffline = false,
   onAddBox,
   onUpdateBox,
 }: BulkBoxesViewProps) {
@@ -188,8 +191,10 @@ export default function BulkBoxesView({
           </div>
           <button
             type="button"
+            disabled={readOnlyOffline}
+            title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
             onClick={() => setShowAddForm((v) => !v)}
-            className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition-colors"
+            className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition-colors"
           >
             {showAddForm ? <X className="w-4 h-4" /> : <PackagePlus className="w-4 h-4" />}
             {showAddForm ? 'Cancel New Box' : `Add ${nextBoxId}`}
@@ -363,7 +368,9 @@ export default function BulkBoxesView({
           <div className="flex items-center gap-3">
             <button
               type="submit"
-              className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-sm font-semibold"
+              disabled={readOnlyOffline}
+              title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+              className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-primary-fg)] text-sm font-semibold"
             >
               Save {nextBoxId}
             </button>
@@ -547,7 +554,9 @@ export default function BulkBoxesView({
                     <div className="flex items-center gap-2.5">
                       <button
                         type="submit"
-                        className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-primary)] text-[var(--pm-primary-fg)] text-sm font-semibold"
+                        disabled={readOnlyOffline}
+                        title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+                        className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-primary)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-primary-fg)] text-sm font-semibold"
                       >
                         Save Box
                       </button>
@@ -608,9 +617,11 @@ export default function BulkBoxesView({
                         </div>
                         <button
                           type="button"
+                          disabled={readOnlyOffline}
+                          title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : `Edit ${box.id}`}
                           onClick={() => startEditing(box)}
                           aria-label={`Edit ${box.id}`}
-                          className="min-h-[44px] min-w-[44px] rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-hover)] text-[var(--pm-ink)] flex items-center justify-center"
+                          className="min-h-[44px] min-w-[44px] rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-ink)] flex items-center justify-center"
                         >
                           <Edit3 className="w-4 h-4" />
                         </button>
@@ -634,8 +645,10 @@ export default function BulkBoxesView({
                           <button
                             key={delta}
                             type="button"
+                            disabled={readOnlyOffline}
+                            title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                             onClick={() => handleQuickAdjust(box, delta)}
-                            className="min-h-[44px] min-w-[48px] px-2.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-hover)] active:scale-95 font-mono text-xs font-bold text-[var(--pm-ink)] flex items-center justify-center gap-0.5 transition-all"
+                            className="min-h-[44px] min-w-[48px] px-2.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-hover)] disabled:opacity-45 disabled:cursor-not-allowed active:scale-95 font-mono text-xs font-bold text-[var(--pm-ink)] flex items-center justify-center gap-0.5 transition-all"
                           >
                             <Minus className="w-3 h-3" />
                             {Math.abs(delta)}
@@ -645,8 +658,10 @@ export default function BulkBoxesView({
                           <button
                             key={delta}
                             type="button"
+                            disabled={readOnlyOffline}
+                            title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                             onClick={() => handleQuickAdjust(box, delta)}
-                            className="min-h-[44px] min-w-[48px] px-2.5 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] active:scale-95 font-mono text-xs font-bold text-[var(--pm-primary-fg)] flex items-center justify-center gap-0.5 transition-all"
+                            className="min-h-[44px] min-w-[48px] px-2.5 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed active:scale-95 font-mono text-xs font-bold text-[var(--pm-primary-fg)] flex items-center justify-center gap-0.5 transition-all"
                           >
                             <Plus className="w-3 h-3" />
                             {delta}

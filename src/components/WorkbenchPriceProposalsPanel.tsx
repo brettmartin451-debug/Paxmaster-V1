@@ -23,6 +23,7 @@ import {
   isSafeExternalHref,
   resolveEffectiveProposalEvaluation,
 } from '../utils/cardVerification';
+import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
 
 export interface ProposalApprovalFailureReport {
   succeededCount: number;
@@ -43,6 +44,7 @@ interface WorkbenchPriceProposalsPanelProps {
   onBulkApproveSafe: (cardIds: string[]) => void | Promise<void>;
   onSelectCard: (cardId: string) => void;
   onPreviewCard: (card: CardRecord) => void;
+  readOnlyOffline?: boolean;
 }
 
 interface ProposalEntry {
@@ -72,6 +74,7 @@ export default function WorkbenchPriceProposalsPanel({
   onBulkApproveSafe,
   onSelectCard,
   onPreviewCard,
+  readOnlyOffline = false,
 }: WorkbenchPriceProposalsPanelProps) {
   const [filter, setFilter] = useState<ProposalFilter>('all');
 
@@ -186,9 +189,10 @@ export default function WorkbenchPriceProposalsPanel({
           {safeProposals.length > 0 && (
             <button
               type="button"
-              disabled={isAnyBusy}
+              disabled={isAnyBusy || readOnlyOffline}
+              title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
               onClick={() => onBulkApproveSafe(safeProposals.map((p) => p.card.id))}
-              className="min-h-[38px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+              className="min-h-[38px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
             >
               {bulkApproving ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -318,8 +322,10 @@ export default function WorkbenchPriceProposalsPanel({
                 {onDismissSupersededProposal && (
                   <button
                     type="button"
+                    disabled={readOnlyOffline}
+                    title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                     onClick={() => onDismissSupersededProposal(card.id)}
-                    className="min-h-[34px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-hover)] text-[var(--pm-ink)] font-semibold inline-flex items-center gap-1 shrink-0"
+                    className="min-h-[34px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-ink)] font-semibold inline-flex items-center gap-1 shrink-0"
                   >
                     <X className="w-3.5 h-3.5" />
                     Dismiss
@@ -496,9 +502,10 @@ export default function WorkbenchPriceProposalsPanel({
                   </button>
                   <button
                     type="button"
-                    disabled={isCardBusy}
+                    disabled={isCardBusy || readOnlyOffline}
+                    title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                     onClick={() => onApproveProposal(card.id)}
-                    className="min-h-[38px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+                    className="min-h-[38px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
                   >
                     {isCardBusy ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -509,9 +516,10 @@ export default function WorkbenchPriceProposalsPanel({
                   </button>
                   <button
                     type="button"
-                    disabled={isCardBusy}
+                    disabled={isCardBusy || readOnlyOffline}
+                    title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                     onClick={() => onRejectProposal(card.id)}
-                    className="min-h-[38px] px-3.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-hover)] disabled:opacity-50 text-[var(--pm-ink)] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                    className="min-h-[38px] px-3.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-hover)] disabled:opacity-50 disabled:cursor-not-allowed text-[var(--pm-ink)] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
                   >
                     <X className="w-3.5 h-3.5" />
                     Reject

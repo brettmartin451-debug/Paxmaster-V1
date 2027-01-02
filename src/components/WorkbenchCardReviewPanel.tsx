@@ -35,6 +35,7 @@ import {
   verifyCardViaServer,
 } from '../utils/cardVerification';
 import { formatUserFriendlyError } from '../utils/userErrors';
+import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
 
 export interface ApproveReviewedCardPayload {
   cardId: string;
@@ -64,6 +65,7 @@ interface WorkbenchCardReviewPanelProps {
   ) => void;
   onVerifyActivityChange?: (delta: 1 | -1) => void;
   onSelectCardDetail: (cardId: string) => void;
+  readOnlyOffline?: boolean;
 }
 
 interface ReviewCardEditorProps {
@@ -81,6 +83,7 @@ interface ReviewCardEditorProps {
   onVerifyActivityChange?: (delta: 1 | -1) => void;
   onDismissExtra?: () => void;
   onSelectCardDetail: (cardId: string) => void;
+  readOnlyOffline?: boolean;
 }
 
 function ReviewCardEditor({
@@ -94,6 +97,7 @@ function ReviewCardEditor({
   onVerifyActivityChange,
   onDismissExtra,
   onSelectCardDetail,
+  readOnlyOffline = false,
 }: ReviewCardEditorProps) {
   const [urlInput, setUrlInput] = useState(record?.pairedUrl || '');
   const [pairing, setPairing] = useState(false);
@@ -407,8 +411,9 @@ function ReviewCardEditor({
           <button
             type="button"
             onClick={handleReRunAutoCheck}
-            disabled={checking}
-            className="min-h-[36px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-muted)] text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5"
+            disabled={checking || readOnlyOffline}
+            title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+            className="min-h-[36px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-surface-muted)] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5"
           >
             {checking ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--pm-accent)]" />
@@ -537,8 +542,9 @@ function ReviewCardEditor({
             <button
               type="button"
               onClick={() => fileRef.current?.click()}
-              disabled={uploadingPhoto}
-              className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5"
+              disabled={uploadingPhoto || readOnlyOffline}
+              title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+              className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-[var(--pm-ink)] inline-flex items-center gap-1.5"
             >
               {uploadingPhoto ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -615,8 +621,9 @@ function ReviewCardEditor({
               <button
                 type="button"
                 onClick={handleCheckDirectUrl}
-                disabled={pairing}
-                className="min-h-[40px] px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-50 text-[var(--pm-primary-fg)] text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+                disabled={pairing || readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+                className="min-h-[40px] px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-50 disabled:cursor-not-allowed text-[var(--pm-primary-fg)] text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 {pairing ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -774,13 +781,15 @@ function ReviewCardEditor({
             <button
               type="button"
               onClick={handleApproveClick}
-              disabled={!canApprove}
+              disabled={!canApprove || readOnlyOffline}
               title={
-                canApprove
-                  ? 'Approve card pairing and clear review flag'
-                  : 'Pair a verified link, upload your own photo, or check manual approval'
+                readOnlyOffline
+                  ? OFFLINE_READ_ONLY_ACTION_MESSAGE
+                  : canApprove
+                    ? 'Approve card pairing and clear review flag'
+                    : 'Pair a verified link, upload your own photo, or check manual approval'
               }
-              className="min-h-[42px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              className="min-h-[42px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
             >
               <CheckCircle2 className="w-4 h-4" />
               {isQuarantined ? 'Approve & Clear Flag' : 'Save Pairing & Updates'}
@@ -816,6 +825,7 @@ export default function WorkbenchCardReviewPanel({
   onSingleCardVerified,
   onVerifyActivityChange,
   onSelectCardDetail,
+  readOnlyOffline = false,
 }: WorkbenchCardReviewPanelProps) {
   const [inspectQuery, setInspectQuery] = useState('');
   const [extraInspectIds, setExtraInspectIds] = useState<string[]>([]);
@@ -930,6 +940,7 @@ export default function WorkbenchCardReviewPanel({
               onSingleCardVerified={onSingleCardVerified}
               onVerifyActivityChange={onVerifyActivityChange}
               onSelectCardDetail={onSelectCardDetail}
+              readOnlyOffline={readOnlyOffline}
             />
           ))}
 
@@ -951,6 +962,7 @@ export default function WorkbenchCardReviewPanel({
                 setExtraInspectIds((prev) => prev.filter((id) => id !== card.id))
               }
               onSelectCardDetail={onSelectCardDetail}
+              readOnlyOffline={readOnlyOffline}
             />
           ))}
         </div>

@@ -76,10 +76,16 @@ import {
 } from './utils/pendingCardSync';
 import {
   BLOCKED_IDENTITY_UNREADY_MESSAGE,
+  DEFAULT_CREATE_PROBE_TIMEOUT_MS,
+  DEFAULT_DRAIN_STEP_TIMEOUT_MS,
   DEFAULT_TXN_MINT_TIMEOUT_MS,
+  OFFLINE_READ_ONLY_ACTION_MESSAGE,
   computeReconnectBackoffMs,
+  formatOfflineReadOnlyBannerMessage,
   mintTxnWithTimeout,
   resolveCardMutationMode,
+  resolveCloudOfflineReadOnlyGate,
+  withBoundedTimeout,
   type CardMutationDecision,
 } from './utils/offlineSyncPolicy';
 import { ApiClientError } from './utils/apiClient';
@@ -425,6 +431,24 @@ export default function App() {
   const [membershipUnverified, setMembershipUnverified] = useState(false);
   const [cloudReconnectTick, setCloudReconnectTick] = useState(0);
   const [reconnectingCloud, setReconnectingCloud] = useState(false);
+  const [isBrowserOnline, setIsBrowserOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine !== false
+  );
+  const [cloudConnectionDropped, setCloudConnectionDropped] = useState(false);
+
+  const offlineReadOnlyGate = useMemo(
+    () =>
+      resolveCloudOfflineReadOnlyGate({
+        isCloudSignedIn: Boolean(cloudUser),
+        isOnline: isBrowserOnline,
+        connectionDropped: cloudConnectionDropped,
+        membershipUnverified,
+      }),
+    [cloudUser, isBrowserOnline, cloudConnectionDropped, membershipUnverified]
+  );
+  const offlineReadOnly = offlineReadOnlyGate.isReadOnly;
+  const offlineReadOnlyRef = useRef(offlineReadOnly);
+  offlineReadOnlyRef.current = offlineReadOnly;
 
   const activeRole: UserAccessRole = cloudUser
     ? sharedConnection
@@ -569,7 +593,9 @@ export default function App() {
     }
 
     const uid = cloudUidRef.current;
-    if (!uid || !cloudReadyRef.current || !isSelfOwnerRef.current) return;
+    if (!uid || !cloudReadyRef.current || !isSelfOwnerRef.current || offlineReadOnlyRef.current) {
+      return;
+    }
     if (themeSyncTimerRef.current) {
       window.clearTimeout(themeSyncTimerRef.current);
     }
@@ -801,6 +827,15 @@ export default function App() {
     []
   );
 
+  // Stage 0B read-only offline gate guard checked at entry of every write handler.
+  const guardWriteWhileOffline = useCallback((): boolean => {
+    if (offlineReadOnlyRef.current) {
+      showToast(OFFLINE_READ_ONLY_ACTION_MESSAGE, 'warning');
+      return false;
+    }
+    return true;
+  }, [showToast]);
+
   const updatePendingCardMutations = useCallback(
     (
       updater: (prev: PendingCardMutationMap) => PendingCardMutationMap,
@@ -1002,6 +1037,7 @@ export default function App() {
 
   const handleSaveWorkspaceName = useCallback(
     (name: string) => {
+      if (!guardWriteWhileOffline()) return;
       const clean = name.trim().slice(0, 120) || 'My Card Shop';
       updateOnboarding({ workspaceName: clean });
       if (cloudUidRef.current && cloudReadyRef.current && isSelfOwnerRef.current) {
@@ -1010,7 +1046,7 @@ export default function App() {
         );
       }
     },
-    [updateOnboarding, runCloudWrite]
+    [guardWriteWhileOffline, updateOnboarding, runCloudWrite]
   );
 
   // Auth listener (must gate Firestore listeners on authReady + verified user)
@@ -1040,6 +1076,7 @@ export default function App() {
         cloudReadyRef.current = false;
         setCloudWorkspaceReady(false);
         setMembershipUnverified(false);
+        setCloudConnectionDropped(false);
         setReconnectingCloud(false);
         stickyCheckedUidRef.current = null;
         resetKnownCloudDocs(null);
@@ -1424,8 +1461,9 @@ export default function App() {
           }
 
           // Membership confirmed active by server — hydrate saved copy if not already loaded,
-          // clear offline-membership banner, and attach live listeners.
+          // lift offline read-only gate automatically, and attach live listeners.
           setMembershipUnverified(false);
+          setCloudConnectionDropped(false);
           cachedForWorkspace = await hydrateCachedWorkspaceCopy(
             sharedConnection.workspaceOwnerId,
             `Live Shared DB (${sharedConnection.workspaceName})`
@@ -1453,6 +1491,18 @@ export default function App() {
           setSourceFilename(`Live Shared DB (${effectiveConn.workspaceName})`);
         } else {
           setMembershipUnverified(false);
+          // Fast-path Owner offline launch so startup opens cached copy read-only immediately
+          // without hanging on ensureUserWorkspaceAndMigrate.
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            setCloudConnectionDropped(true);
+            setCloudSyncing(false);
+            setReconnectingCloud(false);
+            cloudReadyRef.current = false;
+            setCloudWorkspaceReady(false);
+            setSourceFilename('Saved Local Copy (Offline)');
+            scheduleCloudReconnect();
+            return;
+          }
           const hasOfflineUserCards =
             localDataOwnerRef.current === 'offline_user' &&
             Boolean(
@@ -1503,6 +1553,8 @@ export default function App() {
           cloudUidRef.current = targetWorkspaceUid;
           cloudReadyRef.current = true;
           setCloudWorkspaceReady(true);
+          setCloudConnectionDropped(false);
+          setMembershipUnverified(false);
           setReconnectingCloud(false);
           needsReconnectRef.current = false;
           reconnectAttemptRef.current = 0;
@@ -1769,6 +1821,7 @@ export default function App() {
             disposeActiveWorkspaceSubscriptions();
             cloudReadyRef.current = false;
             setCloudWorkspaceReady(false);
+            setCloudConnectionDropped(true);
             setCloudSyncing(false);
             setReconnectingCloud(false);
             setLocalCacheChecked(true);
@@ -1785,11 +1838,12 @@ export default function App() {
       } catch (err) {
         if (!cancelled) {
           // Task 7 + Stage 0B: Keep hydrated local catalog, pending outbox, and known workspace
-          // owner ID intact; mark cloud not ready and enter the automatic reconnect scheduler.
+          // owner ID intact; enter read-only gate and automatic reconnect scheduler.
           console.error('Cloud workspace init failed:', err);
           disposeActiveWorkspaceSubscriptions();
           cloudReadyRef.current = false;
           setCloudWorkspaceReady(false);
+          setCloudConnectionDropped(true);
           setCloudSyncing(false);
           setReconnectingCloud(false);
           setLocalCacheChecked(true);
@@ -1805,6 +1859,10 @@ export default function App() {
             showToast(friendly, 'error');
           }
           scheduleCloudReconnect();
+        }
+      } finally {
+        if (!cancelled) {
+          setReconnectingCloud(false);
         }
       }
     }
@@ -2073,6 +2131,7 @@ export default function App() {
   }, [persistCatalog, updatePendingCardMutations]);
 
   const handlePushLocalToCloud = useCallback(async () => {
+    if (!guardWriteWhileOffline()) return;
     const uid = cloudUidRef.current;
     if (!uid || !catalog || !permissions.canImportReplaceDatabase) return;
     const reconciledCatalog: CardPaxCatalog = {
@@ -2145,6 +2204,7 @@ export default function App() {
     catalog,
     flushDeferredRemoteCards,
     formatCloudSyncError,
+    guardWriteWhileOffline,
     permissions.canImportReplaceDatabase,
     persistCatalog,
     pruneOrphanedCardAuxState,
@@ -2220,11 +2280,15 @@ export default function App() {
           catalogRef.current?.counters ?? countersSnapshot,
           [...(catalogRef.current?.cards ?? []), ...cardsToCreate]
         );
-        await syncCreateCardsWithCountersAtomic(uid, cardsToCreate, latestCounters, {
-          isSelfOwner: selfOwner,
-          role,
-          preserveComputedBasisIds: options?.preserveComputedBasisIds,
-        });
+        await withBoundedTimeout(
+          syncCreateCardsWithCountersAtomic(uid, cardsToCreate, latestCounters, {
+            isSelfOwner: selfOwner,
+            role,
+            preserveComputedBasisIds: options?.preserveComputedBasisIds,
+          }),
+          DEFAULT_DRAIN_STEP_TIMEOUT_MS,
+          'Timed out waiting for cloud confirmation on created cards.'
+        );
 
         if (slowSyncTimer !== null) {
           window.clearTimeout(slowSyncTimer);
@@ -2429,9 +2493,12 @@ export default function App() {
     [showToast, updateCatalog, updatePendingCardMutations]
   );
 
-  // Stage 0B: Queue-first gate checked at entry of every card mutation handler.
-  // Blocks with a plain explanation toast if user or workspace identity is not yet resolved.
+  // Stage 0B: Gate checked at entry of every card mutation handler.
+  // Blocks offline cloud workspaces (read-only) and unready workspace identity with a plain toast.
   const ensureCardMutationAllowed = useCallback((): CardMutationDecision | null => {
+    if (!guardWriteWhileOffline()) {
+      return null;
+    }
     const decision = resolveCardMutationMode({
       authReady: authReadyRef.current,
       viewerUid: activeViewerUidRef.current,
@@ -2444,7 +2511,7 @@ export default function App() {
       return null;
     }
     return decision;
-  }, [showToast]);
+  }, [guardWriteWhileOffline, showToast]);
 
   // Report #19 Task 1 + Stage 0B: Queue every signed-in card edit/sale/hold into the durable
   // pending outbox FIRST regardless of `cloudReadyRef`, and only dispatch live to Firestore when
@@ -2511,16 +2578,20 @@ export default function App() {
         inFlightPendingIdsRef.current.add(id);
       }
 
-      const writePromise = (async () => {
-        if (updatedCards.length === 1) {
-          await syncUpsertCard(uid, updatedCards[0], role);
-        } else {
-          await syncUpsertCardsBatch(uid, updatedCards, role);
-        }
-        if (extraAfterWrite) {
-          await extraAfterWrite(uid, role, selfOwner);
-        }
-      })();
+      const writePromise = withBoundedTimeout(
+        (async () => {
+          if (updatedCards.length === 1) {
+            await syncUpsertCard(uid, updatedCards[0], role);
+          } else {
+            await syncUpsertCardsBatch(uid, updatedCards, role);
+          }
+          if (extraAfterWrite) {
+            await extraAfterWrite(uid, role, selfOwner);
+          }
+        })(),
+        DEFAULT_DRAIN_STEP_TIMEOUT_MS,
+        'Timed out waiting for cloud confirmation on card updates.'
+      );
 
       writePromise
         .then(() => {
@@ -2597,7 +2668,11 @@ export default function App() {
         const toCommitCreates: PendingCardMutation[] = [];
         for (const entry of createEntries) {
           try {
-            const probe = await checkCardOnServer(uid, entry.card);
+            const probe = await withBoundedTimeout(
+              checkCardOnServer(uid, entry.card),
+              DEFAULT_CREATE_PROBE_TIMEOUT_MS,
+              'Server check timed out.'
+            );
             if (probe.exists && probe.sameContent) {
               // Already confirmed on Firestore server — clear from pending outbox directly!
               updatePendingCardMutations((prev) => {
@@ -2668,11 +2743,13 @@ export default function App() {
             inFlightPendingIdsRef.current.add(entry.cardId);
           }
           try {
-            if (updateCards.length === 1) {
-              await syncUpsertCard(uid, updateCards[0], role);
-            } else {
-              await syncUpsertCardsBatch(uid, updateCards, role);
-            }
+            await withBoundedTimeout(
+              updateCards.length === 1
+                ? syncUpsertCard(uid, updateCards[0], role)
+                : syncUpsertCardsBatch(uid, updateCards, role),
+              DEFAULT_DRAIN_STEP_TIMEOUT_MS,
+              'Timed out waiting for cloud confirmation on pending updates.'
+            );
             if (needsTxnCounterSync && catalogRef.current) {
               try {
                 let mergedCounters = reconcileCountersWithCards(
@@ -2687,10 +2764,14 @@ export default function App() {
                     );
                   }
                 }
-                await syncWorkspaceMeta(
-                  uid,
-                  { counters: mergedCounters },
-                  { isSelfOwner: selfOwner, role }
+                await withBoundedTimeout(
+                  syncWorkspaceMeta(
+                    uid,
+                    { counters: mergedCounters },
+                    { isSelfOwner: selfOwner, role }
+                  ),
+                  DEFAULT_DRAIN_STEP_TIMEOUT_MS,
+                  'Timed out syncing transaction counters.'
                 );
               } catch (counterErr) {
                 console.warn('Could not reconcile cloud TXN counters after update retry:', counterErr);
@@ -2757,10 +2838,13 @@ export default function App() {
   );
 
   // Stage 0B: Handle mid-session drops (`offline`), network recovery (`online`), and app foreground
-  // return (`visibilitychange`). Reconnects cleanly without stacking listeners and drains pending outbox once.
+  // return (`visibilitychange`). Activates read-only offline gate immediately on drop, lifts it
+  // automatically upon verified reconnect, and drains any in-flight outbox entries once.
   useEffect(() => {
     const handleOffline = () => {
+      setIsBrowserOnline(false);
       if (!activeViewerUidRef.current) return;
+      setCloudConnectionDropped(true);
       cloudReadyRef.current = false;
       setCloudWorkspaceReady(false);
       needsReconnectRef.current = true;
@@ -2768,6 +2852,7 @@ export default function App() {
     };
 
     const handleOnline = () => {
+      setIsBrowserOnline(true);
       if (!activeViewerUidRef.current) return;
       if (!cloudReadyRef.current || needsReconnectRef.current || membershipUnverified) {
         triggerCloudReconnect({ resetBackoff: true });
@@ -2780,8 +2865,13 @@ export default function App() {
 
     const handleVisibility = () => {
       if (document.visibilityState !== 'visible') return;
+      const onlineNow = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+      setIsBrowserOnline(onlineNow);
       if (!activeViewerUidRef.current) return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (!onlineNow) {
+        setCloudConnectionDropped(true);
+        return;
+      }
       if (!cloudReadyRef.current || needsReconnectRef.current || membershipUnverified) {
         triggerCloudReconnect({ resetBackoff: true });
       } else if (Object.keys(pendingCardMutationsRef.current).length > 0) {
@@ -2870,6 +2960,9 @@ export default function App() {
   // Shared lossless JSON import helper (used by header Import AND Onboarding Roll-In)
   const importCatalogFromFile = useCallback(
     async (file: File): Promise<{ ok: boolean; message: string; count?: number }> => {
+      if (!guardWriteWhileOffline()) {
+        return { ok: false, message: OFFLINE_READ_ONLY_ACTION_MESSAGE };
+      }
       if (!permissions.canImportReplaceDatabase) {
         const msg = 'Database replacement is restricted to Business Owners and Co-Owners.';
         showToast(msg, 'error');
@@ -3032,6 +3125,7 @@ export default function App() {
   );
 
   const handleRetryPendingCloudImport = useCallback(async () => {
+    if (!guardWriteWhileOffline()) return;
     const uid = cloudUidRef.current;
     if (!uid || !cloudReadyRef.current || !pendingRetryCatalog) return;
     const { catalog: rawPendingCat, filename } = pendingRetryCatalog;
@@ -3114,6 +3208,9 @@ export default function App() {
   ]);
 
   const handleStartBlankDatabase = useCallback(async () => {
+    if (!guardWriteWhileOffline()) {
+      throw new Error(OFFLINE_READ_ONLY_ACTION_MESSAGE);
+    }
     if (!permissions.canImportReplaceDatabase) return;
     if (sharedConnection) {
       showToast('Leave the shared database first before wiping your own personal database.', 'error');
@@ -3180,6 +3277,7 @@ export default function App() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (!guardWriteWhileOffline()) return;
     await importCatalogFromFile(file);
   };
 
@@ -3196,6 +3294,7 @@ export default function App() {
 
   const handleToggleTableView = useCallback(
     async (nextEnabled: boolean) => {
+      if (!guardWriteWhileOffline()) return;
       if (!cloudUser || !isSelfOwner || activeRole !== 'owner' || !activeWorkspaceOwnerId) {
         return;
       }
@@ -3377,26 +3476,29 @@ export default function App() {
 
   const handleUpdatePricingRules = useCallback(
     (next: PricingRules) => {
+      if (!guardWriteWhileOffline()) return;
       const saved = savePricingRules(next);
       setPricingRules(saved);
       showToast(
         `Saved Pricing Rules (${saved.askingMultiplierPct}% of market · reprint alert ≥ $${saved.reprintMinDollar.toFixed(2)} / ${saved.reprintMinPct}%)`
       );
     },
-    [showToast]
+    [guardWriteWhileOffline, showToast]
   );
 
   const handleSaveSetMappings = useCallback(
     (next: SetMappingMap) => {
+      if (!guardWriteWhileOffline()) return;
       setSetMappings(next);
       saveSetMappings(next);
       runCloudWrite((uid, role) => syncSetMappings(uid, next, role !== 'assistant'));
       showToast('Saved TCG set mappings');
     },
-    [showToast, runCloudWrite]
+    [guardWriteWhileOffline, showToast, runCloudWrite]
   );
 
   const handleRefreshAllPrices = useCallback(() => {
+    if (!guardWriteWhileOffline()) return;
     if (!catalog) return;
     const activeLocated = catalog.cards.filter(
       (c) => isLocatedCard(c) && (c.status === 'in_stock' || c.status === 'on_hold')
@@ -3409,14 +3511,18 @@ export default function App() {
       title: `Refresh All Prices (${activeLocated.length} active cards)`,
       targetCards: activeLocated,
     });
-  }, [catalog, showToast]);
+  }, [catalog, guardWriteWhileOffline, showToast]);
 
-  const handleRefreshSingleCard = useCallback((card: CardRecord) => {
-    setRefreshModalState({
-      title: `Refresh Price — ${card.id} ${card.name}`,
-      targetCards: [card],
-    });
-  }, []);
+  const handleRefreshSingleCard = useCallback(
+    (card: CardRecord) => {
+      if (!guardWriteWhileOffline()) return;
+      setRefreshModalState({
+        title: `Refresh Price — ${card.id} ${card.name}`,
+        targetCards: [card],
+      });
+    },
+    [guardWriteWhileOffline]
+  );
 
   const handleCreateCard = useCallback(
     (rawCard: CardRecord, counterKey: 'card_seq' | 'bin_seq' | 'slab_seq'): CardRecord | null => {
@@ -3793,6 +3899,7 @@ export default function App() {
       result: ServerVerifyResult,
       origin: VerificationOrigin = 'manual_review'
     ) => {
+      if (offlineReadOnlyRef.current) return;
       const startSnap = lastSingleVerifyStartRef.current;
       if (startSnap) {
         const wasReset = await checkWasVerificationResetSince(
@@ -3874,6 +3981,7 @@ export default function App() {
   // Manually flag a card from Card View for Workbench link/photo review (card remains in Catalog)
   const handleSendToWorkbench = useCallback(
     (card: CardRecord, reason: string) => {
+      if (!guardWriteWhileOffline()) return;
       const existing = verificationsRef.current[card.id];
       updateVerifications((prev) => ({
         ...prev,
@@ -3919,6 +4027,7 @@ export default function App() {
   // Approve reviewed/paired card in Workbench and clear its review flag
   const handleApproveReviewedCard = useCallback(
     (payload: ApproveReviewedCardPayload) => {
+      if (!guardWriteWhileOffline()) return;
       const existingCard = catalogRef.current?.cards.find((c) => c.id === payload.cardId);
       if (!existingCard) return;
 
@@ -4025,6 +4134,7 @@ export default function App() {
       requestedCardIds: string[],
       options: { isBulk: boolean }
     ): Promise<void> => {
+      if (!guardWriteWhileOffline()) return;
       const currentCatalog = catalogRef.current;
       if (!currentCatalog || requestedCardIds.length === 0) return;
 
@@ -4260,6 +4370,7 @@ export default function App() {
   // Reject a single price proposal without modifying the card record
   const handleRejectPriceProposal = useCallback(
     (cardId: string) => {
+      if (!guardWriteWhileOffline()) return;
       const cur = verificationsRef.current[cardId];
       if (!cur || cur.proposalStatus !== 'pending' || approvingCardIdsRef.current.has(cardId)) {
         return;
@@ -4277,12 +4388,13 @@ export default function App() {
       });
       showToast(`Rejected price proposal for ${cardId} — market price unchanged`);
     },
-    [updateVerifications, showToast]
+    [guardWriteWhileOffline, updateVerifications, showToast]
   );
 
   // Dismiss a superseded proposal notice cleanly (Task 2a)
   const handleDismissSupersededProposal = useCallback(
     (cardId: string) => {
+      if (!guardWriteWhileOffline()) return;
       updateVerifications((prev) => {
         const latest = prev[cardId];
         if (!latest || latest.proposalStatus !== 'superseded') return prev;
@@ -4317,6 +4429,7 @@ export default function App() {
   // Deletes ONLY verification records (Firestore `verifications` subcollection + local cache).
   // NEVER touches or modifies any card documents.
   const handleResetVerificationState = useCallback(async (): Promise<string | null> => {
+    if (!guardWriteWhileOffline()) return OFFLINE_READ_ONLY_ACTION_MESSAGE;
     if (!permissions.canImportReplaceDatabase || resettingVerifications) return null;
 
     const blockedReason = getResetBlockedReason();
@@ -4434,6 +4547,12 @@ export default function App() {
   // - Task 7: Batches up to 20 cards per `/api/cards/verify-batch` request with 3 concurrent batches and skips fresh unchanged cards.
   const runDailyVerificationSweep = useCallback(
     async (isManual = false, options?: { forceRecheck?: boolean }) => {
+      if (offlineReadOnlyRef.current) {
+        if (isManual) {
+          showToast(OFFLINE_READ_ONLY_ACTION_MESSAGE, 'warning');
+        }
+        return;
+      }
       const currentCatalog = catalogRef.current;
       if (!currentCatalog || auditRunningRef.current) return;
       const candidates = currentCatalog.cards.filter(
@@ -4917,7 +5036,15 @@ export default function App() {
 
   // Trigger daily automated verification ONLY if the user explicitly opted in (default OFF)
   useEffect(() => {
-    if (!autoDailyAuditEnabled || !catalog || loading || autoAuditTriggeredRef.current) return;
+    if (
+      !autoDailyAuditEnabled ||
+      !catalog ||
+      loading ||
+      offlineReadOnly ||
+      autoAuditTriggeredRef.current
+    ) {
+      return;
+    }
     if (isDailyAuditDue(dailyAudit.lastRunAt)) {
       autoAuditTriggeredRef.current = true;
       const timer = window.setTimeout(() => {
@@ -4925,7 +5052,14 @@ export default function App() {
       }, 1500);
       return () => window.clearTimeout(timer);
     }
-  }, [autoDailyAuditEnabled, catalog, loading, dailyAudit.lastRunAt, runDailyVerificationSweep]);
+  }, [
+    autoDailyAuditEnabled,
+    catalog,
+    loading,
+    offlineReadOnly,
+    dailyAudit.lastRunAt,
+    runDailyVerificationSweep,
+  ]);
 
   const mintNextTxnId = useCallback(async (): Promise<{
     txnId: string;
@@ -5347,6 +5481,7 @@ export default function App() {
 
   const handleAddBulkBox = useCallback(
     (box: BulkBoxRecord) => {
+      if (!guardWriteWhileOffline()) return;
       updateCatalog((prev) => ({
         ...prev,
         bulk_boxes: [...(prev.bulk_boxes ?? []), box],
@@ -5354,11 +5489,12 @@ export default function App() {
       runCloudWrite((uid, role) => syncUpsertBulkBox(uid, box, role));
       showToast(`Added bulk box ${box.id}`);
     },
-    [updateCatalog, showToast, runCloudWrite]
+    [guardWriteWhileOffline, updateCatalog, showToast, runCloudWrite]
   );
 
   const handleUpdateBulkBox = useCallback(
     (updated: BulkBoxRecord, toastMessage?: string) => {
+      if (!guardWriteWhileOffline()) return;
       updateCatalog((prev) => ({
         ...prev,
         bulk_boxes: (prev.bulk_boxes ?? []).map((b) =>
@@ -5370,11 +5506,12 @@ export default function App() {
         showToast(toastMessage);
       }
     },
-    [updateCatalog, showToast, runCloudWrite]
+    [guardWriteWhileOffline, updateCatalog, showToast, runCloudWrite]
   );
 
   const handleCreateBulkBoxFromCards = useCallback(
     (box: BulkBoxRecord, updatedCards: CardRecord[], toastMessage: string) => {
+      if (!guardWriteWhileOffline()) return;
       const map = new Map(updatedCards.map((c) => [c.id, c]));
       updateCatalog((prev) => ({
         ...prev,
@@ -5387,7 +5524,7 @@ export default function App() {
       });
       showToast(toastMessage);
     },
-    [updateCatalog, showToast, runCloudWrite]
+    [guardWriteWhileOffline, updateCatalog, showToast, runCloudWrite]
   );
 
   const selectedCard = useMemo(() => {
@@ -5635,6 +5772,7 @@ export default function App() {
               canEditWorkspaceSettings={Boolean(
                 cloudUser && !sharedConnection && activeRole === 'owner'
               )}
+              readOnlyOffline={offlineReadOnly}
               onToggleTableView={handleToggleTableView}
               onSignIn={handleCloudSignIn}
               onSignOut={handleCloudSignOut}
@@ -5676,12 +5814,15 @@ export default function App() {
               onOpenWorkbenchProposals={openWorkbenchProposals}
               onOpenLabels={() => setActiveView('labels')}
               onRunDailyCheck={() => runDailyVerificationSweep(true)}
+              readOnlyOffline={offlineReadOnly}
             />
             {permissions.canImportReplaceDatabase && (
               <button
                 type="button"
+                disabled={offlineReadOnly}
+                title={offlineReadOnly ? OFFLINE_READ_ONLY_ACTION_MESSAGE : 'Import CardPax JSON catalog'}
                 onClick={() => fileInputRef.current?.click()}
-                className="min-h-[40px] px-3 sm:px-3.5 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] text-xs sm:text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                className="min-h-[40px] px-3 sm:px-3.5 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-ink)] text-xs sm:text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
               >
                 <Upload className="w-4 h-4" />
                 <span className="hidden lg:inline">Import</span>
@@ -5867,22 +6008,18 @@ export default function App() {
           </div>
         )}
 
-        {/* Stage 0B: Subtle offline unverified-membership status banner with Retry button */}
-        {!loading && Boolean(cloudUser) && Boolean(sharedConnection) && membershipUnverified && (
+        {/* Stage 0B: Single unified offline read-only banner shown whenever the cloud offline gate is active */}
+        {!loading && offlineReadOnly && (
           <div
             role="status"
-            className="mb-4 rounded-2xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[var(--pm-ink-muted)] print:hidden"
+            data-testid="offline-readonly-banner"
+            className="mb-4 rounded-2xl border border-amber-300/90 dark:border-amber-700/70 bg-amber-50/95 dark:bg-amber-950/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950 dark:text-amber-100 print:hidden"
           >
             <div className="flex items-start gap-2.5 min-w-0">
-              <AlertCircle className="w-4 h-4 text-[var(--pm-accent)] shrink-0 mt-0.5" />
+              <AlertCircle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
               <div className="min-w-0">
-                <p className="font-semibold text-[var(--pm-ink)]">
-                  Offline — showing saved copy of {sharedConnection?.workspaceName} (
-                  {activeRole === 'co_owner' ? 'Co-Owner' : 'Assistant'})
-                </p>
-                <p className="mt-0.5">
-                  Membership could not be verified yet. Your saved catalog and any offline changes
-                  remain intact and will sync automatically when reconnected.
+                <p className="font-semibold leading-relaxed">
+                  {formatOfflineReadOnlyBannerMessage(Object.keys(pendingCardMutations).length)}
                 </p>
               </div>
             </div>
@@ -5890,7 +6027,7 @@ export default function App() {
               type="button"
               disabled={reconnectingCloud}
               onClick={() => triggerCloudReconnect({ manual: true })}
-              className="min-h-[34px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-hover)] text-[var(--pm-ink)] font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors disabled:opacity-60"
+              className="min-h-[34px] px-3 rounded-xl border border-amber-400/80 dark:border-amber-700 bg-white/85 dark:bg-amber-900/40 hover:opacity-90 text-amber-950 dark:text-amber-100 font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5 shrink-0 transition-opacity disabled:opacity-60"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${reconnectingCloud ? 'animate-spin' : ''}`} />
               {reconnectingCloud ? 'Checking...' : 'Retry'}
@@ -5898,9 +6035,10 @@ export default function App() {
           </div>
         )}
 
-        {/* Unacknowledged Local Card Sync Banner (Report #19 Task 2: visible pending / failed status + retry) */}
+        {/* Unacknowledged Local Card Sync Banner (shown when online and in-flight entries are draining or failed) */}
         {!loading &&
           Boolean(cloudUser) &&
+          !offlineReadOnly &&
           Object.keys(pendingCardMutations).length > 0 && (() => {
             const entries = Object.values(pendingCardMutations);
             const failedEntries = entries.filter((e) => e.status === 'failed');
@@ -6086,6 +6224,7 @@ export default function App() {
                 onOpenWorkbenchProposals={openWorkbenchProposals}
                 onBatchUpdateCards={handleBatchUpdateCards}
                 onCreateBulkBoxFromCards={handleCreateBulkBoxFromCards}
+                readOnlyOffline={offlineReadOnly}
               />
             )}
 
@@ -6134,6 +6273,7 @@ export default function App() {
                 pricingRules={pricingRules}
                 canEditPricingRules={permissions.canEditPricingRules}
                 onUpdatePricingRules={handleUpdatePricingRules}
+                readOnlyOffline={offlineReadOnly}
               />
             )}
 
@@ -6149,6 +6289,7 @@ export default function App() {
                 onUndoSale={handleUndoSale}
                 onInspectCard={setSelectedCardId}
                 onCreateCardsBatch={handleCreateCardsBatch}
+                readOnlyOffline={offlineReadOnly}
               />
             )}
 
@@ -6165,6 +6306,7 @@ export default function App() {
                 onCreateCardsBatch={handleCreateCardsBatch}
                 onSelectCard={setSelectedCardId}
                 onOpenLabels={() => setActiveView('labels')}
+                readOnlyOffline={offlineReadOnly}
               />
             )}
 
@@ -6175,6 +6317,7 @@ export default function App() {
                 onUpdateLabelBatch={handleUpdateLabelBatch}
                 onSelectCard={setSelectedCardId}
                 onGoToIntake={() => setActiveView('intake')}
+                readOnlyOffline={offlineReadOnly}
               />
             )}
 
@@ -6187,6 +6330,7 @@ export default function App() {
                 )}
                 onAddBox={handleAddBulkBox}
                 onUpdateBox={handleUpdateBulkBox}
+                readOnlyOffline={offlineReadOnly}
               />
             )}
 
@@ -6199,6 +6343,7 @@ export default function App() {
                 onUpdateCard={handleUpdateCard}
                 onOpenLabels={() => setActiveView('labels')}
                 onOpenBulkBoxes={() => setActiveView('bulk')}
+                readOnlyOffline={offlineReadOnly}
               />
             )}
           </>
@@ -6291,6 +6436,7 @@ export default function App() {
             card={selectedCard}
             canViewCostBasis={permissions.canViewCostBasis}
             canDelete={permissions.canDeleteRecords}
+            readOnlyOffline={offlineReadOnly}
             onClose={() => setSelectedCardId(null)}
             onUpdateCard={handleUpdateCard}
             onRefreshPrice={handleRefreshSingleCard}
@@ -6304,6 +6450,7 @@ export default function App() {
             setMappings={setMappings}
             verification={cardVerifications[previewCard.id]}
             customPhotoUrl={customCardPhotos[previewCard.id]}
+            readOnlyOffline={offlineReadOnly}
             onVerificationResult={handleSingleCardVerified}
             onVerifyActivityChange={handleVerifyActivityChange}
             onSendToWorkbench={handleSendToWorkbench}

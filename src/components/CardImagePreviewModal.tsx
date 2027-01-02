@@ -24,6 +24,7 @@ import {
   verifyCardViaServer,
 } from '../utils/cardVerification';
 import { formatUserFriendlyError } from '../utils/userErrors';
+import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
 
 interface CardImagePreviewModalProps {
   card: CardRecord;
@@ -39,6 +40,7 @@ interface CardImagePreviewModalProps {
   onSendToWorkbench?: (card: CardRecord, reason: string) => void;
   onClose: () => void;
   onOpenDetail?: (cardId: string) => void;
+  readOnlyOffline?: boolean;
 }
 
 export default function CardImagePreviewModal({
@@ -51,6 +53,7 @@ export default function CardImagePreviewModal({
   onSendToWorkbench,
   onClose,
   onOpenDetail,
+  readOnlyOffline = false,
 }: CardImagePreviewModalProps) {
   const [loading, setLoading] = useState(false);
   const [liveResult, setLiveResult] = useState<ServerVerifyResult | null>(null);
@@ -129,6 +132,13 @@ export default function CardImagePreviewModal({
     ) {
       setImgSrc(verification.imageUrl);
       setFallbackSrc(verification.fallbackImageUrl || null);
+      setLoading(false);
+      return;
+    }
+    // Offline read-only: display saved artwork without triggering a doomed network lookup
+    if (readOnlyOffline) {
+      setImgSrc(verification?.imageUrl || null);
+      setFallbackSrc(verification?.fallbackImageUrl || null);
       setLoading(false);
       return;
     }
@@ -282,6 +292,8 @@ export default function CardImagePreviewModal({
               {onSendToWorkbench && (
                 <button
                   type="button"
+                  disabled={readOnlyOffline}
+                  title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                   onClick={() => {
                     onSendToWorkbench(
                       card,
@@ -289,7 +301,7 @@ export default function CardImagePreviewModal({
                     );
                     onClose();
                   }}
-                  className="min-h-[36px] px-3 rounded-xl bg-[#E04F26] hover:bg-[#C33E18] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  className="min-h-[36px] px-3 rounded-xl bg-[#E04F26] hover:bg-[#C33E18] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                 >
                   <Wrench className="w-3.5 h-3.5" />
                   Fix in Workbench
@@ -416,9 +428,10 @@ export default function CardImagePreviewModal({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={loading}
+              disabled={loading || readOnlyOffline}
+              title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
               onClick={() => void runLiveVerify(true)}
-              className="min-h-[40px] px-3.5 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] hover:bg-[#EFE8D8] disabled:opacity-40 text-xs font-semibold text-[#14213D] flex items-center gap-1.5"
+              className="min-h-[40px] px-3.5 rounded-xl border border-[#DFD5BC] bg-[#FAF6EE] hover:bg-[#EFE8D8] disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold text-[#14213D] flex items-center gap-1.5"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               Re-verify &amp; Price
@@ -426,11 +439,13 @@ export default function CardImagePreviewModal({
             {onSendToWorkbench && !isProblem && (
               <button
                 type="button"
+                disabled={readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                 onClick={() => {
                   onSendToWorkbench(card, 'Flagged manually from Card View for re-pairing or photo update');
                   onClose();
                 }}
-                className="min-h-[40px] px-3 rounded-xl border border-[#DFD5BC] bg-white hover:bg-[#FFF5F2] hover:border-[#E04F26]/50 text-xs font-semibold text-[#51607A] hover:text-[#E04F26] flex items-center gap-1.5"
+                className="min-h-[40px] px-3 rounded-xl border border-[#DFD5BC] bg-white hover:bg-[#FFF5F2] hover:border-[#E04F26]/50 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-[#51607A] hover:text-[#E04F26] flex items-center gap-1.5"
               >
                 <Wrench className="w-3.5 h-3.5" />
                 Pair / Fix

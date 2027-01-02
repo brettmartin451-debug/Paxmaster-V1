@@ -34,6 +34,7 @@ import {
   loadReportsPreferences,
   saveReportsPreferences,
 } from '../utils/reportsAnalytics';
+import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
 
 interface ReportsViewProps {
   cards: CardRecord[];
@@ -43,6 +44,7 @@ interface ReportsViewProps {
   onUpdateCard: (updated: CardRecord, toastMsg?: string) => void;
   onOpenLabels: () => void;
   onOpenBulkBoxes: () => void;
+  readOnlyOffline?: boolean;
 }
 
 export default function ReportsView({
@@ -53,6 +55,7 @@ export default function ReportsView({
   onUpdateCard,
   onOpenLabels,
   onOpenBulkBoxes,
+  readOnlyOffline = false,
 }: ReportsViewProps) {
   // Default Sold range to All Time (no hardcoded user-specific calendar date)
   const [startDate, setStartDate] = useState<string>('');
@@ -685,8 +688,10 @@ export default function ReportsView({
                   </button>
                   <button
                     type="button"
+                    disabled={readOnlyOffline}
+                    title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                     onClick={() => onReleaseHold(card)}
-                    className="min-h-[40px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] text-xs font-semibold text-[var(--pm-ink)] flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                    className="min-h-[40px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-[var(--pm-ink)] flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
                   >
                     <PlayCircle className="w-3.5 h-3.5" />
                     Release
@@ -1045,6 +1050,7 @@ export default function ReportsView({
                         {canDiscount && (
                           <button
                             type="button"
+                            disabled={readOnlyOffline}
                             onClick={() =>
                               onUpdateCard(
                                 {
@@ -1056,13 +1062,15 @@ export default function ReportsView({
                               )
                             }
                             title={
-                              discountBelowCost
-                                ? 'Warning: -10% markdown drops below recorded cost basis'
-                                : discountedMarginPct !== null
-                                  ? `Leaves ${discountedMarginPct.toFixed(0)}% gross margin after markdown`
-                                  : undefined
+                              readOnlyOffline
+                                ? OFFLINE_READ_ONLY_ACTION_MESSAGE
+                                : discountBelowCost
+                                  ? 'Warning: -10% markdown drops below recorded cost basis'
+                                  : discountedMarginPct !== null
+                                    ? `Leaves ${discountedMarginPct.toFixed(0)}% gross margin after markdown`
+                                    : undefined
                             }
-                            className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                            className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                               discountBelowCost
                                 ? 'bg-red-500/10 border-red-500/40 text-[#B91C1C] dark:text-[#F87171] hover:bg-red-500/20'
                                 : 'bg-[var(--pm-surface-muted)] border-[var(--pm-border)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] text-[var(--pm-ink)]'
@@ -1082,6 +1090,8 @@ export default function ReportsView({
                         {card.placement !== 'bulk_bin' && (
                           <button
                             type="button"
+                            disabled={readOnlyOffline}
+                            title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                             onClick={() =>
                               onUpdateCard(
                                 {
@@ -1091,7 +1101,7 @@ export default function ReportsView({
                                 `Moved ${card.id} to Bulk Bin.`
                               )
                             }
-                            className="min-h-[36px] px-3 rounded-xl border border-[var(--pm-border)] hover:bg-[var(--pm-surface-hover)] text-xs font-semibold text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                            className="min-h-[36px] px-3 rounded-xl border border-[var(--pm-border)] hover:bg-[var(--pm-surface-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
                           >
                             <Archive className="w-3.5 h-3.5" />
                             Move to Bin

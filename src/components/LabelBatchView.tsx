@@ -21,6 +21,7 @@ import {
   isLocatedCard,
 } from '../utils/catalogUtils';
 import { formatUserFriendlyError } from '../utils/userErrors';
+import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
 import {
   EXPORT_OPTIONS_META,
   type ExportOption,
@@ -56,6 +57,7 @@ import LabelStudioPanel from './LabelStudioPanel';
 interface LabelBatchViewProps {
   catalog: CardPaxCatalog;
   priceUpdateCardIds?: Set<string>;
+  readOnlyOffline?: boolean;
   onUpdateLabelBatch: (
     cardIds: string[],
     labelStatus: 'pending' | 'batched' | 'printed',
@@ -71,6 +73,7 @@ type WorkspaceTab = 'queue' | 'studio';
 export default function LabelBatchView({
   catalog,
   priceUpdateCardIds,
+  readOnlyOffline = false,
   onUpdateLabelBatch,
   onSelectCard,
   onGoToIntake,
@@ -813,8 +816,10 @@ export default function LabelBatchView({
                   {activeTab === 'pending' && currentList.length > 0 && (
                     <button
                       type="button"
+                      disabled={readOnlyOffline}
+                      title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                       onClick={() => handleAssignBatch('batched')}
-                      className="min-h-[38px] px-3.5 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                      className="min-h-[38px] px-3.5 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-primary-fg)] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
                     >
                       <Layers className="w-3.5 h-3.5" />
                       Group into {targetBatchName} (
@@ -825,8 +830,10 @@ export default function LabelBatchView({
                   {(activeTab === 'pending' || activeTab === 'batched') && currentList.length > 0 && (
                     <button
                       type="button"
+                      disabled={readOnlyOffline}
+                      title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                       onClick={() => handleAssignBatch('printed')}
-                      className="min-h-[38px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                      className="min-h-[38px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
                     >
                       <Check className="w-3.5 h-3.5" />
                       Mark Printed ({visibleSelectedCards.length || currentList.length})
@@ -874,8 +881,10 @@ export default function LabelBatchView({
                   {activeTab === 'pending' && (
                     <button
                       type="button"
+                      disabled={readOnlyOffline}
+                      title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                       onClick={onGoToIntake}
-                      className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-sm font-semibold"
+                      className="min-h-[44px] px-5 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm font-semibold"
                     >
                       Add Card via Intake
                     </button>

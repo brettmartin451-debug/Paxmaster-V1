@@ -188,3 +188,114 @@ export function mintTxnWithTimeout<TCloud, TLocal>(
     );
   });
 }
+
+export const OFFLINE_READ_ONLY_BANNER_HEADLINE =
+  "You're offline — the catalog is read-only. Changes are paused until the connection returns.";
+
+export const OFFLINE_READ_ONLY_ACTION_MESSAGE =
+  "You're offline — changes are paused until the connection returns.";
+
+export type CloudOfflineReadOnlyReason =
+  | 'browser_offline'
+  | 'membership_unverified'
+  | 'connection_dropped';
+
+export interface CloudOfflineReadOnlyGateInput {
+  /** True only when signed into a cloud account (signed-out Local Browser Mode is never gated). */
+  isCloudSignedIn: boolean;
+  /** True when the browser reports online (`navigator.onLine !== false`). */
+  isOnline: boolean;
+  /** True when the live cloud workspace connection dropped after having been ready (or failed to connect). */
+  connectionDropped: boolean;
+  /** True when shared-workspace membership could not be verified at startup (saved-copy path). */
+  membershipUnverified: boolean;
+}
+
+export interface CloudOfflineReadOnlyGateDecision {
+  isReadOnly: boolean;
+  reason: CloudOfflineReadOnlyReason | null;
+}
+
+/**
+ * Pure Stage 0B read-only gate for cloud workspaces:
+ * - Signed-out Local Browser Mode (`isCloudSignedIn: false`) is NEVER gated.
+ * - Signed-in cloud workspace is read-only whenever ANY trigger is active:
+ *   1. Browser reports offline (`!isOnline`)
+ *   2. Startup membership could not be verified (`membershipUnverified`)
+ *   3. Workspace connection dropped (`connectionDropped`)
+ * - Lifts automatically as soon as the cloud workspace is online, verified, and connected.
+ */
+export function resolveCloudOfflineReadOnlyGate(
+  input: CloudOfflineReadOnlyGateInput
+): CloudOfflineReadOnlyGateDecision {
+  if (!input.isCloudSignedIn) {
+    return { isReadOnly: false, reason: null };
+  }
+  if (!input.isOnline) {
+    return { isReadOnly: true, reason: 'browser_offline' };
+  }
+  if (input.membershipUnverified) {
+    return { isReadOnly: true, reason: 'membership_unverified' };
+  }
+  if (input.connectionDropped) {
+    return { isReadOnly: true, reason: 'connection_dropped' };
+  }
+  return { isReadOnly: false, reason: null };
+}
+
+/**
+ * Formats the single unified offline read-only banner copy.
+ * Appends "N change(s) waiting to sync." only when in-flight outbox entries exist.
+ */
+export function formatOfflineReadOnlyBannerMessage(pendingCount: number): string {
+  const safeCount = Number.isFinite(pendingCount) && pendingCount > 0 ? Math.floor(pendingCount) : 0;
+  if (safeCount === 0) {
+    return OFFLINE_READ_ONLY_BANNER_HEADLINE;
+  }
+  return `${OFFLINE_READ_ONLY_BANNER_HEADLINE} ${safeCount} ${safeCount === 1 ? 'change' : 'changes'} waiting to sync.`;
+}
+
+export const DEFAULT_DRAIN_STEP_TIMEOUT_MS = 12_000;
+export const DEFAULT_CREATE_PROBE_TIMEOUT_MS = 5_000;
+
+/**
+ * Bounds an awaited cloud operation (e.g. reconnect outbox drain step or server probe)
+ * so a stalled Firestore promise during a network transition can never wedge retry state.
+ * Clears its timer on settlement and swallows any late resolution/rejection cleanly.
+ */
+export function withBoundedTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number = DEFAULT_DRAIN_STEP_TIMEOUT_MS,
+  timeoutMessage = 'Cloud sync timed out while waiting for server response.'
+): Promise<T> {
+  const safeTimeout =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : DEFAULT_DRAIN_STEP_TIMEOUT_MS;
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const err = new Error(timeoutMessage) as Error & { code?: string };
+      err.code = 'deadline-exceeded';
+      reject(err);
+    }, safeTimeout);
+
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+

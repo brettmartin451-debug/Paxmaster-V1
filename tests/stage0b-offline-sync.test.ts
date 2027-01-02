@@ -4,12 +4,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   BLOCKED_IDENTITY_UNREADY_MESSAGE,
+  DEFAULT_CREATE_PROBE_TIMEOUT_MS,
+  DEFAULT_DRAIN_STEP_TIMEOUT_MS,
   DEFAULT_TXN_MINT_TIMEOUT_MS,
+  OFFLINE_READ_ONLY_ACTION_MESSAGE,
+  OFFLINE_READ_ONLY_BANNER_HEADLINE,
   classifyMembershipError,
   classifyMembershipSnapshot,
   computeReconnectBackoffMs,
+  formatOfflineReadOnlyBannerMessage,
   mintTxnWithTimeout,
   resolveCardMutationMode,
+  resolveCloudOfflineReadOnlyGate,
+  withBoundedTimeout,
 } from '../src/utils/offlineSyncPolicy.ts';
 import {
   loadPendingCardMutations,
@@ -430,3 +437,174 @@ test('Stage 0B (Bug #21 regression): zero lazy chunk imports in core offline scr
   // 6. Content-hashed Vite /assets are served with immutable caching for reliable offline cache hits
   assert.match(serverSource, /app\.use\(\s*'\/assets'[\s\S]*?immutable:\s*true/);
 });
+
+test('Stage 0B (Scope Change): resolveCloudOfflineReadOnlyGate gates signed-in cloud workspaces on any offline trigger and never gates Local Browser Mode', () => {
+  // 1. Signed-out Local Browser Mode is NEVER gated, even when offline, dropped, and unverified
+  assert.deepEqual(
+    resolveCloudOfflineReadOnlyGate({
+      isCloudSignedIn: false,
+      isOnline: false,
+      connectionDropped: true,
+      membershipUnverified: true,
+    }),
+    { isReadOnly: false, reason: null }
+  );
+
+  // 2. Signed-in cloud workspace: browser offline triggers gate
+  assert.deepEqual(
+    resolveCloudOfflineReadOnlyGate({
+      isCloudSignedIn: true,
+      isOnline: false,
+      connectionDropped: false,
+      membershipUnverified: false,
+    }),
+    { isReadOnly: true, reason: 'browser_offline' }
+  );
+
+  // 3. Signed-in cloud workspace: startup unverified membership triggers gate even if browser reports online
+  assert.deepEqual(
+    resolveCloudOfflineReadOnlyGate({
+      isCloudSignedIn: true,
+      isOnline: true,
+      connectionDropped: false,
+      membershipUnverified: true,
+    }),
+    { isReadOnly: true, reason: 'membership_unverified' }
+  );
+
+  // 4. Signed-in cloud workspace: live connection drop triggers gate even if browser reports online
+  assert.deepEqual(
+    resolveCloudOfflineReadOnlyGate({
+      isCloudSignedIn: true,
+      isOnline: true,
+      connectionDropped: true,
+      membershipUnverified: false,
+    }),
+    { isReadOnly: true, reason: 'connection_dropped' }
+  );
+
+  // 5. Signed-in cloud workspace: online, verified, and connected lifts the gate automatically
+  assert.deepEqual(
+    resolveCloudOfflineReadOnlyGate({
+      isCloudSignedIn: true,
+      isOnline: true,
+      connectionDropped: false,
+      membershipUnverified: false,
+    }),
+    { isReadOnly: false, reason: null }
+  );
+});
+
+test('Stage 0B (Scope Change): formatOfflineReadOnlyBannerMessage renders exact copy with optional pending count', () => {
+  assert.equal(
+    OFFLINE_READ_ONLY_BANNER_HEADLINE,
+    "You're offline — the catalog is read-only. Changes are paused until the connection returns."
+  );
+  assert.equal(formatOfflineReadOnlyBannerMessage(0), OFFLINE_READ_ONLY_BANNER_HEADLINE);
+  assert.equal(formatOfflineReadOnlyBannerMessage(-2), OFFLINE_READ_ONLY_BANNER_HEADLINE);
+  assert.equal(formatOfflineReadOnlyBannerMessage(Number.NaN), OFFLINE_READ_ONLY_BANNER_HEADLINE);
+  assert.equal(
+    formatOfflineReadOnlyBannerMessage(1),
+    "You're offline — the catalog is read-only. Changes are paused until the connection returns. 1 change waiting to sync."
+  );
+  assert.equal(
+    formatOfflineReadOnlyBannerMessage(3),
+    "You're offline — the catalog is read-only. Changes are paused until the connection returns. 3 changes waiting to sync."
+  );
+});
+
+test('Stage 0B (Report #22 Defect 1): withBoundedTimeout resolves fast work, rejects stalled promises with deadline-exceeded, and swallows late rejections', async () => {
+  assert.equal(DEFAULT_DRAIN_STEP_TIMEOUT_MS, 12_000);
+  assert.equal(DEFAULT_CREATE_PROBE_TIMEOUT_MS, 5_000);
+
+  // 1. Fast resolution passes through intact
+  const okVal = await withBoundedTimeout(Promise.resolve('synced'), 100);
+  assert.equal(okVal, 'synced');
+
+  // 2. Fast rejection propagates original error
+  await assert.rejects(
+    withBoundedTimeout(Promise.reject(new Error('permission-denied')), 100),
+    /permission-denied/
+  );
+
+  // 3. Stalled promise rejects with code === 'deadline-exceeded' and swallows late settlement
+  let resolveHung!: (value: string) => void;
+  const hungPromise = new Promise<string>((resolve) => {
+    resolveHung = resolve;
+  });
+  await assert.rejects(
+    withBoundedTimeout(hungPromise, 25, 'Cloud drain step timed out'),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal((err as Error & { code?: string }).code, 'deadline-exceeded');
+      assert.match(err.message, /Cloud drain step timed out/);
+      return true;
+    }
+  );
+  resolveHung('late-value');
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 4. Stalled promise that rejects AFTER timeout does not cause unhandled rejection
+  let rejectHung!: (err: Error) => void;
+  const hungRejectPromise = new Promise<string>((_, reject) => {
+    rejectHung = reject;
+  });
+  await assert.rejects(
+    withBoundedTimeout(hungRejectPromise, 25),
+    (err: unknown) => (err as Error & { code?: string }).code === 'deadline-exceeded'
+  );
+  rejectHung(new Error('late-network-abort'));
+  await new Promise((r) => setTimeout(r, 15));
+});
+
+test('Stage 0B (Scope Change + Defect 1): source invariants for unified offline banner, bounded drain timeouts, and write-disabled views', () => {
+  const root = process.cwd();
+  const appSource = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+
+  // 1. App.tsx computes gate via resolveCloudOfflineReadOnlyGate and renders one unified offline-readonly-banner
+  assert.match(appSource, /resolveCloudOfflineReadOnlyGate\(/);
+  assert.match(appSource, /data-testid="offline-readonly-banner"/);
+  assert.match(appSource, /formatOfflineReadOnlyBannerMessage\(Object\.keys\(pendingCardMutations\)\.length\)/);
+  assert.match(appSource, /!offlineReadOnly\s*&&\s*Object\.keys\(pendingCardMutations\)\.length > 0/);
+  assert.match(appSource, /guardWriteWhileOffline\(/);
+
+  // 2. Report #22 Defect 1: retry drain and create probe use withBoundedTimeout and always release locks in finally
+  assert.match(appSource, /withBoundedTimeout\(/);
+  assert.match(
+    appSource,
+    /finally\s*\{\s*retryingPendingRef\.current = false;\s*setRetryingPendingSync\(false\);\s*\}/
+  );
+  assert.match(
+    appSource,
+    /finally\s*\{\s*if \(!cancelled\) \{\s*setReconnectingCloud\(false\);\s*\}\s*\}/
+  );
+
+  // 3. Every write-capable view/modal receives readOnlyOffline={offlineReadOnly} and wires OFFLINE_READ_ONLY_ACTION_MESSAGE
+  const gatedViews = [
+    'src/components/SellModeView.tsx',
+    'src/components/IntakeView.tsx',
+    'src/components/WorkbenchView.tsx',
+    'src/components/WorkbenchPriceProposalsPanel.tsx',
+    'src/components/WorkbenchCardReviewPanel.tsx',
+    'src/components/CardDetailModal.tsx',
+    'src/components/CardImagePreviewModal.tsx',
+    'src/components/CatalogView.tsx',
+    'src/components/ReportsView.tsx',
+    'src/components/BulkBoxesView.tsx',
+    'src/components/LabelBatchView.tsx',
+    'src/components/CloudAccountMenu.tsx',
+    'src/components/NotificationsMenu.tsx',
+  ];
+
+  assert.ok(OFFLINE_READ_ONLY_ACTION_MESSAGE.length > 0);
+  for (const relPath of gatedViews) {
+    const src = fs.readFileSync(path.join(root, relPath), 'utf8');
+    assert.match(src, /readOnlyOffline\?:\s*boolean/, `${relPath} must accept readOnlyOffline prop`);
+    assert.match(
+      src,
+      /OFFLINE_READ_ONLY_ACTION_MESSAGE/,
+      `${relPath} must surface OFFLINE_READ_ONLY_ACTION_MESSAGE on disabled write controls`
+    );
+  }
+});
+

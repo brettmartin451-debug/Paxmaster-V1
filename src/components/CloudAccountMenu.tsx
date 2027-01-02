@@ -20,6 +20,7 @@ import {
   type SharedWorkspaceConnection,
   type UserAccessRole,
 } from '../utils/workspaceAccess';
+import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
 
 interface CloudAccountMenuProps {
   user: User | null;
@@ -38,6 +39,7 @@ interface CloudAccountMenuProps {
   tableViewSaving?: boolean;
   canViewWorkspaceSettings?: boolean;
   canEditWorkspaceSettings?: boolean;
+  readOnlyOffline?: boolean;
   onToggleTableView?: (nextEnabled: boolean) => void;
   onSignIn: () => void;
   onSignOut: () => void;
@@ -66,6 +68,7 @@ export default function CloudAccountMenu({
   tableViewSaving = false,
   canViewWorkspaceSettings = false,
   canEditWorkspaceSettings = false,
+  readOnlyOffline = false,
   onToggleTableView,
   onSignIn,
   onSignOut,
@@ -220,6 +223,8 @@ export default function CloudAccountMenu({
         )}
         {syncing ? (
           <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--pm-accent)]" />
+        ) : readOnlyOffline ? (
+          <CloudOff className="w-3.5 h-3.5 text-amber-600" />
         ) : syncError ? (
           <CloudOff className="w-3.5 h-3.5 text-red-600" />
         ) : (
@@ -314,6 +319,13 @@ export default function CloudAccountMenu({
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--pm-accent)]" />
                     <span>Syncing catalog with cloud...</span>
                   </>
+                ) : readOnlyOffline ? (
+                  <div className="flex items-start gap-2 min-w-0">
+                    <CloudOff className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                    <span className="text-amber-800 dark:text-amber-300 leading-snug">
+                      Offline — read-only catalog
+                    </span>
+                  </div>
                 ) : syncError ? (
                   <div className="flex items-start gap-2 min-w-0">
                     <CloudOff className="w-3.5 h-3.5 text-red-600 shrink-0 mt-0.5" />
@@ -345,9 +357,11 @@ export default function CloudAccountMenu({
                         Table View
                       </p>
                       <p className="text-[10.5px] text-[var(--pm-ink-muted)]">
-                        {canEditWorkspaceSettings
-                          ? 'Workspace release switch'
-                          : 'Read-only · Owner setting'}
+                        {readOnlyOffline
+                          ? 'Unavailable offline'
+                          : canEditWorkspaceSettings
+                            ? 'Workspace release switch'
+                            : 'Read-only · Owner setting'}
                       </p>
                     </div>
                     <button
@@ -355,9 +369,15 @@ export default function CloudAccountMenu({
                       role="switch"
                       aria-checked={tableViewEnabled}
                       aria-label="Enable Table View for this workspace"
-                      disabled={!canEditWorkspaceSettings || tableViewSaving || !onToggleTableView}
+                      title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+                      disabled={
+                        !canEditWorkspaceSettings ||
+                        tableViewSaving ||
+                        readOnlyOffline ||
+                        !onToggleTableView
+                      }
                       onClick={() => {
-                        if (canEditWorkspaceSettings && onToggleTableView) {
+                        if (canEditWorkspaceSettings && !readOnlyOffline && onToggleTableView) {
                           onToggleTableView(!tableViewEnabled);
                         }
                       }}
@@ -366,7 +386,7 @@ export default function CloudAccountMenu({
                           ? 'bg-[var(--pm-accent)] border-[var(--pm-accent)]'
                           : 'bg-[var(--pm-surface)] border-[var(--pm-border)]'
                       } ${
-                        !canEditWorkspaceSettings || tableViewSaving
+                        !canEditWorkspaceSettings || tableViewSaving || readOnlyOffline
                           ? 'opacity-60 cursor-not-allowed'
                           : 'cursor-pointer'
                       }`}
@@ -433,12 +453,13 @@ export default function CloudAccountMenu({
               {canPushCatalog && (
                 <button
                   type="button"
+                  title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                   onClick={() => {
                     setOpen(false);
                     onPushLocalToCloud();
                   }}
-                  disabled={syncing}
-                  className="w-full min-h-[38px] px-3 rounded-xl bg-[var(--pm-surface-muted)] hover:opacity-90 disabled:opacity-50 text-[var(--pm-ink)] text-xs font-semibold flex items-center justify-center gap-2 transition-opacity"
+                  disabled={syncing || readOnlyOffline}
+                  className="w-full min-h-[38px] px-3 rounded-xl bg-[var(--pm-surface-muted)] hover:opacity-90 disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-ink)] text-xs font-semibold flex items-center justify-center gap-2 transition-opacity"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   Re-sync Current Catalog to Cloud
@@ -448,12 +469,13 @@ export default function CloudAccountMenu({
               {canWipeOwnDatabase && !sharedConnection && onOpenWipeDatabase && (
                 <button
                   type="button"
+                  title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                   onClick={() => {
                     setOpen(false);
                     onOpenWipeDatabase();
                   }}
-                  disabled={syncing}
-                  className="w-full min-h-[38px] px-3 rounded-xl border border-red-200 bg-red-50/80 hover:bg-red-100 disabled:opacity-50 text-red-700 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+                  disabled={syncing || readOnlyOffline}
+                  className="w-full min-h-[38px] px-3 rounded-xl border border-red-200 bg-red-50/80 hover:bg-red-100 disabled:opacity-45 disabled:cursor-not-allowed text-red-700 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   Wipe & Reset My Database

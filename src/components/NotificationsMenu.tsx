@@ -18,6 +18,7 @@ import {
   formatNotificationTime,
 } from '../utils/notifications';
 import { formatRelativeCheckTime } from '../utils/cardVerification';
+import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
 import type { DailyAuditUiState } from './WorkbenchView';
 
 interface NotificationsMenuProps {
@@ -33,6 +34,7 @@ interface NotificationsMenuProps {
   onOpenWorkbenchProposals: () => void;
   onOpenLabels: () => void;
   onRunDailyCheck: () => void;
+  readOnlyOffline?: boolean;
 }
 
 export default function NotificationsMenu({
@@ -48,6 +50,7 @@ export default function NotificationsMenu({
   onOpenWorkbenchProposals,
   onOpenLabels,
   onRunDailyCheck,
+  readOnlyOffline = false,
 }: NotificationsMenuProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -288,11 +291,12 @@ export default function NotificationsMenu({
             </div>
             <button
               type="button"
-              disabled={dailyAudit.running}
+              disabled={dailyAudit.running || readOnlyOffline}
+              title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
               onClick={onRunDailyCheck}
-              className="text-[11px] font-bold text-[var(--pm-ink)] hover:text-[var(--pm-accent)] disabled:opacity-40 whitespace-nowrap shrink-0 transition-colors"
+              className="text-[11px] font-bold text-[var(--pm-ink)] hover:text-[var(--pm-accent)] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0 transition-colors"
             >
-              {dailyAudit.running ? 'Running' : 'Run Check'}
+              {dailyAudit.running ? 'Running' : readOnlyOffline ? 'Offline' : 'Run Check'}
             </button>
           </div>
 

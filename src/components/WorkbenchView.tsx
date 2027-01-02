@@ -44,6 +44,7 @@ import WorkbenchPriceProposalsPanel, {
 } from './WorkbenchPriceProposalsPanel';
 import PricingRulesModal from './PricingRulesModal';
 import type { PricingRules } from '../utils/pricingRules';
+import { OFFLINE_READ_ONLY_ACTION_MESSAGE } from '../utils/offlineSyncPolicy';
 
 export type WorkbenchTab =
   | 'all'
@@ -116,6 +117,7 @@ interface WorkbenchViewProps {
   pricingRules: PricingRules;
   canEditPricingRules?: boolean;
   onUpdatePricingRules: (rules: PricingRules) => void;
+  readOnlyOffline?: boolean;
 }
 
 export default function WorkbenchView({
@@ -160,6 +162,7 @@ export default function WorkbenchView({
   pricingRules,
   canEditPricingRules = true,
   onUpdatePricingRules,
+  readOnlyOffline = false,
 }: WorkbenchViewProps) {
   const [activeTab, setActiveTab] = useState<WorkbenchTab>(initialTab || 'all');
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
@@ -169,6 +172,13 @@ export default function WorkbenchView({
   const [gradingMinMarket, setGradingMinMarket] = useState<number>(25);
   const [gradingFee, setGradingFee] = useState<number>(22);
   const [showPricingRulesModal, setShowPricingRulesModal] = useState(false);
+
+  useEffect(() => {
+    if (readOnlyOffline) {
+      setShowPricingRulesModal(false);
+      setConfirmResetOpen(false);
+    }
+  }, [readOnlyOffline]);
 
   useEffect(() => {
     if (initialTab) {
@@ -234,8 +244,9 @@ export default function WorkbenchView({
             <button
               type="button"
               onClick={onRunDailyCheck}
-              disabled={dailyAudit.running}
-              className="min-h-[42px] px-4 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-50 text-white text-xs font-bold flex items-center gap-2 whitespace-nowrap transition-colors"
+              disabled={dailyAudit.running || readOnlyOffline}
+              title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
+              className="min-h-[42px] px-4 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold flex items-center gap-2 whitespace-nowrap transition-colors"
             >
               {dailyAudit.running ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -252,8 +263,10 @@ export default function WorkbenchView({
             </button>
             <button
               type="button"
+              disabled={readOnlyOffline}
+              title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
               onClick={onRefreshAllPrices}
-              className="min-h-[42px] px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-xs font-semibold flex items-center gap-2 whitespace-nowrap transition-colors"
+              className="min-h-[42px] px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-primary-fg)] text-xs font-semibold flex items-center gap-2 whitespace-nowrap transition-colors"
             >
               <RefreshCw className="w-3.5 h-3.5 text-[var(--pm-accent)]" />
               Refresh All Prices
@@ -269,8 +282,10 @@ export default function WorkbenchView({
             {canEditPricingRules && (
               <button
                 type="button"
+                disabled={readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                 onClick={() => setShowPricingRulesModal(true)}
-                className="min-h-[42px] px-3.5 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] text-xs font-semibold flex items-center gap-2 whitespace-nowrap transition-colors"
+                className="min-h-[42px] px-3.5 rounded-xl bg-[var(--pm-surface)] border border-[var(--pm-border)] hover:bg-[var(--pm-surface-muted)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-ink)] text-xs font-semibold flex items-center gap-2 whitespace-nowrap transition-colors"
               >
                 <Sliders className="w-3.5 h-3.5 text-[var(--pm-accent)]" />
                 Pricing Rules
@@ -330,10 +345,14 @@ export default function WorkbenchView({
             {onForceFullDailyCheck && checkStalenessHours > 0 && totalVerificationRecords > 0 && (
               <button
                 type="button"
-                disabled={dailyAudit.running}
+                disabled={dailyAudit.running || readOnlyOffline}
                 onClick={onForceFullDailyCheck}
-                title="Ignore the re-check window and verify every eligible card right now"
-                className="min-h-[34px] px-2.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] disabled:opacity-45 text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)] text-[11px] font-semibold whitespace-nowrap transition-colors"
+                title={
+                  readOnlyOffline
+                    ? OFFLINE_READ_ONLY_ACTION_MESSAGE
+                    : 'Ignore the re-check window and verify every eligible card right now'
+                }
+                className="min-h-[34px] px-2.5 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-ink-muted)] hover:text-[var(--pm-ink)] text-[11px] font-semibold whitespace-nowrap transition-colors"
               >
                 Force Full Re-check
               </button>
@@ -357,7 +376,8 @@ export default function WorkbenchView({
             {canResetVerificationState && (
               <button
                 type="button"
-                disabled={resettingVerifications}
+                disabled={resettingVerifications || readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                 onClick={() => {
                   if (resetBlockedReason) {
                     setResetRefusalNotice(resetBlockedReason);
@@ -367,7 +387,7 @@ export default function WorkbenchView({
                   setResetRefusalNotice(null);
                   setConfirmResetOpen((v) => !v);
                 }}
-                className="min-h-[34px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] disabled:opacity-45 text-[var(--pm-ink)] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                className="min-h-[34px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-ink)] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
               >
                 {resettingVerifications ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--pm-accent)]" />
@@ -628,8 +648,10 @@ export default function WorkbenchView({
             {analysis.labelUpdatesNeeded.length > 0 && (
               <button
                 type="button"
+                disabled={readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                 onClick={() => onSyncAllPriceLabels(analysis.labelUpdatesNeeded)}
-                className="min-h-[42px] px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                className="min-h-[42px] px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-primary-fg)] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
               >
                 <Tag className="w-3.5 h-3.5" />
                 Sync &amp; Queue All ({analysis.labelUpdatesNeeded.length})
@@ -714,6 +736,7 @@ export default function WorkbenchView({
           onBulkApproveSafe={onBulkApproveSafeProposals}
           onSelectCard={onSelectCard}
           onPreviewCard={onPreviewCard}
+          readOnlyOffline={readOnlyOffline}
         />
       )}
 
@@ -728,6 +751,7 @@ export default function WorkbenchView({
           onSingleCardVerified={onSingleCardVerified}
           onVerifyActivityChange={onVerifyActivityChange}
           onSelectCardDetail={onSelectCard}
+          readOnlyOffline={readOnlyOffline}
         />
       )}
 
@@ -749,8 +773,10 @@ export default function WorkbenchView({
             {analysis.labelUpdatesNeeded.length > 0 && (
               <button
                 type="button"
+                disabled={readOnlyOffline}
+                title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                 onClick={() => onSyncAllPriceLabels(analysis.labelUpdatesNeeded)}
-                className="min-h-[38px] px-3.5 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-xs font-semibold"
+                className="min-h-[38px] px-3.5 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-primary-fg)] text-xs font-semibold"
               >
                 Update All &amp; Queue Labels ({analysis.labelUpdatesNeeded.length})
               </button>
@@ -861,10 +887,12 @@ export default function WorkbenchView({
                       </div>
                       <button
                         type="button"
+                        disabled={readOnlyOffline}
+                        title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                         onClick={() =>
                           onRepriceAndQueueLabel(item.card, item.suggestedAsking)
                         }
-                        className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] text-[var(--pm-primary-fg)] text-xs font-semibold whitespace-nowrap"
+                        className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-primary-fg)] text-xs font-semibold whitespace-nowrap"
                       >
                         Reprice &amp; Queue Label
                       </button>
@@ -968,18 +996,22 @@ export default function WorkbenchView({
                       {m.stickerOutOfSync ? (
                         <button
                           type="button"
+                          disabled={readOnlyOffline}
+                          title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                           onClick={() =>
                             onRepriceAndQueueLabel(m.card, m.suggestedAsking)
                           }
-                          className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] text-white text-xs font-semibold whitespace-nowrap"
+                          className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-accent)] hover:bg-[var(--pm-accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-semibold whitespace-nowrap"
                         >
                           Set {formatCurrency(m.suggestedAsking)} &amp; Queue Label
                         </button>
                       ) : (
                         <button
                           type="button"
+                          disabled={readOnlyOffline}
+                          title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                           onClick={() => onRefreshSingleCard(m.card)}
-                          className="min-h-[36px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] text-[var(--pm-ink)] text-xs font-semibold"
+                          className="min-h-[36px] px-3 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-ink)] text-xs font-semibold"
                         >
                           Refresh
                         </button>
@@ -1080,10 +1112,12 @@ export default function WorkbenchView({
                     {item.suggestedMarkdown < (item.card.asking_price ?? item.card.market ?? 0) && (
                       <button
                         type="button"
+                        disabled={readOnlyOffline}
+                        title={readOnlyOffline ? OFFLINE_READ_ONLY_ACTION_MESSAGE : undefined}
                         onClick={() =>
                           onRepriceAndQueueLabel(item.card, item.suggestedMarkdown)
                         }
-                        className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] text-[var(--pm-ink)] text-xs font-semibold whitespace-nowrap transition-colors"
+                        className="min-h-[36px] px-3 rounded-xl bg-[var(--pm-surface-muted)] border border-[var(--pm-border)] hover:bg-[var(--pm-primary)] hover:text-[var(--pm-primary-fg)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--pm-ink)] text-xs font-semibold whitespace-nowrap transition-colors"
                       >
                         Drop to {formatCurrency(item.suggestedMarkdown)} &amp; Queue Label
                       </button>
