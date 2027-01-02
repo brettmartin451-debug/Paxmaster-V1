@@ -525,6 +525,47 @@
       },
       "required": ["ownerId", "workspaceName", "schema", "counters", "createdAt", "updatedAt"]
     },
+    "WorkspaceSettings": {
+      "title": "WorkspaceSettings",
+      "description": "Dedicated workspace-level feature flags and pricing/floor/trade-in rules stored outside catalog metadata so replace-style imports never overwrite them.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "settingsVersion": {
+          "type": "integer",
+          "description": "Schema version integer (1..100)."
+        },
+        "tableViewEnabled": {
+          "type": "boolean",
+          "description": "Per-workspace release isolation switch for Stage 1 Table View (default false)."
+        },
+        "floorPriceRule": {
+          "type": "object",
+          "description": "Owner-configured Lowest-OK floor price rule ({ enabled, basis: 'asking'|'market', percent: 1..100 int, rounding: 'nearest_dollar'|'round_up_dollar'|'exact_cents' }). Never derived from cost_basis."
+        },
+        "tradeInSettings": {
+          "type": "object",
+          "description": "Workspace trade-in payout settings ({ tradeMode: 'cash'|'credit', cashPct: 0..100 int, creditPct: 0..100 int })."
+        },
+        "pricingRules": {
+          "type": "object",
+          "description": "Workspace asking price and sticker drift rules ({ askingMultiplierPct: 50..200, roundingMode, enableMarginGuardrail, minMarginPct: 0..200, reprintMinDollar: 0.25..100, reprintMinPct: 0..100 })."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "settingsVersion", "createdAt", "updatedAt"]
+    },
     "WorkspaceMember": {
       "title": "WorkspaceMember",
       "description": "Authorized team member or second-device account granted live real-time access to a workspace.",
@@ -735,6 +776,10 @@
     "/users/{userId}/meta/{metaId}": {
       "schema": { "$ref": "#/entities/SharedWorkspaceMeta" },
       "description": "PII-free shared workspace metadata and counters accessible to active workspace members."
+    },
+    "/users/{userId}/meta/settings": {
+      "schema": { "$ref": "#/entities/WorkspaceSettings" },
+      "description": "Owner-managed workspace settings and release flags readable by active workspace members and untouched by catalog replace imports."
     },
     "/users/{userId}/members/{memberUid}": {
       "schema": { "$ref": "#/entities/WorkspaceMember" },

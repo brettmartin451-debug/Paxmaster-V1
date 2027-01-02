@@ -12,6 +12,7 @@ export interface RolePermissions {
   canDeleteRecords: boolean;
   canManageTeam: boolean;
   canImportReplaceDatabase: boolean;
+  canExportCatalog: boolean;
   canRunIntake: boolean;
   canUseSellMode: boolean;
   canPrintLabels: boolean;
@@ -69,6 +70,7 @@ export function getPermissionsForRole(role: UserAccessRole): RolePermissions {
       canDeleteRecords: true,
       canManageTeam: true,
       canImportReplaceDatabase: true,
+      canExportCatalog: true,
       canRunIntake: true,
       canUseSellMode: true,
       canPrintLabels: true,
@@ -89,6 +91,7 @@ export function getPermissionsForRole(role: UserAccessRole): RolePermissions {
       canDeleteRecords: true,
       canManageTeam: false,
       canImportReplaceDatabase: true,
+      canExportCatalog: true,
       canRunIntake: true,
       canUseSellMode: true,
       canPrintLabels: true,
@@ -108,6 +111,7 @@ export function getPermissionsForRole(role: UserAccessRole): RolePermissions {
     canDeleteRecords: false,
     canManageTeam: false,
     canImportReplaceDatabase: false,
+    canExportCatalog: false,
     canRunIntake: true,
     canUseSellMode: true,
     canPrintLabels: true,

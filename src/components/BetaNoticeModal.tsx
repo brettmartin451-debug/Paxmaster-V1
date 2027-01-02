@@ -4,7 +4,7 @@ import BrandLogo from './BrandLogo';
 interface BetaNoticeModalProps {
   open: boolean;
   hasCards: boolean;
-  onExportBackup: () => void;
+  onExportBackup?: () => void;
   onDismiss: () => void;
 }
 
@@ -96,7 +96,7 @@ export default function BetaNoticeModal({
           </div>
 
           <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2 pt-1">
-            {hasCards && (
+            {hasCards && onExportBackup && (
               <button
                 type="button"
                 onClick={() => {

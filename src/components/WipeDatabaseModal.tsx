@@ -19,7 +19,7 @@ interface WipeDatabaseModalProps {
   bulkBoxCount: number;
   customPhotoCount: number;
   isCloudSignedIn: boolean;
-  onExportBackup: () => void;
+  onExportBackup?: () => void;
   onConfirmWipe: () => Promise<void>;
   onTriggerUpload: () => void;
   onClose: () => void;
@@ -190,7 +190,7 @@ export default function WipeDatabaseModal({
               </p>
             </div>
 
-            {cardCount > 0 && (
+            {cardCount > 0 && onExportBackup && (
               <button
                 type="button"
                 onClick={onExportBackup}

@@ -34,6 +34,11 @@ interface CloudAccountMenuProps {
   canPushCatalog: boolean;
   canWipeOwnDatabase?: boolean;
   isAdmin?: boolean;
+  tableViewEnabled?: boolean;
+  tableViewSaving?: boolean;
+  canViewWorkspaceSettings?: boolean;
+  canEditWorkspaceSettings?: boolean;
+  onToggleTableView?: (nextEnabled: boolean) => void;
   onSignIn: () => void;
   onSignOut: () => void;
   onPushLocalToCloud: () => void;
@@ -57,6 +62,11 @@ export default function CloudAccountMenu({
   canPushCatalog,
   canWipeOwnDatabase = false,
   isAdmin = false,
+  tableViewEnabled = false,
+  tableViewSaving = false,
+  canViewWorkspaceSettings = false,
+  canEditWorkspaceSettings = false,
+  onToggleTableView,
   onSignIn,
   onSignOut,
   onPushLocalToCloud,
@@ -326,6 +336,57 @@ export default function CloudAccountMenu({
                   ? 'Changes sync live with the shop database. This workspace connection stays pinned to your account across devices until you leave it.'
                   : 'Your inventory, bulk boxes, set mappings, verifications, and custom photos sync automatically.'}
               </p>
+
+              {canViewWorkspaceSettings && (
+                <div className="rounded-xl bg-[var(--pm-surface-muted)]/60 border border-[var(--pm-border)] p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-[11.5px] font-bold text-[var(--pm-ink)]">
+                        Table View
+                      </p>
+                      <p className="text-[10.5px] text-[var(--pm-ink-muted)]">
+                        {canEditWorkspaceSettings
+                          ? 'Workspace release switch'
+                          : 'Read-only · Owner setting'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={tableViewEnabled}
+                      aria-label="Enable Table View for this workspace"
+                      disabled={!canEditWorkspaceSettings || tableViewSaving || !onToggleTableView}
+                      onClick={() => {
+                        if (canEditWorkspaceSettings && onToggleTableView) {
+                          onToggleTableView(!tableViewEnabled);
+                        }
+                      }}
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors ${
+                        tableViewEnabled
+                          ? 'bg-[var(--pm-accent)] border-[var(--pm-accent)]'
+                          : 'bg-[var(--pm-surface)] border-[var(--pm-border)]'
+                      } ${
+                        !canEditWorkspaceSettings || tableViewSaving
+                          ? 'opacity-60 cursor-not-allowed'
+                          : 'cursor-pointer'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${
+                          tableViewEnabled ? 'translate-x-5' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                  <p className="text-[10.5px] leading-snug text-[var(--pm-ink-muted)]">
+                    {tableViewSaving
+                      ? 'Saving workspace setting...'
+                      : tableViewEnabled
+                        ? 'Table View enabled for this workspace (activates in Stage 1)'
+                        : 'Off — Desk view only for this workspace.'}
+                  </p>
+                </div>
+              )}
             </div>
 
             <div className="pt-3 flex flex-col gap-2">

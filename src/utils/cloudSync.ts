@@ -57,6 +57,13 @@ import {
   reconcileCountersWithCards,
 } from './catalogUtils';
 import { isSameCreatedCardContent } from './pendingCardSync';
+import {
+  buildWorkspaceSettingsCreatePayload,
+  buildWorkspaceSettingsPatchPayload,
+  sanitizeWorkspaceSettings,
+  type WorkspaceSettings,
+  type WorkspaceSettingsPatch,
+} from './workspaceSettings';
 
 const SAFE_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const COMPACT_TXN_DATE_RE = /^\d{8}$/;
@@ -246,6 +253,7 @@ interface KnownDocState {
   uid: string | null;
   profileExists: boolean;
   sharedMetaExists: boolean;
+  settingsExists: boolean;
   cards: Set<string>;
   cardsLiveSynced: boolean;
   cardSnapshots: Map<string, Record<string, unknown>>;
@@ -262,6 +270,7 @@ const knownDocs: KnownDocState = {
   uid: null,
   profileExists: false,
   sharedMetaExists: false,
+  settingsExists: false,
   cards: new Set<string>(),
   cardsLiveSynced: false,
   cardSnapshots: new Map<string, Record<string, unknown>>(),
@@ -278,6 +287,7 @@ export function resetKnownCloudDocs(uid: string | null = null): void {
   knownDocs.uid = uid;
   knownDocs.profileExists = false;
   knownDocs.sharedMetaExists = false;
+  knownDocs.settingsExists = false;
   knownDocs.cards.clear();
   knownDocs.cardsLiveSynced = false;
   knownDocs.cardSnapshots.clear();
@@ -4525,4 +4535,116 @@ export async function verifyMembershipStatus(
     return null;
   }
 }
+
+export interface WorkspaceSettingsSnapshotMeta {
+  exists: boolean;
+  fromCache: boolean;
+  failed: boolean;
+}
+
+/**
+ * Subscribes live to `users/{workspaceOwnerId}/meta/settings` (dedicated workspace settings
+ * doc isolated from catalog metadata and never touched by `replaceCloudCatalog`).
+ * A missing doc or failed read always resolves cleanly to defaults and never surfaces
+ * as a main catalog sync error.
+ */
+export function subscribeWorkspaceSettings(
+  workspaceOwnerId: string,
+  onUpdate: (settings: WorkspaceSettings, meta: WorkspaceSettingsSnapshotMeta) => void
+): Unsubscribe {
+  if (!isValidFirestoreDocId(workspaceOwnerId, 128)) {
+    onUpdate(sanitizeWorkspaceSettings(null), { exists: false, fromCache: true, failed: true });
+    return () => {};
+  }
+  const settingsRef = doc(db, 'users', workspaceOwnerId, 'meta', 'settings');
+  return onSnapshot(
+    settingsRef,
+    (snap) => {
+      if (!snap.metadata.fromCache) {
+        recordFirestoreUsage({ reads: 1 }, workspaceOwnerId);
+      }
+      if (!snap.exists()) {
+        if (knownDocs.uid === workspaceOwnerId) {
+          knownDocs.settingsExists = false;
+        }
+        onUpdate(sanitizeWorkspaceSettings(null), {
+          exists: false,
+          fromCache: snap.metadata.fromCache,
+          failed: false,
+        });
+        return;
+      }
+      if (knownDocs.uid === workspaceOwnerId) {
+        knownDocs.settingsExists = true;
+      }
+      onUpdate(sanitizeWorkspaceSettings(snap.data()), {
+        exists: true,
+        fromCache: snap.metadata.fromCache,
+        failed: false,
+      });
+    },
+    (error) => {
+      const parsed = extractFirestoreErrorDetails(error);
+      console.warn(
+        `[workspaceSettings] Read fell back to defaults for users/${workspaceOwnerId}/meta/settings (${parsed.code}):`,
+        parsed.message
+      );
+      onUpdate(sanitizeWorkspaceSettings(null), {
+        exists: false,
+        fromCache: true,
+        failed: true,
+      });
+    }
+  );
+}
+
+/**
+ * Saves ONLY the changed field(s) in `patch` to `users/{workspaceOwnerId}/meta/settings`,
+ * so an older app version can never erase newer settings fields stored on the document.
+ * Tries `updateDoc` first and creates via `setDoc` only when the settings document does not yet exist.
+ */
+export async function patchWorkspaceSettingsInCloud(
+  workspaceOwnerId: string,
+  patch: WorkspaceSettingsPatch
+): Promise<void> {
+  if (!isValidFirestoreDocId(workspaceOwnerId, 128)) {
+    throw new Error('Invalid workspace owner ID.');
+  }
+  const changedFields = buildWorkspaceSettingsPatchPayload(patch);
+  if (Object.keys(changedFields).length === 0) {
+    return;
+  }
+
+  ensureKnownUid(workspaceOwnerId);
+  const path = `users/${workspaceOwnerId}/meta/settings`;
+  const settingsRef = doc(db, 'users', workspaceOwnerId, 'meta', 'settings');
+
+  try {
+    await updateDoc(settingsRef, {
+      ...changedFields,
+      updatedAt: serverTimestamp(),
+    });
+    knownDocs.settingsExists = true;
+    recordFirestoreUsage({ writes: 1 }, workspaceOwnerId);
+    return;
+  } catch (error) {
+    const parsed = extractFirestoreErrorDetails(error);
+    if (parsed.code !== 'not-found') {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+
+  try {
+    await setDoc(settingsRef, {
+      ...buildWorkspaceSettingsCreatePayload(workspaceOwnerId, patch),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    knownDocs.settingsExists = true;
+    recordFirestoreUsage({ writes: 1 }, workspaceOwnerId);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
 

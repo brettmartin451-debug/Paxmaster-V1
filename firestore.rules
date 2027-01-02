@@ -150,6 +150,69 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidFloorPriceRule(rule) {
+      return rule is map
+        && rule.keys().hasAll(['enabled', 'basis', 'percent', 'rounding'])
+        && rule.keys().hasOnly(['enabled', 'basis', 'percent', 'rounding'])
+        && rule.enabled is bool
+        && rule.basis is string && rule.basis in ['asking', 'market']
+        && rule.percent is int && rule.percent >= 1 && rule.percent <= 100
+        && rule.rounding is string && rule.rounding in ['nearest_dollar', 'round_up_dollar', 'exact_cents'];
+    }
+
+    function isValidTradeInSettings(trade) {
+      return trade is map
+        && trade.keys().hasAll(['tradeMode', 'cashPct', 'creditPct'])
+        && trade.keys().hasOnly(['tradeMode', 'cashPct', 'creditPct'])
+        && trade.tradeMode is string && trade.tradeMode in ['cash', 'credit']
+        && trade.cashPct is int && trade.cashPct >= 0 && trade.cashPct <= 100
+        && trade.creditPct is int && trade.creditPct >= 0 && trade.creditPct <= 100;
+    }
+
+    function isValidPricingRules(pricing) {
+      return pricing is map
+        && pricing.keys().hasAll([
+          'askingMultiplierPct', 'roundingMode', 'enableMarginGuardrail',
+          'minMarginPct', 'reprintMinDollar', 'reprintMinPct'
+        ])
+        && pricing.keys().hasOnly([
+          'askingMultiplierPct', 'roundingMode', 'enableMarginGuardrail',
+          'minMarginPct', 'reprintMinDollar', 'reprintMinPct'
+        ])
+        && pricing.askingMultiplierPct is number
+        && pricing.askingMultiplierPct >= 50 && pricing.askingMultiplierPct <= 200
+        && pricing.roundingMode is string
+        && pricing.roundingMode in ['nearest_dollar', 'round_up_dollar', 'exact_cents']
+        && pricing.enableMarginGuardrail is bool
+        && pricing.minMarginPct is number
+        && pricing.minMarginPct >= 0 && pricing.minMarginPct <= 200
+        && pricing.reprintMinDollar is number
+        && pricing.reprintMinDollar >= 0.25 && pricing.reprintMinDollar <= 100
+        && pricing.reprintMinPct is number
+        && pricing.reprintMinPct >= 0 && pricing.reprintMinPct <= 100;
+    }
+
+    function isValidWorkspaceSettings(data, userId) {
+      return data.keys().hasAll(['ownerId', 'settingsVersion', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'settingsVersion', 'tableViewEnabled',
+          'floorPriceRule', 'tradeInSettings', 'pricingRules',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.settingsVersion is int
+        && data.settingsVersion >= 1 && data.settingsVersion <= 100
+        && (!('tableViewEnabled' in data) || data.tableViewEnabled is bool)
+        && (!('floorPriceRule' in data) || isValidFloorPriceRule(data.floorPriceRule))
+        && (!('tradeInSettings' in data) || isValidTradeInSettings(data.tradeInSettings))
+        && (!('pricingRules' in data) || isValidPricingRules(data.pricingRules))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidWorkspaceMember(data, userId, memberUid) {
       return data.keys().hasAll(['ownerId', 'memberUid', 'role', 'status', 'inviteCode', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
@@ -488,6 +551,31 @@ service cloud.firestore {
             // Tier 2: Assistant can only increment sequence counters and audit timestamp
             || (isActiveMember(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['counters', 'lastDailyAuditAt', 'updatedAt']))
           )
+          && hasWorkspace(userId);
+        allow delete: if false;
+      }
+
+      match /meta/settings {
+        allow get: if isValidId(userId) && hasWorkspaceAccess(userId);
+        allow list: if false;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidWorkspaceSettings(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isOwner(userId)
+          && hasWorkspace(userId);
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidWorkspaceSettings(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isOwner(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'settingsVersion', 'tableViewEnabled', 'floorPriceRule',
+            'tradeInSettings', 'pricingRules', 'updatedAt'
+          ])
           && hasWorkspace(userId);
         allow delete: if false;
       }

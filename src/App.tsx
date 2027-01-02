@@ -39,10 +39,12 @@ import {
   leaveSharedWorkspace,
   loadUserActiveSharedWorkspace,
   mintNextTransactionIdInCloud,
+  patchWorkspaceSettingsInCloud,
   replaceCloudCatalog,
   resetKnownCloudDocs,
   saveUserActiveSharedWorkspace,
   subscribeToCloudWorkspace,
+  subscribeWorkspaceSettings,
   syncApprovePriceProposalsAtomic,
   syncCreateCardsWithCountersAtomic,
   syncCustomPhoto,
@@ -122,6 +124,13 @@ import {
   type SharedWorkspaceConnection,
   type UserAccessRole,
 } from './utils/workspaceAccess';
+import {
+  loadWorkspaceSettingsCache,
+  mergeWorkspaceSettingsPatch,
+  patchWorkspaceSettingsCache,
+  saveWorkspaceSettingsCache,
+  type WorkspaceSettings,
+} from './utils/workspaceSettings';
 import type {
   ActiveView,
   BulkBoxRecord,
@@ -578,6 +587,39 @@ export default function App() {
   const retryingPendingRef = useRef(false);
   const confirmedCreateToastedRef = useRef<Set<string>>(new Set());
   const [createdCardIdRedirects, setCreatedCardIdRedirects] = useState<Record<string, string>>({});
+
+  // Dedicated per-workspace settings (users/{ownerId}/meta/settings + workspace-scoped offline cache)
+  const [workspaceSettings, setWorkspaceSettings] = useState<WorkspaceSettings>(() =>
+    loadWorkspaceSettingsCache('offline_user')
+  );
+  const workspaceSettingsRef = useRef<WorkspaceSettings>(workspaceSettings);
+  workspaceSettingsRef.current = workspaceSettings;
+  const [savingWorkspaceSettings, setSavingWorkspaceSettings] = useState(false);
+
+  // Stage 0A: Hydrate workspace-scoped settings cache and live-subscribe to users/{ownerId}/meta/settings.
+  // A missing settings doc or failed read resolves cleanly to defaults and never sets cloudSyncError.
+  useEffect(() => {
+    const workspaceKey = activeWorkspaceOwnerId || 'offline_user';
+    const cached = loadWorkspaceSettingsCache(workspaceKey);
+    workspaceSettingsRef.current = cached;
+    setWorkspaceSettings(cached);
+
+    if (!cloudUser || !activeWorkspaceOwnerId) {
+      return;
+    }
+
+    const unsubscribe = subscribeWorkspaceSettings(activeWorkspaceOwnerId, (nextSettings, meta) => {
+      workspaceSettingsRef.current = nextSettings;
+      setWorkspaceSettings(nextSettings);
+      if (!meta.failed) {
+        saveWorkspaceSettingsCache(activeWorkspaceOwnerId, nextSettings);
+      }
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [cloudUser, activeWorkspaceOwnerId]);
 
   // Proposal approval in-flight tracking & failure reporting (Task 3)
   const [approvingCardIds, setApprovingCardIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -2842,7 +2884,7 @@ export default function App() {
   };
 
   const handleExport = () => {
-    if (!catalog) return;
+    if (!catalog || !permissions.canExportCatalog) return;
     triggerCatalogDownload(catalog);
     showToast(`Exported ${catalog.cards.length.toLocaleString()} cards to JSON`);
     pushNotification({
@@ -2851,6 +2893,44 @@ export default function App() {
       message: `Exported ${catalog.cards.length.toLocaleString()} cards in CardPax JSON schema.`,
     });
   };
+
+  const handleToggleTableView = useCallback(
+    async (nextEnabled: boolean) => {
+      if (!cloudUser || !isSelfOwner || activeRole !== 'owner' || !activeWorkspaceOwnerId) {
+        return;
+      }
+      if (savingWorkspaceSettings) return;
+      const previous = workspaceSettingsRef.current;
+      const optimistic = mergeWorkspaceSettingsPatch(previous, {
+        tableViewEnabled: nextEnabled,
+      });
+      workspaceSettingsRef.current = optimistic;
+      setWorkspaceSettings(optimistic);
+      patchWorkspaceSettingsCache(activeWorkspaceOwnerId, { tableViewEnabled: nextEnabled });
+      setSavingWorkspaceSettings(true);
+      try {
+        await patchWorkspaceSettingsInCloud(activeWorkspaceOwnerId, {
+          tableViewEnabled: nextEnabled,
+        });
+        showToast(
+          nextEnabled
+            ? 'Table View enabled for this workspace (activates in Stage 1)'
+            : 'Table View turned off for this workspace'
+        );
+      } catch (err) {
+        workspaceSettingsRef.current = previous;
+        setWorkspaceSettings(previous);
+        saveWorkspaceSettingsCache(activeWorkspaceOwnerId, previous);
+        showToast(
+          formatUserFriendlyError(err, { action: 'Saving workspace setting' }) ||
+            'Could not save workspace setting.'
+        );
+      } finally {
+        setSavingWorkspaceSettings(false);
+      }
+    },
+    [cloudUser, isSelfOwner, activeRole, activeWorkspaceOwnerId, savingWorkspaceSettings, showToast]
+  );
 
   const updatePriceNotices = useCallback(
     (updater: (prev: PriceLabelNoticeMap) => PriceLabelNoticeMap) => {
@@ -5144,6 +5224,15 @@ export default function App() {
               canPushCatalog={permissions.canImportReplaceDatabase}
               canWipeOwnDatabase={Boolean(cloudUser && !sharedConnection && activeRole === 'owner')}
               isAdmin={isAppAdminUser(cloudUser)}
+              tableViewEnabled={workspaceSettings.tableViewEnabled}
+              tableViewSaving={savingWorkspaceSettings}
+              canViewWorkspaceSettings={Boolean(
+                cloudUser && (activeRole === 'owner' || activeRole === 'co_owner')
+              )}
+              canEditWorkspaceSettings={Boolean(
+                cloudUser && !sharedConnection && activeRole === 'owner'
+              )}
+              onToggleTableView={handleToggleTableView}
               onSignIn={handleCloudSignIn}
               onSignOut={handleCloudSignOut}
               onPushLocalToCloud={handlePushLocalToCloud}
@@ -5195,15 +5284,17 @@ export default function App() {
                 <span className="hidden lg:inline">Import</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={handleExport}
-              disabled={!catalog}
-              className="min-h-[40px] px-3 sm:px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-40 text-[var(--pm-primary-fg)] text-xs sm:text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-            >
-              <Download className="w-4 h-4" />
-              <span className="hidden lg:inline">Export</span>
-            </button>
+            {permissions.canExportCatalog && (
+              <button
+                type="button"
+                onClick={handleExport}
+                disabled={!catalog}
+                className="min-h-[40px] px-3 sm:px-4 rounded-xl bg-[var(--pm-primary)] hover:bg-[var(--pm-primary-hover)] disabled:opacity-40 text-[var(--pm-primary-fg)] text-xs sm:text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <Download className="w-4 h-4" />
+                <span className="hidden lg:inline">Export</span>
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -5275,15 +5366,17 @@ export default function App() {
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={handleExport}
-                disabled={!catalog}
-                className="min-h-[36px] px-3 rounded-xl bg-amber-700 hover:bg-amber-800 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Export Backup (.json)
-              </button>
+              {permissions.canExportCatalog && (
+                <button
+                  type="button"
+                  onClick={handleExport}
+                  disabled={!catalog}
+                  className="min-h-[36px] px-3 rounded-xl bg-amber-700 hover:bg-amber-800 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Export Backup (.json)
+                </button>
+              )}
               <button
                 type="button"
                 onClick={handleCloudSignIn}
@@ -5882,7 +5975,7 @@ export default function App() {
             onOpenOnboarding={() => setOnboardingOpen(true)}
             onOpenReleasePublisher={() => setReleasePublisherOpen(true)}
             onSignIn={handleCloudSignIn}
-            onExportBackup={handleExport}
+            onExportBackup={permissions.canExportCatalog ? handleExport : undefined}
             cardCount={catalog?.cards.length ?? 0}
             onChangeLocalRole={(role) => {
               updateOnboarding({ selectedRole: role });
@@ -5961,7 +6054,7 @@ export default function App() {
         bulkBoxCount={catalog?.bulk_boxes?.length ?? 0}
         customPhotoCount={Object.keys(customCardPhotos).length}
         isCloudSignedIn={Boolean(cloudUser && !sharedConnection)}
-        onExportBackup={handleExport}
+        onExportBackup={permissions.canExportCatalog ? handleExport : undefined}
         onConfirmWipe={handleStartBlankDatabase}
         onTriggerUpload={() => fileInputRef.current?.click()}
         onClose={() => setWipeModalOpen(false)}
@@ -5971,7 +6064,7 @@ export default function App() {
       <BetaNoticeModal
         open={Boolean(cloudUser && betaNoticeOpen && !whatsNewRelease && !forcedLogoutNotice)}
         hasCards={Boolean(catalog && catalog.cards.length > 0)}
-        onExportBackup={handleExport}
+        onExportBackup={permissions.canExportCatalog ? handleExport : undefined}
         onDismiss={() => {
           markBetaNoticeDismissed(APP_BETA_NOTICE_VERSION);
           setBetaNoticeOpen(false);
