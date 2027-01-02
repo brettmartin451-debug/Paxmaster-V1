@@ -1049,6 +1049,18 @@ test('Owner invalid payloads are denied (types, ranges, enums, shadow keys, immu
     false,
     'Update with updatedAt != request.time must be DENIED'
   );
+  assert.equal(
+    evaluateSettingsRule(COMPILED_RULES, 'update', {
+      userId: OWNER_ID,
+      auth: OWNER_AUTH,
+      docs,
+      now: t1,
+      existingData: null,
+      incomingData: { tableViewEnabled: true, updatedAt: t1 },
+    }),
+    false,
+    'Update against a non-existent settings doc must be DENIED (getDoc-first create required)'
+  );
 });
 
 test('Co-Owner and Assistant: allowed get; denied create, update, delete, list', () => {

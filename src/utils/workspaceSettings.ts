@@ -156,6 +156,47 @@ export function buildWorkspaceSettingsCreatePayload(
   };
 }
 
+export interface WorkspaceSettingsWriteAdapter<TTimestamp = unknown> {
+  docExists: () => Promise<boolean>;
+  updateFields: (payload: Record<string, unknown>) => Promise<void>;
+  createDoc: (payload: Record<string, unknown>) => Promise<void>;
+  serverTimestamp: () => TTimestamp;
+}
+
+/**
+ * Checks whether `users/{ownerId}/meta/settings` exists BEFORE writing:
+ * - Missing doc -> creates via `createDoc` with required metadata + changed field(s) + timestamps
+ *   (never attempts `updateDoc` against a missing doc, which Firestore rules reject with permission-denied).
+ * - Existing doc -> updates via `updateFields` carrying ONLY the changed field(s) + `updatedAt`.
+ */
+export async function executeWorkspaceSettingsWrite<TTimestamp = unknown>(
+  ownerId: string,
+  patch: WorkspaceSettingsPatch,
+  adapter: WorkspaceSettingsWriteAdapter<TTimestamp>
+): Promise<'noop' | 'updated' | 'created'> {
+  const changedFields = buildWorkspaceSettingsPatchPayload(patch);
+  if (Object.keys(changedFields).length === 0) {
+    return 'noop';
+  }
+
+  const exists = await adapter.docExists();
+  if (exists) {
+    await adapter.updateFields({
+      ...changedFields,
+      updatedAt: adapter.serverTimestamp(),
+    });
+    return 'updated';
+  }
+
+  const ts = adapter.serverTimestamp();
+  await adapter.createDoc({
+    ...buildWorkspaceSettingsCreatePayload(ownerId, patch),
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  return 'created';
+}
+
 export function getWorkspaceSettingsStorageKey(workspaceKey?: string | null): string {
   const clean = (workspaceKey || 'offline_user').trim() || 'offline_user';
   return `${WORKSPACE_SETTINGS_STORAGE_PREFIX}${clean}`;

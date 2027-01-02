@@ -58,8 +58,8 @@ import {
 } from './catalogUtils';
 import { isSameCreatedCardContent } from './pendingCardSync';
 import {
-  buildWorkspaceSettingsCreatePayload,
   buildWorkspaceSettingsPatchPayload,
+  executeWorkspaceSettingsWrite,
   sanitizeWorkspaceSettings,
   type WorkspaceSettings,
   type WorkspaceSettingsPatch,
@@ -4601,7 +4601,8 @@ export function subscribeWorkspaceSettings(
 /**
  * Saves ONLY the changed field(s) in `patch` to `users/{workspaceOwnerId}/meta/settings`,
  * so an older app version can never erase newer settings fields stored on the document.
- * Tries `updateDoc` first and creates via `setDoc` only when the settings document does not yet exist.
+ * Checks document existence via `getDoc` first so a fresh workspace takes `setDoc` (create)
+ * without ever issuing `updateDoc` against a missing document.
  */
 export async function patchWorkspaceSettingsInCloud(
   workspaceOwnerId: string,
@@ -4619,31 +4620,34 @@ export async function patchWorkspaceSettingsInCloud(
   const path = `users/${workspaceOwnerId}/meta/settings`;
   const settingsRef = doc(db, 'users', workspaceOwnerId, 'meta', 'settings');
 
+  let currentOp: OperationType = OperationType.GET;
   try {
-    await updateDoc(settingsRef, {
-      ...changedFields,
-      updatedAt: serverTimestamp(),
+    const outcome = await executeWorkspaceSettingsWrite(workspaceOwnerId, patch, {
+      docExists: async () => {
+        currentOp = OperationType.GET;
+        const snap = await getDoc(settingsRef);
+        if (!snap.metadata.fromCache) {
+          recordFirestoreUsage({ reads: 1 }, workspaceOwnerId);
+        }
+        return snap.exists();
+      },
+      updateFields: async (payload) => {
+        currentOp = OperationType.UPDATE;
+        await updateDoc(settingsRef, payload);
+      },
+      createDoc: async (payload) => {
+        currentOp = OperationType.CREATE;
+        await setDoc(settingsRef, payload);
+      },
+      serverTimestamp,
     });
-    knownDocs.settingsExists = true;
-    recordFirestoreUsage({ writes: 1 }, workspaceOwnerId);
-    return;
-  } catch (error) {
-    const parsed = extractFirestoreErrorDetails(error);
-    if (parsed.code !== 'not-found') {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
-  }
 
-  try {
-    await setDoc(settingsRef, {
-      ...buildWorkspaceSettingsCreatePayload(workspaceOwnerId, patch),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    knownDocs.settingsExists = true;
-    recordFirestoreUsage({ writes: 1 }, workspaceOwnerId);
+    if (outcome !== 'noop') {
+      knownDocs.settingsExists = true;
+      recordFirestoreUsage({ writes: 1 }, workspaceOwnerId);
+    }
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    handleFirestoreError(error, currentOp, path);
   }
 }
 

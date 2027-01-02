@@ -9,6 +9,7 @@ import {
   WORKSPACE_SETTINGS_VERSION,
   buildWorkspaceSettingsCreatePayload,
   buildWorkspaceSettingsPatchPayload,
+  executeWorkspaceSettingsWrite,
   getWorkspaceSettingsStorageKey,
   loadWorkspaceSettingsCache,
   mergeWorkspaceSettingsPatch,
@@ -266,6 +267,20 @@ test('0.1 & 0.2 source invariants: replaceCloudCatalog never touches meta/settin
   const subStart = cloudSyncSrc.indexOf('export function subscribeWorkspaceSettings(');
   assert.ok(subStart >= 0, 'subscribeWorkspaceSettings must exist in src/utils/cloudSync.ts');
 
+  // Confirm patchWorkspaceSettingsInCloud checks getDoc first (no update-first/not-found fallback)
+  const patchStart = cloudSyncSrc.indexOf('export async function patchWorkspaceSettingsInCloud(');
+  assert.ok(patchStart >= 0, 'patchWorkspaceSettingsInCloud must exist in src/utils/cloudSync.ts');
+  const patchBody = cloudSyncSrc.slice(patchStart);
+  assert.ok(
+    patchBody.includes('getDoc(settingsRef)') && patchBody.includes('executeWorkspaceSettingsWrite('),
+    'patchWorkspaceSettingsInCloud must check existence via getDoc(settingsRef) before choosing updateDoc vs setDoc'
+  );
+  assert.equal(
+    patchBody.includes("'not-found'"),
+    false,
+    'patchWorkspaceSettingsInCloud must not rely on updateDoc not-found fallback'
+  );
+
   // Confirm App.tsx guards handleExport at entry with permissions.canExportCatalog
   const appPath = path.resolve(process.cwd(), 'src/App.tsx');
   const appSrc = fs.readFileSync(appPath, 'utf8');
@@ -273,4 +288,102 @@ test('0.1 & 0.2 source invariants: replaceCloudCatalog never touches meta/settin
     appSrc.includes('if (!catalog || !permissions.canExportCatalog) return;'),
     'handleExport must guard at entry with permissions.canExportCatalog'
   );
+});
+
+test('0.2 regression: missing settings doc takes create path and NEVER attempts update', async () => {
+  const calls: string[] = [];
+  let createdPayload: Record<string, unknown> | null = null;
+  let updateAttempted = false;
+  const SENTINEL_TS = { __sentinel: 'serverTimestamp' };
+
+  const outcome = await executeWorkspaceSettingsWrite(
+    'owner_uid_sandbox',
+    { tableViewEnabled: true },
+    {
+      docExists: async () => {
+        calls.push('getDoc');
+        return false;
+      },
+      updateFields: async () => {
+        calls.push('updateDoc');
+        updateAttempted = true;
+        throw new Error('updateDoc must never be called when settings doc is missing');
+      },
+      createDoc: async (payload) => {
+        calls.push('setDoc');
+        createdPayload = payload;
+      },
+      serverTimestamp: () => SENTINEL_TS,
+    }
+  );
+
+  assert.equal(outcome, 'created');
+  assert.equal(updateAttempted, false);
+  assert.deepEqual(calls, ['getDoc', 'setDoc']);
+  assert.deepEqual(createdPayload, {
+    ownerId: 'owner_uid_sandbox',
+    settingsVersion: WORKSPACE_SETTINGS_VERSION,
+    tableViewEnabled: true,
+    createdAt: SENTINEL_TS,
+    updatedAt: SENTINEL_TS,
+  });
+});
+
+test('0.2 regression: existing settings doc takes partial update path carrying ONLY changed field(s) + updatedAt', async () => {
+  const calls: string[] = [];
+  let updatedPayload: Record<string, unknown> | null = null;
+  let createAttempted = false;
+  const SENTINEL_TS = { __sentinel: 'serverTimestamp' };
+
+  const outcome = await executeWorkspaceSettingsWrite(
+    'owner_uid_sandbox',
+    { tableViewEnabled: false },
+    {
+      docExists: async () => {
+        calls.push('getDoc');
+        return true;
+      },
+      updateFields: async (payload) => {
+        calls.push('updateDoc');
+        updatedPayload = payload;
+      },
+      createDoc: async () => {
+        calls.push('setDoc');
+        createAttempted = true;
+        throw new Error('setDoc must never be called when settings doc already exists');
+      },
+      serverTimestamp: () => SENTINEL_TS,
+    }
+  );
+
+  assert.equal(outcome, 'updated');
+  assert.equal(createAttempted, false);
+  assert.deepEqual(calls, ['getDoc', 'updateDoc']);
+  assert.deepEqual(updatedPayload, {
+    tableViewEnabled: false,
+    updatedAt: SENTINEL_TS,
+  });
+  assert.deepEqual(Object.keys(updatedPayload!).sort(), ['tableViewEnabled', 'updatedAt']);
+
+  // Empty patch performs no Firestore read or write
+  const emptyCalls: string[] = [];
+  const noopOutcome = await executeWorkspaceSettingsWrite(
+    'owner_uid_sandbox',
+    {},
+    {
+      docExists: async () => {
+        emptyCalls.push('getDoc');
+        return true;
+      },
+      updateFields: async () => {
+        emptyCalls.push('updateDoc');
+      },
+      createDoc: async () => {
+        emptyCalls.push('setDoc');
+      },
+      serverTimestamp: () => SENTINEL_TS,
+    }
+  );
+  assert.equal(noopOutcome, 'noop');
+  assert.deepEqual(emptyCalls, []);
 });
